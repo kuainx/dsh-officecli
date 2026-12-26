@@ -257,12 +257,12 @@
 
 **Interfaces:** 用 `Task`、`PreviewRequest`、`locate`；输出 `htmlShot(t:Task,req:PreviewRequest,out:string):Promise<void>`（每次一页或一个 range）、`librePdf(t:Task,out:string):Promise<void>`、`pageCount(pdf:string):Promise<number>`、`raster(pdf:string,page:number,dpi:number,out:string):Promise<void>`、`grid(images:PageImage[],out:string):Promise<void>`。`PageImage={page:number,path:string}`。
 
-- [ ] **RED** `test('页 1 与 3 生成两个 PNG', …)`：`assert.deepEqual(pageArgs,['1','3'])`、`assert.equal(renderArg,'html')`、`assert.notEqual(profileA,profileB)`；测 `@paraId`、表格、幻灯片形状、Excel 区域、空 PDF、伪 PNG 与页码标注。
-- [ ] **看红** `npm run test:one -- test/renderers.test.mjs` → 缺渲染器。
-- [ ] **GREEN** 只从受管快照渲染，HTML 每页独立 `--page N -o`，`range` 先将 paraId 按验证后的路径转序号。LibreOffice 按 §7.2 使用独占临时 profile 的文件 URI，带 `--headless --nologo --nofirststartwizard --norestore`，输出目录唯一；进程失败、超时、空产物都报错，清理只针对本次目录。
-- [ ] **实现 PDF 路径** 用 Poppler `pdfinfo` 取总页数、`pdftoppm -f N -l N -singlefile -png -r DPI` 出图，优先同目录再查 PATH；将 `pdfinfo` 作为显式探测项，缺失须报告或使用经过测试的 PDF 页数解析，不能正则猜。联系表用轻量 PNG 解码/编码（`pngjs` 及开发类型）逐页缩放合成，页码取原页号；不让 HTML 网格代替原生 PDF 网格。限制输出像素并核 PNG 头、尺寸。
-- [ ] **验绿** `npm run check` → 假进程断言参数与隔离；核对网格尺寸、页码与每格代表像素，HTML 无可靠总页数时返回 `null` 并注明原因。
-- [ ] **提交** `git commit -m "feat: 提供 HTML 截图与独立 PDF 栅格化"`。
+- [x] **RED** `test('页 1 与 3 生成两个 PNG', …)`：`assert.deepEqual(pageArgs,['1','3'])`、`assert.equal(renderArg,'html')`、`assert.notEqual(profileA,profileB)`；测 `@paraId`、表格、幻灯片形状、Excel 区域、空 PDF、伪 PNG 与页码标注。
+- [x] **看红** `npm run test:one -- test/renderers.test.mjs` → 缺渲染器。
+- [x] **GREEN** 只从受管快照渲染，HTML 每页独立 `--page N -o`，`range` 先将 paraId 按验证后的路径转序号。LibreOffice 按 §7.2 使用独占临时 profile 的文件 URI，带 `--headless --nologo --nofirststartwizard --norestore`，输出目录唯一；进程失败、超时、空产物都报错，清理只针对本次目录。
+- [x] **实现 PDF 路径** 用 Poppler `pdfinfo` 取总页数、`pdftoppm -f N -l N -singlefile -png -r DPI` 出图，优先同目录再查 PATH；将 `pdfinfo` 作为显式探测项，缺失须报告或使用经过测试的 PDF 页数解析，不能正则猜。联系表用轻量 PNG 解码/编码（`pngjs` 及开发类型）逐页缩放合成，页码取原页号；不让 HTML 网格代替原生 PDF 网格。限制输出像素并核 PNG 头、尺寸。
+- [x] **验绿** `npm run check` → 假进程断言参数与隔离；核对网格尺寸、页码与每格代表像素，HTML 无可靠总页数时返回 `null` 并注明原因。
+- [x] **提交** `git commit -m "feat: 提供 HTML 截图与独立 PDF 栅格化"`。
 
 ### T17　隔离 Word COM 与超时回收
 
