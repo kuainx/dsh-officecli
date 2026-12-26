@@ -96,6 +96,7 @@ export interface ProbeDeps {
   pythonPath?: string;
   toolPath?: PreviewToolPaths;
   officeCliPath?: string;
+  locateOfficeCli?: () => string | null | Promise<string | null>;
   locateTool?: (name: ProbeToolName) => string | null | Promise<string | null>;
   probeHtml?: (binary: string | null) => ProbeHtmlCheck | Promise<ProbeHtmlCheck>;
 }
@@ -281,6 +282,10 @@ function runTool(
 }
 
 async function locateProbeTool(name: ProbeToolName, deps: ProbeDeps): Promise<string | null> {
+  if (name === 'officecli' && deps.locateOfficeCli) {
+    const located = await deps.locateOfficeCli();
+    return typeof located === 'string' && located.trim() !== '' ? located : null;
+  }
   if (deps.locateTool) {
     const located = await deps.locateTool(name);
     return typeof located === 'string' && located.trim() !== '' ? located : null;

@@ -122,8 +122,21 @@ export function registerControl(
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const log = options.log ?? defaultLog;
+  const baseProbeDeps: ProbeDeps = options.probeDeps ?? { env, platform };
   const controlDeps: ControlDeps = {
-    probeDeps: options.probeDeps ?? { env, platform },
+    probeDeps: {
+      ...baseProbeDeps,
+      // 探测必须跟随运行时当前生效的受管二进制，否则安装/更新后卡片仍误报“缺少 officecli”。
+      locateOfficeCli: async () => {
+        const explicit = baseProbeDeps.officeCliPath;
+        if (typeof explicit === 'string' && explicit.trim() !== '') return explicit;
+        try {
+          return (await rt.resolve('dsh')).path;
+        } catch {
+          return null;
+        }
+      },
+    },
     ...(options.probe !== undefined ? { probe: options.probe } : {}),
   };
 

@@ -650,6 +650,20 @@ test('probe 探测三级后端条件并报告缺失原因', async () => {
   assert.match(noTools[1].reason, /soffice|Poppler|pdftoppm/);
   assert.equal(noTools[2].available, true);
 
+  // 运行时解析钩子优先于静态路径：安装后无需重启即可探测到 officecli。
+  const viaRuntime = await probe(false, {
+    ...base,
+    officeCliPath: 'ignored-officecli',
+    locateOfficeCli: () => 'fake-officecli',
+  });
+  assert.equal(viaRuntime[2].available, true);
+  const missingViaRuntime = await probe(false, {
+    ...base,
+    locateOfficeCli: () => null,
+  });
+  assert.equal(missingViaRuntime[2].available, false);
+  assert.equal(missingViaRuntime[2].detail, '不可用（缺少 officecli）');
+
   state.officeCliFail = true;
   const noHtml = await probe(false, base);
   assert.equal(noHtml[2].available, false);

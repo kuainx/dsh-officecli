@@ -1793,3 +1793,75 @@ test('暂停/继续/取消动作绕过安装串行队列并驱动真实运行时
     await cleanupHarness(harness);
   }
 });
+
+test('控制面探测通过运行时解析受管 officecli 路径，安装后无需重启', async () => {
+  const host = createControlContext();
+  const seenDeps = [];
+  let runtimePath = 'C:/managed/officecli.exe';
+  const runtime = {
+    async resolve(entry) {
+      assert.equal(entry, 'dsh');
+      if (runtimePath === null) throw new Error('runtime-missing');
+      return { path: runtimePath, version: '1.0.167', asset: 'officecli-win-x64.exe' };
+    },
+  };
+  const dispose = registerControl(host.ctx, runtime, {
+    probe: async (reset, deps) => {
+      seenDeps.push(deps);
+      return BACKENDS.map((item) => ({ ...item }));
+    },
+    probeDeps: {},
+    env: {},
+    platform: 'win32',
+  });
+  try {
+    const res = await postAction(host, { action: 'probe' });
+    assert.equal(res.status, 200);
+    assert.equal(seenDeps.length, 1);
+    const hook = seenDeps[0].locateOfficeCli;
+    assert.equal(typeof hook, 'function');
+    assert.equal(await hook(), 'C:/managed/officecli.exe');
+    // 安装/更新后路径变化：每次探测重新解析，不能缓存旧结果。
+    runtimePath = 'C:/managed/officecli-1.0.167.exe';
+    assert.equal(await hook(), 'C:/managed/officecli-1.0.167.exe');
+    // 尚未安装：返回 null，让探测报告缺少 officecli。
+    runtimePath = null;
+    assert.equal(await hook(), null);
+  } finally {
+    dispose();
+  }
+
+  const explicitHost = createControlContext();
+  const explicitSeen = [];
+  let resolveCalls = 0;
+  const disposeExplicit = registerControl(
+    explicitHost.ctx,
+    {
+      async resolve() {
+        resolveCalls += 1;
+        return {
+          path: 'C:/runtime/officecli.exe',
+          version: '1.0.167',
+          asset: 'officecli-win-x64.exe',
+        };
+      },
+    },
+    {
+      probe: async (reset, deps) => {
+        explicitSeen.push(deps);
+        return BACKENDS.map((item) => ({ ...item }));
+      },
+      probeDeps: { officeCliPath: 'D:/explicit/officecli.exe' },
+      env: {},
+      platform: 'win32',
+    },
+  );
+  try {
+    await postAction(explicitHost, { action: 'probe' });
+    assert.equal(explicitSeen.length, 1);
+    assert.equal(await explicitSeen[0].locateOfficeCli(), 'D:/explicit/officecli.exe');
+    assert.equal(resolveCalls, 0);
+  } finally {
+    disposeExplicit();
+  }
+});
