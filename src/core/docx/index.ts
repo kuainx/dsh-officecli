@@ -1,0 +1,1281 @@
+/**
+ * DOCX 部件安全读取与保序逻辑索引（设计稿 §6.1 / T10）。
+ *
+ * - 使用 yauzl 按需读取包内部件，不把整个 ZIP 解到磁盘；拒绝重复/越界条目、加密条目、DTD/实体与过深 XML。
+ * - 逻辑路径与 officecli 一致：纯 `m:oMathPara` 包装段落不占用 `/body/p[N]` 序号，而字面 XPath
+ *   始终按真实 `word/document.xml` 的 `w:p` 顺序计数（包装段也计入 `w:p[K]`）。
+ * - 公式 id 由部件 + 字面 XPath 派生，绝不使用公式文本作为键。
+ */
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import yauzl from 'yauzl';
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import { fail } from '../errors.js';
+import { sha256File } from '../paths.js';
+import type { Task } from '../tasks.js';
+
+export const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+export const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+export const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+export const WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+export const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+export const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+export type EquationMode = 'inline' | 'display';
+
+export interface Location {
+  id: string;
+  part: string;
+  xpath: string;
+  path: string;
+  parent: string;
+  mode?: EquationMode;
+  align?: string;
+  omml?: string;
+  baseline?: number;
+  container?: string;
+}
+
+export interface Segment {
+  type: string;
+  text?: string;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  fill?: string;
+  highlight?: string;
+  path?: string;
+  equationId?: string;
+  relId?: string;
+  alt?: string;
+  widthCm?: number;
+  heightCm?: number;
+  href?: string;
+  id?: string;
+  action?: string;
+  segments?: Segment[];
+  [key: string]: unknown;
+}
+
+export interface Block {
+  type: 'paragraph' | 'equation' | 'table';
+  path: string;
+  part: string;
+  xpath: string;
+  style?: string;
+  headingLevel?: number;
+  align?: string;
+  segments?: Segment[];
+  annotatedPreview?: string;
+  equationId?: string;
+  rows?: number;
+  cols?: number;
+  children?: Block[];
+}
+
+export interface DocIndex {
+  sha256: string;
+  blocks: Block[];
+  equations: Location[];
+  parts: Record<string, Block[]>;
+}
+
+/* ------------------------------ ZIP 安全读取 ------------------------------ */
+
+const MAX_ENTRIES = 5000;
+const MAX_TOTAL_UNCOMPRESSED = 128 * 1024 * 1024;
+const MAX_XML_ENTRY = 24 * 1024 * 1024;
+const MAX_XML_DEPTH = 256;
+
+function validateZipName(name: string): void {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 512)
+    throw fail('invalid-zip', 'ZIP 条目名非法');
+  if (
+    name.includes('\0') ||
+    name.includes('\\') ||
+    name.startsWith('/') ||
+    /^[A-Za-z]:/.test(name)
+  ) {
+    throw fail('invalid-zip', `ZIP 条目包含越界路径：${JSON.stringify(name)}`);
+  }
+  if (name.endsWith('/')) return;
+  for (const seg of name.split('/')) {
+    if (seg === '' || seg === '.' || seg === '..')
+      throw fail('invalid-zip', `ZIP 条目包含非法路径段：${JSON.stringify(name)}`);
+  }
+}
+
+async function readZipXmlEntries(
+  file: string,
+): Promise<{ entries: Map<string, Buffer>; allNames: Set<string> }> {
+  const buf = await readFile(file).catch(() => {
+    throw fail('not-found', `无法读取文档文件：${file}`);
+  });
+  if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b)
+    throw fail('invalid-zip', '文档不是合法 ZIP/OOXML 包');
+  const entries = new Map<string, Buffer>();
+  const allNames = new Set<string>();
+  let count = 0;
+  let totalUncompressed = 0;
+
+  return await new Promise((resolve, reject) => {
+    yauzl.fromBuffer(
+      buf,
+      { lazyEntries: true, autoClose: true, strictFileNames: true },
+      (openErr, zipfile) => {
+        if (openErr || !zipfile) {
+          reject(fail('invalid-zip', `无法打开 ZIP 包：${openErr?.message ?? '未知错误'}`));
+          return;
+        }
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          try {
+            zipfile.close();
+          } catch {
+            // ignore
+          }
+          if (err) reject(err);
+          else resolve({ entries, allNames });
+        };
+        const readNext = () => {
+          try {
+            zipfile.readEntry();
+          } catch (err) {
+            finish(
+              fail(
+                'invalid-zip',
+                `读取 ZIP 目录失败：${err instanceof Error ? err.message : String(err)}`,
+              ),
+            );
+          }
+        };
+        zipfile.on('error', (err) => finish(fail('invalid-zip', `ZIP 解析失败：${err.message}`)));
+        zipfile.on('end', () => finish());
+        zipfile.on('entry', (entry: yauzl.Entry) => {
+          try {
+            count += 1;
+            if (count > MAX_ENTRIES)
+              return finish(fail('invalid-zip', `ZIP 条目数量超过上限 ${MAX_ENTRIES}`));
+            if (entry.isEncrypted()) return finish(fail('invalid-zip', '拒绝加密 ZIP 条目'));
+            validateZipName(entry.fileName);
+            const lower = entry.fileName.toLowerCase();
+            if (allNames.has(lower))
+              return finish(fail('invalid-zip', `ZIP 包含重复条目：${entry.fileName}`));
+            allNames.add(lower);
+            if (entry.fileName.endsWith('/')) {
+              readNext();
+              return;
+            }
+            if (!/\.(xml|rels)$/i.test(entry.fileName)) {
+              readNext();
+              return;
+            }
+            if (entry.uncompressedSize > MAX_XML_ENTRY) {
+              return finish(fail('invalid-zip', `XML 部件体积超限：${entry.fileName}`));
+            }
+            totalUncompressed += entry.uncompressedSize;
+            if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED) {
+              return finish(fail('invalid-zip', 'ZIP 解压总量超过安全上限'));
+            }
+            zipfile.openReadStream(entry, (streamErr, stream) => {
+              if (streamErr || !stream) {
+                finish(
+                  fail(
+                    'invalid-zip',
+                    `无法读取条目 ${entry.fileName}：${streamErr?.message ?? ''}`,
+                  ),
+                );
+                return;
+              }
+              const chunks: Buffer[] = [];
+              let size = 0;
+              let done = false;
+              stream.on('data', (chunk: Buffer) => {
+                if (done) return;
+                size += chunk.length;
+                if (size > MAX_XML_ENTRY) {
+                  done = true;
+                  stream.destroy();
+                  finish(fail('invalid-zip', `XML 部件解压后超限：${entry.fileName}`));
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              stream.on('error', (err) => {
+                if (done) return;
+                done = true;
+                finish(fail('invalid-zip', `解压条目失败：${err.message}`));
+              });
+              stream.on('end', () => {
+                if (done) return;
+                done = true;
+                const bytes = Buffer.concat(chunks);
+                if (bytes.length !== entry.uncompressedSize) {
+                  finish(fail('invalid-zip', `ZIP 条目体积与目录记录不符：${entry.fileName}`));
+                  return;
+                }
+                const entryLower = entry.fileName.toLowerCase();
+                if (!entries.has(entryLower)) entries.set(entryLower, bytes);
+                readNext();
+              });
+            });
+          } catch (err) {
+            finish(err instanceof Error ? err : fail('invalid-zip', String(err)));
+          }
+        });
+        readNext();
+      },
+    );
+  });
+}
+
+/* ------------------------------ XML 安全解析 ------------------------------ */
+
+function assertSafeXmlText(text: string, label: string): void {
+  if (/<!DOCTYPE|<!ENTITY/i.test(text))
+    throw fail('xml-dtd', `拒绝含 DTD 或实体声明的 XML：${label}`);
+  // 粗略扫描标签嵌套深度，防止深层嵌套导致栈/CPU 失控。
+  let depth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) break;
+    if (text.startsWith('<!--', lt)) {
+      const end = text.indexOf('-->', lt + 4);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<![CDATA[', lt)) {
+      const end = text.indexOf(']]>', lt + 9);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', lt)) {
+      const end = text.indexOf('?>', lt + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    const gt = text.indexOf('>', lt + 1);
+    if (gt < 0) break;
+    const tag = text.slice(lt + 1, gt).trim();
+    if (tag.startsWith('/')) depth -= 1;
+    else if (!tag.endsWith('/')) depth += 1;
+    if (depth > MAX_XML_DEPTH)
+      throw fail('xml-depth', `XML 嵌套深度超过上限 ${MAX_XML_DEPTH}：${label}`);
+    if (depth < -100) throw fail('xml-invalid', `XML 标签结构异常：${label}`);
+    i = gt + 1;
+  }
+}
+
+function parseXmlStrict(bytes: Buffer, label: string): any {
+  const text = bytes.toString('utf8');
+  assertSafeXmlText(text, label);
+  let parseError: Error | undefined;
+  let doc: any;
+  try {
+    const parser = new DOMParser({
+      onError: (level: string, msg: string) => {
+        if (level === 'error' || level === 'fatalError') parseError = new Error(`${level}: ${msg}`);
+      },
+    } as never);
+    doc = parser.parseFromString(text, 'application/xml');
+  } catch (err) {
+    throw fail(
+      'xml-invalid',
+      `XML 解析失败（${label}）：${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (parseError) throw fail('xml-invalid', `XML 解析失败（${label}）：${parseError.message}`);
+  if (!doc || !doc.documentElement) throw fail('xml-invalid', `XML 缺少根元素：${label}`);
+  return doc;
+}
+
+/* ------------------------------ 节点与路径工具 ------------------------------ */
+
+interface XmlNodeLike {
+  nodeType: number;
+  localName?: string;
+  namespaceURI?: string;
+  prefix?: string;
+  nodeName?: string;
+  nodeValue?: string;
+  childNodes?: { length: number; [index: number]: XmlNodeLike };
+  attributes?: { length: number; [index: number]: XmlAttrLike };
+  parentNode?: XmlNodeLike | null;
+  documentElement?: XmlNodeLike;
+}
+
+interface XmlAttrLike {
+  localName?: string;
+  name?: string;
+  namespaceURI?: string;
+  prefix?: string;
+  value?: string;
+}
+
+const PREFIX_BY_NS: Record<string, string> = {
+  [W_NS]: 'w',
+  [M_NS]: 'm',
+  [R_NS]: 'r',
+  [WP_NS]: 'wp',
+  [A_NS]: 'a',
+  'http://schemas.openxmlformats.org/drawingml/2006/picture': 'pic',
+  'http://schemas.openxmlformats.org/package/2006/relationships': 'pr',
+  'http://schemas.openxmlformats.org/markup-compatibility/2006': 'mc',
+  'http://schemas.microsoft.com/office/word/2010/wordml': 'w14',
+  'http://schemas.openxmlformats.org/wordprocessingml/2006/officeDocument': 'wo',
+};
+
+function nsOf(node: XmlNodeLike): string {
+  return node.namespaceURI ?? '';
+}
+
+function localOf(node: XmlNodeLike): string {
+  return (
+    node.localName ??
+    String(node.nodeName ?? '')
+      .split(':')
+      .pop() ??
+    ''
+  );
+}
+
+function isEl(node: XmlNodeLike | null | undefined): boolean {
+  return Boolean(node) && node?.nodeType === 1;
+}
+
+function isText(node: XmlNodeLike | null | undefined): boolean {
+  return Boolean(node) && (node?.nodeType === 3 || node?.nodeType === 4);
+}
+
+function childEls(node: XmlNodeLike): XmlNodeLike[] {
+  const out: XmlNodeLike[] = [];
+  const list = node.childNodes;
+  if (list)
+    for (let i = 0; i < list.length; i += 1) if (isEl(list[i])) out.push(list[i] as XmlNodeLike);
+  return out;
+}
+
+function childNodesList(node: XmlNodeLike): XmlNodeLike[] {
+  const out: XmlNodeLike[] = [];
+  const list = node.childNodes;
+  if (list) for (let i = 0; i < list.length; i += 1) out.push(list[i] as XmlNodeLike);
+  return out;
+}
+
+function attr(node: XmlNodeLike, local: string, ns = W_NS): string | undefined {
+  const attrs = node.attributes;
+  if (!attrs) return undefined;
+  for (let i = 0; i < attrs.length; i += 1) {
+    const a = attrs[i] as XmlAttrLike;
+    const aLocal =
+      a.localName ??
+      String(a.name ?? '')
+        .split(':')
+        .pop();
+    if (aLocal === local && (a.namespaceURI === ns || (ns === '' && !a.namespaceURI)))
+      return a.value ?? '';
+  }
+  return undefined;
+}
+
+function anyAttr(node: XmlNodeLike, local: string): string | undefined {
+  const attrs = node.attributes;
+  if (!attrs) return undefined;
+  for (let i = 0; i < attrs.length; i += 1) {
+    const a = attrs[i] as XmlAttrLike;
+    const aLocal =
+      a.localName ??
+      String(a.name ?? '')
+        .split(':')
+        .pop();
+    if (aLocal === local) return a.value ?? '';
+  }
+  return undefined;
+}
+
+function elName(ns: string, fallbackPrefix: string | undefined, local: string): string {
+  const prefix = PREFIX_BY_NS[ns] ?? (fallbackPrefix || '');
+  return prefix ? `${prefix}:${local}` : local;
+}
+
+function literalPath(node: XmlNodeLike, root?: XmlNodeLike): string {
+  const top = root ?? node;
+  if (node === top) {
+    return `/${elName(nsOf(node), node.prefix, localOf(node))}`;
+  }
+  const parent = node.parentNode;
+  if (!parent || !isEl(parent)) return `/${elName(nsOf(node), node.prefix, localOf(node))}`;
+  const parentPath = literalPath(parent, top);
+  const ns = nsOf(node);
+  const local = localOf(node);
+  // 标准字面 XPath 对 w:document 下唯一的 w:body 不写 [1]。
+  if (ns === W_NS && local === 'body' && nsOf(parent) === W_NS && localOf(parent) === 'document') {
+    return `${parentPath}/w:body`;
+  }
+  let index = 1;
+  const siblings = parent.childNodes;
+  if (siblings) {
+    for (let i = 0; i < siblings.length; i += 1) {
+      const sib = siblings[i];
+      if (sib === node) break;
+      if (isEl(sib) && nsOf(sib as XmlNodeLike) === ns && localOf(sib as XmlNodeLike) === local)
+        index += 1;
+    }
+  }
+  return `${parentPath}/${elName(ns, node.prefix, local)}[${index}]`;
+}
+
+const KNOWN_NS_KEYS = Object.keys(PREFIX_BY_NS);
+
+/** 提取 OMML 子树并补齐独立序列化所需命名空间声明；不修改原始 DOM。 */
+export function serializeOmml(node: XmlNodeLike): string {
+  const used = new Map<string, string>();
+  const visit = (n: XmlNodeLike): void => {
+    if (isEl(n)) {
+      const ns = nsOf(n);
+      const prefix = n.prefix || '';
+      if (ns) {
+        if (prefix) used.set(prefix, ns);
+        else if (ns !== W_NS) used.set('', ns);
+      }
+      const attrs = n.attributes;
+      if (attrs) {
+        for (let i = 0; i < attrs.length; i += 1) {
+          const a = attrs[i] as XmlAttrLike;
+          const aPrefix = a.prefix || String(a.name ?? '').split(':')[0];
+          if (a.namespaceURI && aPrefix && !String(a.name ?? '').startsWith('xmlns'))
+            used.set(aPrefix, a.namespaceURI);
+        }
+      }
+    }
+    const kids = n.childNodes;
+    if (kids) for (let i = 0; i < kids.length; i += 1) visit(kids[i] as XmlNodeLike);
+  };
+  visit(node);
+  let xml = new XMLSerializer().serializeToString(node as never) as string;
+  const end = xml.indexOf('>');
+  if (end > 0) {
+    const head = xml.slice(0, end);
+    const declared = new Set<string>();
+    let inject = '';
+    const addDecl = (prefix: string, uri: string): void => {
+      if (declared.has(prefix)) return;
+      const decl = prefix ? `xmlns:${prefix}=` : 'xmlns=';
+      if (head.includes(decl)) {
+        declared.add(prefix);
+        return;
+      }
+      declared.add(prefix);
+      inject += ` ${decl}"${uri}"`;
+    };
+    for (const [prefix, uri] of used) addDecl(prefix, uri);
+    // 标准前缀兜底：若文档使用 w0/m0 等异前缀，序列化仍保留节点本前缀并声明之。
+    addDecl('m', M_NS);
+    addDecl('w', W_NS);
+    if (inject) xml = head + inject + xml.slice(end);
+  }
+  return xml;
+}
+
+/* ------------------------------ 关系与部件发现 ------------------------------ */
+
+function resolveTarget(basePart: string, target: string): string {
+  if (
+    typeof target !== 'string' ||
+    target.length === 0 ||
+    target.includes('\0') ||
+    target.includes('\\')
+  ) {
+    throw fail('invalid-relationship', `非法关系目标：${JSON.stringify(target)}`);
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(target))
+    throw fail('external-relationship', `拒绝解析带协议的关系目标：${target}`);
+  let t = target;
+  if (t.startsWith('/')) t = t.slice(1);
+  else t = path.posix.join(path.posix.dirname(basePart), t);
+  t = path.posix.normalize(t);
+  if (t.startsWith('..') || t.startsWith('/') || t.includes('/../')) {
+    throw fail('external-relationship', `关系目标越出包根目录：${target}`);
+  }
+  return t;
+}
+
+function parseRels(
+  doc: any,
+  sourcePart: string,
+  label: string,
+): Array<{ id: string; type: string; target: string }> {
+  const out: Array<{ id: string; type: string; target: string }> = [];
+  for (const el of childEls(doc.documentElement)) {
+    if (localOf(el) !== 'Relationship') continue;
+    const id = anyAttr(el, 'Id') ?? '';
+    const type = anyAttr(el, 'Type') ?? '';
+    const mode = anyAttr(el, 'TargetMode');
+    const rawTarget = anyAttr(el, 'Target') ?? '';
+    if (mode && mode.toLowerCase() === 'external') {
+      // 只拒绝关键结构关系外部化；普通外部超链接等不解析也不阻断读取。
+      if (/\/(officeDocument|header|footer|footnotes|endnotes)$/i.test(type)) {
+        throw fail('external-relationship', `关键关系 ${type} 不得指向外部目标：${label}`);
+      }
+      continue;
+    }
+    if (!id) continue;
+    out.push({ id, type, target: resolveTarget(sourcePart, rawTarget) });
+  }
+  return out;
+}
+
+function relsPathFor(part: string): string {
+  return path.posix.join(path.posix.dirname(part), '_rels', `${path.posix.basename(part)}.rels`);
+}
+
+/* ------------------------------ 内容索引 ------------------------------ */
+
+function textOf(node: XmlNodeLike): string {
+  let out = '';
+  const walk = (n: XmlNodeLike): void => {
+    if (isText(n)) out += n.nodeValue ?? '';
+    else if (isEl(n)) {
+      const kids = n.childNodes;
+      if (kids) for (let i = 0; i < kids.length; i += 1) walk(kids[i] as XmlNodeLike);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+function paragraphProps(p: XmlNodeLike): {
+  style?: string;
+  align?: string;
+  headingLevel?: number;
+  baseline?: number;
+} {
+  const pPr = childEls(p).find((e) => nsOf(e) === W_NS && localOf(e) === 'pPr');
+  const out: { style?: string; align?: string; headingLevel?: number; baseline?: number } = {};
+  if (pPr) {
+    const jc = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'jc');
+    if (jc) out.align = attr(jc, 'val') ?? anyAttr(jc, 'val');
+    const pStyle = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'pStyle');
+    if (pStyle) {
+      const val = attr(pStyle, 'val') ?? anyAttr(pStyle, 'val');
+      if (val) {
+        out.style = val;
+        const m = /^heading\s*([1-9])$|^标题\s*([1-9])$/i.exec(val);
+        if (m) out.headingLevel = Number(m[1] ?? m[2]);
+      }
+    }
+    const outlineLvl = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'outlineLvl');
+    if (outlineLvl) {
+      const val = Number(attr(outlineLvl, 'val') ?? anyAttr(outlineLvl, 'val'));
+      if (Number.isInteger(val) && val >= 0 && val <= 8)
+        out.headingLevel = out.headingLevel ?? val + 1;
+    }
+    const rPr = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'rPr');
+    const sz = rPr ? childEls(rPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'sz') : undefined;
+    if (sz) {
+      const val = Number(attr(sz, 'val') ?? anyAttr(sz, 'val'));
+      if (Number.isFinite(val) && val > 0) out.baseline = val;
+    }
+  }
+  if (out.baseline === undefined) {
+    // 取段落首个带字号 run 作为公式基线字号；缺省 22 half-points（11pt）。
+    for (const r of childEls(p)) {
+      if (nsOf(r) !== W_NS || localOf(r) !== 'r') continue;
+      const rPr = childEls(r).find((e) => nsOf(e) === W_NS && localOf(e) === 'rPr');
+      const sz = rPr
+        ? childEls(rPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'sz')
+        : undefined;
+      if (sz) {
+        const val = Number(attr(sz, 'val') ?? anyAttr(sz, 'val'));
+        if (Number.isFinite(val) && val > 0) {
+          out.baseline = val;
+          break;
+        }
+      }
+    }
+  }
+  if (out.baseline === undefined) out.baseline = 22;
+  return out;
+}
+
+function runFormat(
+  r: XmlNodeLike,
+): Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight'> {
+  const rPr = childEls(r).find((e) => nsOf(e) === W_NS && localOf(e) === 'rPr');
+  const fmt: Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight'> = {};
+  if (!rPr) return fmt;
+  for (const e of childEls(rPr)) {
+    if (nsOf(e) !== W_NS) continue;
+    const local = localOf(e);
+    if (local === 'b' || local === 'bCs') {
+      const v = attr(e, 'val') ?? anyAttr(e, 'val');
+      if (v === undefined || !/^(0|false|off)$/i.test(v)) fmt.bold = true;
+    } else if (local === 'i' || local === 'iCs') {
+      const v = attr(e, 'val') ?? anyAttr(e, 'val');
+      if (v === undefined || !/^(0|false|off)$/i.test(v)) fmt.italic = true;
+    } else if (local === 'color' && !fmt.color) {
+      const v = attr(e, 'val') ?? anyAttr(e, 'val');
+      if (v && v !== 'auto') fmt.color = v.startsWith('#') ? v : `#${v}`;
+    } else if (local === 'shd' && !fmt.fill) {
+      const fill = attr(e, 'fill') ?? anyAttr(e, 'fill');
+      if (fill && fill !== 'auto') fmt.fill = fill.startsWith('#') ? fill : `#${fill}`;
+    } else if (local === 'highlight' && !fmt.highlight) {
+      const v = attr(e, 'val') ?? anyAttr(e, 'val');
+      if (v) fmt.highlight = v;
+    }
+  }
+  return fmt;
+}
+
+const HIGHLIGHT_COLORS: Record<string, string> = {
+  yellow: '#FFFF00',
+  green: '#00FF00',
+  cyan: '#00FFFF',
+  magenta: '#FF00FF',
+  blue: '#0000FF',
+  red: '#FF0000',
+  darkBlue: '#000080',
+  darkCyan: '#008080',
+  darkGreen: '#008000',
+  darkMagenta: '#800080',
+  darkRed: '#800000',
+  darkYellow: '#808000',
+  darkGray: '#808080',
+  lightGray: '#C0C0C0',
+  black: '#000000',
+  white: '#FFFFFF',
+};
+
+function findDescendants(
+  node: XmlNodeLike,
+  ns: string,
+  local: string,
+  out: XmlNodeLike[] = [],
+): XmlNodeLike[] {
+  for (const c of childEls(node)) {
+    if (nsOf(c) === ns && localOf(c) === local) out.push(c);
+    findDescendants(c, ns, local, out);
+  }
+  return out;
+}
+
+function imageSegment(
+  drawing: XmlNodeLike,
+  logicalBase: string,
+  litBase: string,
+  drawingIndex: number,
+): Segment {
+  const seg: Segment = { type: 'image', path: `${logicalBase}/drawing[${drawingIndex}]` };
+  const docPrs = findDescendants(drawing, WP_NS, 'docPr');
+  const docPr = docPrs[0];
+  if (docPr) {
+    const alt = anyAttr(docPr, 'descr') || anyAttr(docPr, 'title') || anyAttr(docPr, 'name');
+    if (alt) seg.alt = alt;
+  }
+  const blips = findDescendants(drawing, A_NS, 'blip');
+  if (blips[0]) {
+    const rel =
+      attr(blips[0] as XmlNodeLike, 'embed', R_NS) ?? anyAttr(blips[0] as XmlNodeLike, 'embed');
+    if (rel) seg.relId = rel;
+  }
+  const extents = findDescendants(drawing, WP_NS, 'extent');
+  const ext = extents[0];
+  if (ext) {
+    const cx = Number(anyAttr(ext, 'cx'));
+    const cy = Number(anyAttr(ext, 'cy'));
+    if (Number.isFinite(cx) && cx > 0) seg.widthCm = Math.round((cx / 360000) * 100) / 100;
+    if (Number.isFinite(cy) && cy > 0) seg.heightCm = Math.round((cy / 360000) * 100) / 100;
+  }
+  return seg;
+}
+
+class IndexBuilder {
+  readonly equations: Location[] = [];
+  readonly partsOut: Record<string, Block[]> = {};
+  private readonly idSet = new Set<string>();
+  readonly docRoot: XmlNodeLike;
+  readonly part: string;
+  readonly partLabel: string;
+
+  constructor(docRoot: XmlNodeLike, part: string, partLabel: string) {
+    this.docRoot = docRoot;
+    this.part = part;
+    this.partLabel = partLabel;
+  }
+
+  private addEquation(
+    node: XmlNodeLike,
+    logicalPath: string,
+    parentLogical: string,
+    mode: EquationMode,
+    align?: string,
+    baseline?: number,
+  ): Location {
+    // 行内公式传入裸 m:oMath；块级公式传入整个 m:oMathPara（含对齐包装与全部 oMath 子节点）。
+    const xpath = literalPath(node, this.docRoot);
+    const id = `${this.part}#${xpath}`;
+    if (this.idSet.has(id)) throw fail('ambiguous-equation', `公式路径不唯一：${id}`);
+    this.idSet.add(id);
+    const loc: Location = {
+      id,
+      part: this.part,
+      xpath,
+      path: logicalPath,
+      parent: parentLogical,
+      mode,
+      omml: serializeOmml(node),
+      container: this.partLabel,
+    };
+    if (align) loc.align = align;
+    if (baseline !== undefined) loc.baseline = baseline;
+    this.equations.push(loc);
+    return loc;
+  }
+
+  private isWrapperParagraph(p: XmlNodeLike): { wrapper: XmlNodeLike; inner: XmlNodeLike } | null {
+    const meaningful = childEls(p).filter((c) => !(nsOf(c) === W_NS && localOf(c) === 'pPr'));
+    if (meaningful.length !== 1) return null;
+    const only = meaningful[0] as XmlNodeLike;
+    if (!(nsOf(only) === M_NS && localOf(only) === 'oMathPara')) return null;
+    const inner = childEls(only).find((e) => nsOf(e) === M_NS && localOf(e) === 'oMath');
+    if (!inner) return null;
+    return { wrapper: only, inner };
+  }
+
+  processBodyContainer(body: XmlNodeLike): Block[] {
+    const blocks: Block[] = [];
+    const logicalBase = '/body';
+    const litBase = literalPath(body, this.docRoot);
+    this.processBlockContainer(body, logicalBase, litBase, blocks, true);
+    this.partsOut['/document'] = blocks;
+    return blocks;
+  }
+
+  processPartRoot(root: XmlNodeLike, logicalBase: string, blocks: Block[]): void {
+    this.processBlockContainer(root, logicalBase, literalPath(root, this.docRoot), blocks, false);
+  }
+
+  /** 处理 hdr/ftr/footnote/endnote 等非 body 容器。 */
+  processFootnoteRoot(root: XmlNodeLike, kind: 'footnotes' | 'endnotes'): Block[] {
+    const blocks: Block[] = [];
+    let count = 0;
+    for (const child of childEls(root)) {
+      if (nsOf(child) !== W_NS) continue;
+      if (kind === 'footnotes' && localOf(child) === 'footnote') {
+        if (anyAttr(child, 'type')) continue;
+      } else if (kind === 'endnotes' && localOf(child) === 'endnote') {
+        if (anyAttr(child, 'type')) continue;
+      } else continue;
+      count += 1;
+      const seg = kind === 'footnotes' ? 'footnote' : 'endnote';
+      this.processBlockContainer(
+        child,
+        `/${kind}/${seg}[${count}]`,
+        literalPath(child, this.docRoot),
+        blocks,
+        false,
+      );
+    }
+    this.partsOut[`/${kind}`] = blocks;
+    return blocks;
+  }
+
+  private processBlockContainer(
+    container: XmlNodeLike,
+    logicalBase: string,
+    _litBase: string,
+    out: Block[],
+    topBody: boolean,
+  ): void {
+    let pCount = 0;
+    let tblCount = 0;
+    let displayCount = 0;
+    for (const child of childEls(container)) {
+      const ns = nsOf(child);
+      const local = localOf(child);
+      if (ns === W_NS && local === 'p') {
+        const wrap = this.isWrapperParagraph(child);
+        const litP = literalPath(child, this.docRoot);
+        if (wrap) {
+          displayCount += 1;
+          const logical = `${logicalBase}/oMathPara[${displayCount}]`;
+          const props = paragraphProps(child);
+          // officecli 将一个纯 oMathPara 包装段视为单个块级公式；整棵 oMathPara 保留全部
+          // oMath 子节点与 oMathParaPr，避免多 oMath 时丢失内容。
+          const loc = this.addEquation(
+            wrap.wrapper,
+            logical,
+            logicalBase,
+            'display',
+            props.align,
+            props.baseline,
+          );
+          const block: Block = {
+            type: 'equation',
+            path: logical,
+            part: this.part,
+            xpath: loc.xpath,
+            equationId: loc.id,
+          };
+          if (props.align) block.align = props.align;
+          out.push(block);
+          continue;
+        }
+        pCount += 1;
+        const logical = `${logicalBase}/p[${pCount}]`;
+        out.push(this.processParagraph(child, logical, litP));
+      } else if (ns === W_NS && local === 'tbl') {
+        tblCount += 1;
+        const logical = `${logicalBase}/tbl[${tblCount}]`;
+        out.push(this.processTable(child, logical));
+      } else if (ns === M_NS && local === 'oMathPara') {
+        // 容忍非标准文档：body/cell 直接出现 oMathPara。
+        displayCount += 1;
+        const logical = `${logicalBase}/oMathPara[${displayCount}]`;
+        const inner = childEls(child).find((e) => nsOf(e) === M_NS && localOf(e) === 'oMath');
+        if (inner) {
+          const loc = this.addEquation(child, logical, logicalBase, 'display', undefined, 22);
+          out.push({
+            type: 'equation',
+            path: logical,
+            part: this.part,
+            xpath: loc.xpath,
+            equationId: loc.id,
+          });
+        }
+      } else if (
+        ns === W_NS &&
+        (local === 'sdt' || local === 'customXml' || local === 'ins' || local === 'del')
+      ) {
+        const content =
+          childEls(child).find((e) => nsOf(e) === W_NS && localOf(e) === 'sdtContent') ?? child;
+        this.processBlockContainer(
+          content,
+          logicalBase,
+          literalPath(content, this.docRoot),
+          out,
+          topBody,
+        );
+      }
+    }
+  }
+
+  private processTable(tbl: XmlNodeLike, logicalPath: string): Block {
+    const children: Block[] = [];
+    const rows = childEls(tbl).filter((c) => nsOf(c) === W_NS && localOf(c) === 'tr');
+    let maxCols = 0;
+    rows.forEach((tr, rIdx) => {
+      const cells = childEls(tr).filter((c) => nsOf(c) === W_NS && localOf(c) === 'tc');
+      maxCols = Math.max(maxCols, cells.length);
+      cells.forEach((tc, cIdx) => {
+        const cellLogical = `${logicalPath}/tr[${rIdx + 1}]/tc[${cIdx + 1}]`;
+        const out: Block[] = [];
+        this.processBlockContainer(tc, cellLogical, literalPath(tc, this.docRoot), out, false);
+        children.push(...out);
+      });
+    });
+    return {
+      type: 'table',
+      path: logicalPath,
+      part: this.part,
+      xpath: literalPath(tbl, this.docRoot),
+      rows: rows.length,
+      cols: maxCols,
+      children,
+    };
+  }
+
+  private processParagraph(p: XmlNodeLike, logicalPath: string, litP: string): Block {
+    const props = paragraphProps(p);
+    const segments: Segment[] = [];
+    const counters = {
+      oMath: new Map<string, number>(),
+      hyperlink: new Map<string, number>(),
+      comment: new Map<string, number>(),
+      drawing: new Map<string, number>(),
+    };
+    this.processInlineChildren(p, logicalPath, litP, segments, props, counters, true);
+    // 批注标记在段落锚点出现；确保 run 内 commentReference 也体现。
+    const annotated = this.annotate(segments);
+    const block: Block = {
+      type: 'paragraph',
+      path: logicalPath,
+      part: this.part,
+      xpath: litP,
+      segments,
+      annotatedPreview: annotated,
+    };
+    if (props.style) block.style = props.style;
+    if (props.align) block.align = props.align;
+    if (props.headingLevel) block.headingLevel = props.headingLevel;
+    return block;
+  }
+
+  private annotate(segments: Segment[]): string {
+    let out = '';
+    for (const seg of segments) {
+      if (seg.type === 'text') out += seg.text ?? '';
+      else if (seg.type === 'equation') out += `<<eq:${seg.path ?? ''}>>`;
+      else if (seg.type === 'image')
+        out += `<<image:${seg.path ?? ''}${seg.alt ? ` alt="${seg.alt}"` : ''}>>`;
+      else if (seg.type === 'commentRange')
+        out += `<<comment:${seg.action ?? ''}:${seg.id ?? ''}>>`;
+      else if (seg.type === 'hyperlink') out += this.annotate(seg.segments ?? []);
+    }
+    return out;
+  }
+
+  private nextCount(map: Map<string, number>, key: string): number {
+    const n = (map.get(key) ?? 0) + 1;
+    map.set(key, n);
+    return n;
+  }
+
+  private processInlineChildren(
+    container: XmlNodeLike,
+    logicalBase: string,
+    litBase: string,
+    segments: Segment[],
+    props: { align?: string; baseline?: number },
+    counters: {
+      oMath: Map<string, number>;
+      hyperlink: Map<string, number>;
+      comment: Map<string, number>;
+      drawing: Map<string, number>;
+    },
+    directParagraph: boolean,
+  ): void {
+    for (const child of childNodesList(container)) {
+      if (!isEl(child)) continue;
+      const ns = nsOf(child);
+      const local = localOf(child);
+      if (ns === W_NS && local === 'pPr') continue;
+      if (ns === M_NS && local === 'oMath') {
+        const idx = this.nextCount(counters.oMath, logicalBase);
+        const logical = `${logicalBase}/oMath[${idx}]`;
+        const loc = this.addEquation(
+          child,
+          logical,
+          logicalBase,
+          'inline',
+          props.align,
+          props.baseline,
+        );
+        segments.push({ type: 'equation', path: logical, equationId: loc.id });
+        continue;
+      }
+      if (ns === M_NS && local === 'oMathPara' && !directParagraph) {
+        // 单元格/特殊容器直接出现时按 display 处理。
+        const idx = this.nextCount(counters.oMath, logicalBase);
+        const logical = `${logicalBase}/oMath[${idx}]`;
+        const inner = childEls(child).find((e) => nsOf(e) === M_NS && localOf(e) === 'oMath');
+        if (inner) {
+          const loc = this.addEquation(
+            child,
+            logical,
+            logicalBase,
+            'display',
+            props.align,
+            props.baseline,
+          );
+          segments.push({ type: 'equation', path: logical, equationId: loc.id });
+        }
+        continue;
+      }
+      if (ns === W_NS && local === 'r') {
+        this.processRun(child, logicalBase, segments, props, counters);
+        continue;
+      }
+      if (ns === W_NS && local === 'hyperlink') {
+        const idx = this.nextCount(counters.hyperlink, logicalBase);
+        const logical = `${logicalBase}/hyperlink[${idx}]`;
+        const inner: Segment[] = [];
+        const innerCounters = {
+          oMath: new Map<string, number>(),
+          hyperlink: new Map<string, number>(),
+          comment: new Map<string, number>(),
+          drawing: new Map<string, number>(),
+        };
+        this.processInlineChildren(
+          child,
+          logical,
+          literalPath(child, this.docRoot),
+          inner,
+          props,
+          innerCounters,
+          false,
+        );
+        const seg: Segment = { type: 'hyperlink', path: logical, segments: inner };
+        const rel = attr(child, 'id', R_NS) ?? anyAttr(child, 'id');
+        if (rel) seg.relId = rel;
+        segments.push(seg);
+        continue;
+      }
+      if (ns === W_NS && local === 'commentRangeStart') {
+        const idx = this.nextCount(counters.comment, `${logicalBase}:start`);
+        const id = attr(child, 'id') ?? anyAttr(child, 'id');
+        segments.push({
+          type: 'commentRange',
+          action: 'start',
+          id: id ?? String(idx),
+          path: `${logicalBase}/commentRangeStart[${idx}]`,
+        });
+        continue;
+      }
+      if (ns === W_NS && local === 'commentRangeEnd') {
+        const idx = this.nextCount(counters.comment, `${logicalBase}:end`);
+        const id = attr(child, 'id') ?? anyAttr(child, 'id');
+        segments.push({
+          type: 'commentRange',
+          action: 'end',
+          id: id ?? String(idx),
+          path: `${logicalBase}/commentRangeEnd[${idx}]`,
+        });
+        continue;
+      }
+      if (
+        ns === W_NS &&
+        (local === 'ins' ||
+          local === 'del' ||
+          local === 'smartTag' ||
+          local === 'sdt' ||
+          local === 'sdtContent' ||
+          local === 'fldSimple')
+      ) {
+        const innerContainer =
+          local === 'sdt'
+            ? (childEls(child).find((e) => nsOf(e) === W_NS && localOf(e) === 'sdtContent') ??
+              child)
+            : child;
+        this.processInlineChildren(
+          innerContainer,
+          logicalBase,
+          literalPath(innerContainer, this.docRoot),
+          segments,
+          props,
+          counters,
+          false,
+        );
+        continue;
+      }
+      if (ns === W_NS && (local === 'drawing' || local === 'pict')) {
+        const idx = this.nextCount(counters.drawing, logicalBase);
+        segments.push(imageSegment(child, logicalBase, litBase, idx));
+        continue;
+      }
+      // bookmarks / proofErr / other markers: keep out of structural segments.
+    }
+  }
+
+  private processRun(
+    r: XmlNodeLike,
+    logicalBase: string,
+    segments: Segment[],
+    props: { align?: string; baseline?: number },
+    counters: {
+      oMath: Map<string, number>;
+      hyperlink: Map<string, number>;
+      comment: Map<string, number>;
+      drawing: Map<string, number>;
+    },
+  ): void {
+    const fmt = runFormat(r);
+    let buf = '';
+    const flush = () => {
+      if (buf.length > 0) {
+        const seg: Segment = { type: 'text', text: buf, ...fmt };
+        if (!seg.fill && fmt.highlight && HIGHLIGHT_COLORS[fmt.highlight])
+          seg.fill = HIGHLIGHT_COLORS[fmt.highlight];
+        segments.push(seg);
+        buf = '';
+      }
+    };
+    const visit = (n: XmlNodeLike): void => {
+      if (isText(n)) {
+        buf += n.nodeValue ?? '';
+        return;
+      }
+      if (!isEl(n)) return;
+      const ns = nsOf(n);
+      const local = localOf(n);
+      if (ns === W_NS && local === 'rPr') return;
+      if (ns === W_NS && (local === 't' || local === 'delText')) {
+        buf += textOf(n);
+        return;
+      }
+      if (ns === W_NS && local === 'tab') {
+        buf += '\t';
+        return;
+      }
+      if (ns === W_NS && (local === 'br' || local === 'cr')) {
+        buf += '\n';
+        return;
+      }
+      if (ns === W_NS && local === 'commentReference') {
+        flush();
+        const id = attr(n, 'id') ?? anyAttr(n, 'id') ?? '';
+        segments.push({
+          type: 'commentReference',
+          id,
+          path: `${logicalBase}/commentReference[${id}]`,
+        });
+        return;
+      }
+      if (ns === W_NS && (local === 'drawing' || local === 'pict')) {
+        flush();
+        const idx = this.nextCount(counters.drawing, logicalBase);
+        segments.push(imageSegment(n, logicalBase, literalPath(n, this.docRoot), idx));
+        return;
+      }
+      if (ns === M_NS && local === 'oMath') {
+        flush();
+        const idx = this.nextCount(counters.oMath, logicalBase);
+        const logical = `${logicalBase}/oMath[${idx}]`;
+        const loc = this.addEquation(
+          n,
+          logical,
+          logicalBase,
+          'inline',
+          props.align,
+          props.baseline,
+        );
+        segments.push({ type: 'equation', path: logical, equationId: loc.id });
+        return;
+      }
+      if (ns === W_NS && (local === 'object' || local === 'pict' || local === 'drawing')) return;
+      // 其他容器（如 AlternateContent、smartTag）递归查看，但跳过已知图形内容。
+      for (const c of childNodesList(n)) visit(c);
+    };
+    for (const c of childNodesList(r)) visit(c);
+    flush();
+  }
+}
+
+/* ------------------------------ 主入口 ------------------------------ */
+
+function naturalCompare(a: string, b: string): number {
+  return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
+}
+
+export async function indexDocx(t: Task): Promise<DocIndex> {
+  const zip = await readZipXmlEntries(t.workFile);
+  const getEntry = (name: string): Buffer => {
+    const b = zip.entries.get(name.toLowerCase());
+    if (!b) throw fail('missing-part', `DOCX 缺少部件：${name}`);
+    return b;
+  };
+  const optionalEntry = (name: string): Buffer | undefined => zip.entries.get(name.toLowerCase());
+
+  const rootRelsBytes = optionalEntry('_rels/.rels');
+  if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
+  const rootRelsDoc = parseXmlStrict(rootRelsBytes, '_rels/.rels');
+  const rootRels = parseRels(rootRelsDoc, '', '_rels/.rels');
+  const officeRel = rootRels.find((r) => /\/officeDocument$/.test(r.type));
+  if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
+  const mainPart = officeRel.target;
+
+  const mainDoc = parseXmlStrict(getEntry(mainPart), mainPart);
+  const mainRoot = mainDoc.documentElement as XmlNodeLike;
+  if (!(nsOf(mainRoot) === W_NS && localOf(mainRoot) === 'document'))
+    throw fail('invalid-docx', '主文档根元素不是 w:document');
+  const body = childEls(mainRoot).find((e) => nsOf(e) === W_NS && localOf(e) === 'body');
+  if (!body) throw fail('invalid-docx', '主文档缺少 w:body');
+
+  const builder = new IndexBuilder(mainDoc, '/document', '/document');
+  const blocks = builder.processBodyContainer(body);
+
+  // 发现页眉页脚/脚注尾注；外部关系或越界目标直接拒绝。
+  const mainRelsBytes = optionalEntry(relsPathFor(mainPart));
+  const rels = mainRelsBytes
+    ? parseRels(
+        parseXmlStrict(mainRelsBytes, relsPathFor(mainPart)),
+        mainPart,
+        relsPathFor(mainPart),
+      )
+    : [];
+  const byKind = {
+    header: [] as string[],
+    footer: [] as string[],
+    footnotes: [] as string[],
+    endnotes: [] as string[],
+  };
+  for (const rel of rels) {
+    if (/\/header$/.test(rel.type)) byKind.header.push(rel.target);
+    else if (/\/footer$/.test(rel.type)) byKind.footer.push(rel.target);
+    else if (/\/footnotes$/.test(rel.type)) byKind.footnotes.push(rel.target);
+    else if (/\/endnotes$/.test(rel.type)) byKind.endnotes.push(rel.target);
+  }
+  const dedupe = (arr: string[]): string[] => [...new Set(arr)].sort(naturalCompare);
+  for (const [idx, target] of dedupe(byKind.header).entries()) {
+    const label = `/header[${idx + 1}]`;
+    const doc = parseXmlStrict(getEntry(target), target);
+    const partBuilder = new IndexBuilder(doc, label, label);
+    const partBlocks: Block[] = [];
+    partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
+    builder.partsOut[label] = partBlocks;
+    builder.equations.push(...partBuilder.equations);
+  }
+  for (const [idx, target] of dedupe(byKind.footer).entries()) {
+    const label = `/footer[${idx + 1}]`;
+    const doc = parseXmlStrict(getEntry(target), target);
+    const partBuilder = new IndexBuilder(doc, label, label);
+    const partBlocks: Block[] = [];
+    partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
+    builder.partsOut[label] = partBlocks;
+    builder.equations.push(...partBuilder.equations);
+  }
+  for (const kind of ['footnotes', 'endnotes'] as const) {
+    const targets = dedupe(byKind[kind]);
+    // 同一脚注部件可能被多个关系引用：只索引一次。
+    if (targets.length === 0) continue;
+    let mergedBlocks: Block[] = [];
+    let mergedEqs: Location[] = [];
+    for (const target of targets) {
+      const doc = parseXmlStrict(getEntry(target), target);
+      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`);
+      const partBlocks = partBuilder.processFootnoteRoot(doc.documentElement as XmlNodeLike, kind);
+      mergedBlocks = mergedBlocks.concat(partBlocks);
+      mergedEqs = mergedEqs.concat(partBuilder.equations);
+    }
+    builder.partsOut[`/${kind}`] = mergedBlocks;
+    builder.equations.push(...mergedEqs);
+  }
+
+  // 检查公式 id 全局唯一（部件不同自动不同）。
+  const idSeen = new Set<string>();
+  for (const eq of builder.equations) {
+    if (idSeen.has(eq.id)) throw fail('ambiguous-equation', `公式路径不唯一：${eq.id}`);
+    idSeen.add(eq.id);
+  }
+  const sha256 = await sha256File(t.workFile);
+  return {
+    sha256,
+    blocks,
+    equations: builder.equations,
+    parts: builder.partsOut,
+  };
+}
+
+export function locate(index: DocIndex, logicalPath: string): Location {
+  const matches = index.equations.filter((e) => e.path === logicalPath);
+  if (matches.length === 0)
+    throw fail('path-not-found', `未找到逻辑路径对应的公式节点：${logicalPath}`);
+  if (matches.length > 1)
+    throw fail('ambiguous-equation', `逻辑路径对应多个公式节点，拒绝猜测：${logicalPath}`);
+  return matches[0] as Location;
+}
+
+export function assertDocxIndexIndexUniqueness(index: DocIndex): void {
+  const seen = new Set<string>();
+  for (const eq of index.equations) {
+    if (seen.has(eq.id)) throw fail('ambiguous-equation', `公式 id 重复：${eq.id}`);
+    seen.add(eq.id);
+  }
+}
