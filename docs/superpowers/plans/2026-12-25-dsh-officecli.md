@@ -298,12 +298,12 @@
 
 **Interfaces:** 用 `Tasks`、`Runtime`、`overview/read/edit/exec/preview/checkpoint/deliver/replace/recoverCommits/probe`；输出 `createTools(tasks:Tasks):ToolSpec[]`，每项 `name,description,inputSchema,execute(ctx:Context,args:unknown):Promise<ToolResult>`；`ToolResult={data:Json,images?:ImageDescriptor[]}`，`ImageDescriptor` 由 T18 单图描述转成内存结果。`control(rt:Runtime,action:ControlAction):Promise<ControlResult>` 只给用户运维入口。
 
-- [ ] **RED** `test('两个入口只见这十个名字', …)`：`assert.deepEqual(names.sort(),['officecli_checkpoint','officecli_close','officecli_deliver','officecli_edit','officecli_exec','officecli_list','officecli_open','officecli_preview','officecli_read','officecli_replace'])`。逐工具喂 §8 正反例，含 `confirm:'true'`、伪造 `sessionId`、空数组、非法 `scope`、同时给 `latex` 和 `omml`；`assert.equal(cliCalls,0)`。`test('运维不是 Agent 工具', …)`：`assert.equal(names.includes('officecli_install'),false)`。
-- [ ] **看红** `npm run test:one -- test/tools.test.mjs test/control.test.mjs` → 缺共享定义。
-- [ ] **GREEN** 在 `C/requests.ts` 以 T06 的类型约束 §8 的 JSON Schema，拒绝额外字段、不做隐式转换，两端共享同一个校验器。`open` 返回任务 ID、格式、模式、工作目录、源哈希和概览；概览失败仅回收确认未变动的新副本。`list` 只列会话内任务与变更状态。其余请求走 `Tasks.use` 或 `close`；`exec` 先判权限再执行，禁止传入对外可伪造的审批对象。预览在任务队列内校验大小、读入图像字节，再释放文件；此时 `ImageDescriptor` 只含页/范围、尺寸与内存字节，路径不离开核心，原始字节不进 DSH 事件。
-- [ ] **实现控制面** `status/install/check/update/rollback/probe/settings` 共用运行时、配置和重检逻辑；`update` 未指定版本时比较数字段，避免自动降级。`settings` 只允许清理、预览偏好、下载源；显式路径按 §9.2 从宿主/启动参数读，不能由工具注入。状态不触发下载，返回中文诊断。
-- [ ] **验绿** `npm run check` → 十个工具全部调用过成功或预期拒绝路径，无第十一项后台管理工具。
-- [ ] **提交** `git commit -m "feat: 共用文档工具契约并隔离运维动作"`。
+- [x] **RED** `test('两个入口只见这十个名字', …)`：`assert.deepEqual(names.sort(),['officecli_checkpoint','officecli_close','officecli_deliver','officecli_edit','officecli_exec','officecli_list','officecli_open','officecli_preview','officecli_read','officecli_replace'])`。逐工具喂 §8 正反例，含 `confirm:'true'`、伪造 `sessionId`、空数组、非法 `scope`、同时给 `latex` 和 `omml`；`assert.equal(cliCalls,0)`。`test('运维不是 Agent 工具', …)`：`assert.equal(names.includes('officecli_install'),false)`。
+- [x] **看红** `npm run test:one -- test/tools.test.mjs test/control.test.mjs` → 缺共享定义。
+- [x] **GREEN** 在 `C/requests.ts` 以 T06 的类型约束 §8 的 JSON Schema，拒绝额外字段、不做隐式转换，两端共享同一个校验器。`open` 返回任务 ID、格式、模式、工作目录、源哈希和概览；概览失败仅回收确认未变动的新副本。`list` 只列会话内任务与变更状态。其余请求走 `Tasks.use` 或 `close`；`exec` 先判权限再执行，禁止传入对外可伪造的审批对象。预览在任务队列内校验大小、读入图像字节，再释放文件；此时 `ImageDescriptor` 只含页/范围、尺寸与内存字节，路径不离开核心，原始字节不进 DSH 事件。
+- [x] **实现控制面** `status/install/check/update/rollback/probe/settings` 共用运行时、配置和重检逻辑；`update` 未指定版本时比较数字段，避免自动降级。`settings` 只允许清理、预览偏好、下载源；显式路径按 §9.2 从宿主/启动参数读，不能由工具注入。状态不触发下载，返回中文诊断。
+- [x] **验绿** `npm run check` → 十个工具全部调用过成功或预期拒绝路径，无第十一项后台管理工具。
+- [x] **提交** `git commit -m "feat: 共用文档工具契约并隔离运维动作"`。
 
 ### T20　独立 MCP stdio 和运维 CLI
 
