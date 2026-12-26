@@ -208,6 +208,8 @@ export function registerControl(
     };
 
     const actionName = isRecord(raw) && typeof raw.action === 'string' ? raw.action : '';
+    // pause/resume/cancel 必须绕过写操作串行队列：它们用于中断/挂起前面尚未完成的
+    // install/update 请求，若排队等待会永远等不到前一个动作结束。
     const mutating =
       actionName === 'settings' ||
       actionName === 'install' ||
@@ -226,6 +228,9 @@ export function registerControl(
     const data = isRecord(result.data) ? result.data : {};
     const code = typeof data.code === 'string' ? data.code : '';
     if (code.startsWith('invalid-')) return 400;
+    if (code === 'no-active-install' || code === 'not-paused' || code === 'not-pausable') {
+      return 409;
+    }
     if (code === 'not-installed' || code === 'not-found' || code === 'runtime-missing') return 404;
     return 500;
   }

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,7 +53,7 @@ function createDownloader(state) {
       return state.latest;
     },
     async download(source, version, asset, dir, signal) {
-      state.downloads.push({ source, version, asset });
+      state.downloads.push({ source, version, asset, signal });
       if (state.downloadGate) await state.downloadGate;
       if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       await mkdir(dir, { recursive: true });
@@ -631,6 +631,39 @@ function findButton(tree, label) {
   return findByType(tree, 'button').find((button) => textOf(button).includes(label));
 }
 
+function findResult(tree) {
+  let found = null;
+  walk(tree, (node) => {
+    if (node.props && node.props.className === 'oc_result') found = node;
+  });
+  return found;
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`等待超时：${label}`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function waitUntil(predicate, label, timeoutMs = 2000) {
+  const started = Date.now();
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() - started > timeoutMs) throw new Error(`等待超时：${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 function findFieldSelect(tree, labelText) {
   const labels = findByType(tree, 'label');
   for (const label of labels) {
@@ -763,6 +796,11 @@ async function createClientHarness(options = {}) {
     resolveAction(body = { ok: true, text: '完成。' }, status = 200) {
       const item = pending.shift();
       assert.ok(item, '没有等待中的动作响应');
+      item.resolve(body, status);
+    },
+    resolveActionAt(index, body = { ok: true, text: '完成。' }, status = 200) {
+      const [item] = pending.splice(index, 1);
+      assert.ok(item, '没有指定索引的等待中的动作响应');
       item.resolve(body, status);
     },
     async flush() {
@@ -1314,6 +1352,92 @@ test('卡片忙时阻止重复点击、发送偏好与回退动作并兼容自�
   }
 });
 
+test('卡片下载进度按大小展示已下载/总大小、百分比与速度', async () => {
+  const downloading = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: false,
+        pausable: true,
+        downloaded: 1572864,
+        total: 4194304,
+        bytesPerSecond: 524288,
+      },
+    }),
+  });
+  try {
+    assert.match(
+      textOf(downloading.tree),
+      /正在下载 1\.0\.167：1\.5 MB \/ 4\.0 MB（37%） · 512\.0 KB\/s/,
+    );
+  } finally {
+    downloading.react.unmount();
+  }
+
+  const paused = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: true,
+        pausable: true,
+        downloaded: 1572864,
+        total: 4194304,
+        bytesPerSecond: null,
+      },
+    }),
+  });
+  try {
+    assert.match(
+      textOf(paused.tree),
+      /已暂停安装 1\.0\.167：1\.5 MB \/ 4\.0 MB（37%）（已保留已下载进度，可继续或取消）/,
+    );
+  } finally {
+    paused.react.unmount();
+  }
+
+  const totalUnknown = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: false,
+        pausable: true,
+        downloaded: 1572864,
+        total: null,
+        bytesPerSecond: 0,
+      },
+    }),
+  });
+  try {
+    const text = textOf(totalUnknown.tree);
+    assert.match(text, /正在下载 1\.0\.167：已下载 1\.5 MB/);
+    assert.doesNotMatch(text, /\/s/);
+  } finally {
+    totalUnknown.react.unmount();
+  }
+
+  const activating = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: false,
+        pausable: false,
+        downloaded: 4194304,
+        total: 4194304,
+        bytesPerSecond: null,
+      },
+    }),
+  });
+  try {
+    assert.match(textOf(activating.tree), /正在校验并启用 1\.0\.167：4\.0 MB \/ 4\.0 MB（100%）/);
+  } finally {
+    activating.react.unmount();
+  }
+});
+
 test('安装期间才轮询，完成或卸载时停止', async () => {
   // 安装中：挂载后开启 1500ms 轮询，按钮禁用。
   const installing = await createClientHarness({
@@ -1350,4 +1474,322 @@ test('安装期间才轮询，完成或卸载时停止', async () => {
   unmounting.react.unmount();
   assert.equal(unmounting.timers[0].cleared, true, '卸载后必须清除轮询定时器');
   assert.equal(unmounting.statusRequests().length, requestsBeforeUnmount);
+});
+
+test('安装卡片下载控制：暂停/继续/取消按钮随状态切换且请求期间禁用', async () => {
+  // 已暂停：显示「继续」与「取消安装」，不显示「暂停」。
+  const paused = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: { version: '1.0.167', active: true, paused: true, pausable: true },
+    }),
+  });
+  try {
+    const pausedText = textOf(paused.tree);
+    assert.match(pausedText, /已暂停安装 1\.0\.167（已保留已下载进度，可继续或取消）/);
+    const resumeButton = findButton(paused.tree, '继续');
+    assert.ok(resumeButton);
+    assert.equal(resumeButton.props.disabled, false);
+    assert.equal(findButton(paused.tree, '暂停'), undefined);
+    const cancelButton = findButton(paused.tree, '取消安装');
+    assert.ok(cancelButton);
+    assert.equal(cancelButton.props.disabled, false);
+    assert.equal(findButton(paused.tree, '安装最新').props.disabled, true);
+
+    // 继续：请求期间控制按钮禁用并显示「继续…」，主安装忙锁不阻塞控制通道。
+    resumeButton.props.onClick();
+    assert.equal(paused.actionRequests().length, 1);
+    assert.deepEqual(paused.actionRequests()[0].body, { action: 'resume' });
+    await paused.flush();
+    const busyResume = findButton(paused.tree, '继续…');
+    assert.ok(busyResume);
+    assert.equal(busyResume.props.disabled, true);
+    assert.equal(findButton(paused.tree, '取消安装').props.disabled, true);
+    busyResume.props.onClick();
+    assert.equal(paused.actionRequests().length, 1, '控制请求未完成时重复点击不得重复发送');
+
+    paused.setSnapshot(
+      statusSnapshot({
+        progress: { version: '1.0.167', active: true, paused: false, pausable: true },
+      }),
+    );
+    paused.resolveAction({ ok: true, text: '已继续下载 OfficeCLI 1.0.167。' });
+    await paused.flush();
+    assert.match(textOf(paused.tree), /已继续下载 OfficeCLI 1\.0\.167。/);
+    const pauseButton = findButton(paused.tree, '暂停');
+    assert.ok(pauseButton);
+    assert.equal(pauseButton.props.disabled, false);
+    assert.equal(findButton(paused.tree, '继续'), undefined);
+    assert.equal(findButton(paused.tree, '取消安装').props.disabled, false);
+    assert.equal(findButton(paused.tree, '安装最新').props.disabled, true);
+
+    // 暂停
+    pauseButton.props.onClick();
+    assert.equal(paused.actionRequests().length, 2);
+    assert.deepEqual(paused.actionRequests()[1].body, { action: 'pause' });
+    await paused.flush();
+    const busyPause = findButton(paused.tree, '暂停…');
+    assert.ok(busyPause);
+    assert.equal(busyPause.props.disabled, true);
+    assert.equal(findButton(paused.tree, '取消安装').props.disabled, true);
+
+    paused.setSnapshot(
+      statusSnapshot({
+        progress: { version: '1.0.167', active: true, paused: true, pausable: true },
+      }),
+    );
+    paused.resolveAction({
+      ok: true,
+      text: '已暂停 OfficeCLI 1.0.167 下载，已保留已下载进度；点「继续」可断点续传。',
+    });
+    await paused.flush();
+    assert.match(textOf(paused.tree), /已暂停 OfficeCLI 1\.0\.167 下载/);
+    assert.ok(findButton(paused.tree, '继续'));
+    assert.equal(findButton(paused.tree, '取消安装').props.disabled, false);
+
+    // 取消安装：完成后恢复普通状态。
+    findButton(paused.tree, '取消安装').props.onClick();
+    assert.equal(paused.actionRequests().length, 3);
+    assert.deepEqual(paused.actionRequests()[2].body, { action: 'cancel' });
+    await paused.flush();
+    const busyCancel = findButton(paused.tree, '取消安装…');
+    assert.ok(busyCancel);
+    assert.equal(busyCancel.props.disabled, true);
+    assert.equal(findButton(paused.tree, '继续').props.disabled, true);
+
+    paused.setSnapshot(statusSnapshot());
+    paused.resolveAction({
+      ok: true,
+      text: '已取消 OfficeCLI 1.0.167 安装，未启用新版本，临时下载文件已清理。',
+    });
+    await paused.flush();
+    assert.match(textOf(paused.tree), /已取消 OfficeCLI 1\.0\.167 安装/);
+    assert.equal(findResult(paused.tree).props['data-kind'], 'ok');
+    assert.equal(findButton(paused.tree, '安装最新').props.disabled, false);
+    assert.equal(findButton(paused.tree, '暂停'), undefined);
+    assert.equal(findButton(paused.tree, '继续'), undefined);
+    assert.equal(findButton(paused.tree, '取消安装'), undefined);
+  } finally {
+    paused.react.unmount();
+  }
+
+  // 校验/启用阶段（pausable=false）：不可暂停，仅保留取消安装。
+  const activating = await createClientHarness({
+    snapshot: statusSnapshot({
+      progress: { version: '1.0.167', active: true, paused: false, pausable: false },
+    }),
+  });
+  try {
+    assert.match(textOf(activating.tree), /正在安装 1\.0\.167/);
+    assert.equal(findButton(activating.tree, '暂停'), undefined);
+    assert.equal(findButton(activating.tree, '继续'), undefined);
+    const cancelButton = findButton(activating.tree, '取消安装');
+    assert.ok(cancelButton);
+    assert.equal(cancelButton.props.disabled, false);
+  } finally {
+    activating.react.unmount();
+  }
+});
+
+test('卡片发起安装后轮询进度；挂起的安装请求期间仍可暂停下载', async () => {
+  const harness = await createClientHarness();
+  try {
+    findButton(harness.tree, '安装最新').props.onClick();
+    await harness.flush();
+    assert.deepEqual(
+      harness.actionRequests().map((item) => item.body),
+      [{ action: 'install' }],
+    );
+    // 安装/更新请求尚未返回时也要轮询，进度出现后才能渲染下载控制按钮。
+    assert.equal(harness.timers.length, 1);
+    assert.equal(harness.timers[0].cleared, false);
+
+    harness.setSnapshot(
+      statusSnapshot({
+        progress: { version: '1.0.167', active: true, paused: false, pausable: true },
+      }),
+    );
+    harness.timers[0].fn();
+    await harness.flush();
+    assert.equal(harness.timers[0].cleared, true, '状态刷新后应重排轮询');
+    assert.ok(harness.timers.length >= 2);
+
+    const pauseButton = findButton(harness.tree, '暂停');
+    assert.ok(pauseButton);
+    assert.equal(pauseButton.props.disabled, false);
+    const cancelButton = findButton(harness.tree, '取消安装');
+    assert.ok(cancelButton);
+    assert.equal(cancelButton.props.disabled, false);
+    assert.equal(findButton(harness.tree, '安装最新').props.disabled, true);
+
+    // 主安装请求仍挂起（inFlightRef 占用）时，暂停按钮仍能发送动作请求。
+    pauseButton.props.onClick();
+    assert.equal(harness.actionRequests().length, 2);
+    assert.deepEqual(harness.actionRequests()[1].body, { action: 'pause' });
+    await harness.flush();
+    assert.ok(findButton(harness.tree, '暂停…'));
+
+    // 仅解决暂停动作（索引 1），安装请求保持未决。
+    harness.setSnapshot(
+      statusSnapshot({
+        progress: { version: '1.0.167', active: true, paused: true, pausable: true },
+      }),
+    );
+    harness.resolveActionAt(
+      1,
+      {
+        ok: true,
+        text: '已暂停 OfficeCLI 1.0.167 下载，已保留已下载进度；点「继续」可断点续传。',
+      },
+      200,
+    );
+    await harness.flush();
+    assert.match(textOf(harness.tree), /已暂停 OfficeCLI 1\.0\.167 下载/);
+    const resumeButton = findButton(harness.tree, '继续');
+    assert.ok(resumeButton);
+    assert.equal(resumeButton.props.disabled, false);
+    assert.equal(harness.pending.length, 1, '安装请求仍应在等待中');
+  } finally {
+    harness.react.unmount();
+  }
+});
+
+test('安装被取消返回 aborted 时卡片按正常提示展示而非错误', async () => {
+  const harness = await createClientHarness();
+  try {
+    findButton(harness.tree, '安装最新').props.onClick();
+    await harness.flush();
+    harness.resolveAction(
+      {
+        ok: false,
+        error: '安装已取消，未启用新版本。',
+        text: '安装已取消，未启用新版本。',
+        data: { code: 'aborted' },
+      },
+      500,
+    );
+    await harness.flush();
+    const cancelledResult = findResult(harness.tree);
+    assert.ok(cancelledResult);
+    assert.equal(cancelledResult.props['data-kind'], 'ok');
+    assert.equal(textOf(cancelledResult), '安装已取消，未启用新版本。');
+    assert.equal(findButton(harness.tree, '安装最新').props.disabled, false);
+
+    // 普通失败仍按错误样式展示。
+    findButton(harness.tree, '安装最新').props.onClick();
+    await harness.flush();
+    harness.resolveAction(
+      { ok: false, error: '网络不可达', text: '网络不可达', data: { code: 'http-error' } },
+      500,
+    );
+    await harness.flush();
+    const failedResult = findResult(harness.tree);
+    assert.equal(failedResult.props['data-kind'], 'error');
+    assert.equal(textOf(failedResult), '网络不可达');
+  } finally {
+    harness.react.unmount();
+  }
+});
+
+test('暂停/继续/取消动作绕过安装串行队列并驱动真实运行时清理', async () => {
+  const harness = await makeCardHarness();
+  try {
+    let releaseDownload;
+    harness.state.downloadGate = new Promise((resolve) => {
+      releaseDownload = resolve;
+    });
+    const installPending = postAction(harness.host, { action: 'install', version: '1.0.167' });
+    await waitUntil(() => harness.state.downloads.length === 1, '安装下载开始');
+    assert.equal(harness.state.downloads[0].version, '1.0.167');
+
+    // 安装请求仍占据写队列并阻塞在下载中；暂停/继续必须立即执行。
+    const paused = await withTimeout(
+      postAction(harness.host, { action: 'pause' }),
+      1500,
+      '暂停请求应绕过写队列',
+    );
+    assert.equal(paused.status, 200);
+    assert.equal(paused.json.ok, true);
+    assert.match(paused.json.text, /已暂停 OfficeCLI 1\.0\.167 下载/);
+    const pausedStatus = await getStatus(harness.host);
+    assert.deepEqual(pausedStatus.json.data.status.progress, {
+      version: '1.0.167',
+      active: true,
+      paused: true,
+      pausable: true,
+      downloaded: 0,
+      total: null,
+      bytesPerSecond: null,
+    });
+
+    const pausedAgain = await withTimeout(
+      postAction(harness.host, { action: 'pause' }),
+      1500,
+      '重复暂停应幂等',
+    );
+    assert.equal(pausedAgain.json.ok, true);
+    assert.match(pausedAgain.json.text, /已处于暂停状态/);
+
+    const resumed = await withTimeout(
+      postAction(harness.host, { action: 'resume' }),
+      1500,
+      '继续请求应绕过写队列',
+    );
+    assert.equal(resumed.json.ok, true);
+    assert.match(resumed.json.text, /已继续下载 OfficeCLI 1\.0\.167/);
+    assert.equal((await getStatus(harness.host)).json.data.status.progress.paused, false);
+
+    const resumedAgain = await withTimeout(
+      postAction(harness.host, { action: 'resume' }),
+      1500,
+      '非暂停状态应报错',
+    );
+    assert.equal(resumedAgain.status, 409);
+    assert.equal(resumedAgain.json.ok, false);
+    assert.match(resumedAgain.json.error, /未处于暂停状态/);
+
+    // 暂停中取消：中止下载并等待清理；安装请求以 aborted 失败结束。
+    await withTimeout(postAction(harness.host, { action: 'pause' }), 1500, '再次暂停');
+    const cancelPending = postAction(harness.host, { action: 'cancel' });
+    await waitUntil(
+      () => harness.state.downloads[0].signal?.aborted === true,
+      '取消信号应传递到下载',
+    );
+    releaseDownload();
+    const cancelled = await withTimeout(cancelPending, 1500, '取消应完成');
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.json.ok, true);
+    assert.match(cancelled.json.text, /已取消 OfficeCLI 1\.0\.167 安装/);
+    assert.match(cancelled.json.text, /临时下载文件已清理/);
+    assert.equal(cancelled.json.data.completed, false);
+
+    const installResult = await withTimeout(installPending, 1500, '安装请求应以取消结束');
+    assert.equal(installResult.json.ok, false);
+    assert.equal(installResult.json.data.code, 'aborted');
+    assert.match(installResult.json.error, /安装已取消，未启用新版本。/);
+
+    const after = await getStatus(harness.host);
+    assert.equal(after.json.data.status.progress, null);
+    assert.equal(after.json.data.status.settings.runtimeVersion, '');
+    assert.equal(existsSync(path.join(harness.home, 'runtime', '1.0.167')), false);
+
+    // 无活动安装时的冲突动作返回 409 与可纠正中文诊断。
+    const nonePause = await postAction(harness.host, { action: 'pause' });
+    assert.equal(nonePause.status, 409);
+    assert.equal(nonePause.json.ok, false);
+    assert.match(nonePause.json.error, /无法暂停/);
+    const noneResume = await postAction(harness.host, { action: 'resume' });
+    assert.equal(noneResume.status, 409);
+    assert.match(noneResume.json.error, /无法继续/);
+    const noneCancel = await postAction(harness.host, { action: 'cancel' });
+    assert.equal(noneCancel.status, 409);
+    assert.match(noneCancel.json.error, /无法取消/);
+
+    // 伪造额外字段仍按 400 拒绝。
+    const forged = await postAction(harness.host, { action: 'pause', version: '1.0.167' });
+    assert.equal(forged.status, 400);
+    assert.equal(forged.json.ok, false);
+    assert.match(forged.json.error, /不接受字段/);
+  } finally {
+    await cleanupHarness(harness);
+  }
 });

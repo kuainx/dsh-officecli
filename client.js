@@ -138,6 +138,63 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** 把动作响应归一为卡片结果；用户主动取消（aborted）按正常提示而非错误展示。 */
+    function resultFromBody(body, response) {
+      if (body && body.ok === true) {
+        return {
+          kind: 'ok',
+          text: typeof body.text === 'string' && body.text !== '' ? body.text : '完成。',
+        };
+      }
+      const aborted = isRecord(body) && isRecord(body.data) && body.data.code === 'aborted';
+      const message =
+        body && typeof body.error === 'string' && body.error !== ''
+          ? body.error
+          : body && typeof body.text === 'string' && body.text !== ''
+            ? body.text
+            : '';
+      if (aborted) {
+        return {
+          kind: 'ok',
+          text: message !== '' ? message : '安装已取消，未启用新版本。',
+        };
+      }
+      return {
+        kind: 'error',
+        text: message !== '' ? message : `操作失败（HTTP ${response.status}），稍后再试。`,
+      };
+    }
+
+    /** 字节数转可读大小（1024 进制），用于下载进度与速度展示。 */
+    function formatSize(bytes) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let value = bytes;
+      let index = 0;
+      while (value >= 1024 && index < units.length - 1) {
+        value /= 1024;
+        index += 1;
+      }
+      return `${index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+    }
+
+    /** 生成「12.3 MB / 45.6 MB（27%）」或「已下载 12.3 MB」；尚无任何大小时返回空串。 */
+    function progressSizeText(progress) {
+      const downloaded =
+        typeof progress.downloaded === 'number' &&
+        Number.isFinite(progress.downloaded) &&
+        progress.downloaded > 0
+          ? progress.downloaded
+          : 0;
+      const total =
+        typeof progress.total === 'number' && Number.isFinite(progress.total) && progress.total > 0
+          ? progress.total
+          : null;
+      if (total === null) return downloaded > 0 ? `已下载 ${formatSize(downloaded)}` : '';
+      const percent = Math.min(100, Math.max(0, Math.floor((downloaded / total) * 100)));
+      return `${formatSize(downloaded)} / ${formatSize(total)}（${percent}%）`;
+    }
+
     function backendText(item) {
       if (!isRecord(item)) return '未知后端';
       const name = BACKEND_NAMES[item.backend] || String(item.backend || '未知后端');
@@ -202,9 +259,11 @@ window.__ModuleLoader__.load({
     function Card() {
       const [snap, setSnap] = React.useState(null);
       const [busy, setBusy] = React.useState('');
+      const [controlBusy, setControlBusy] = React.useState('');
       const [result, setResult] = React.useState(null);
       const [target, setTarget] = React.useState('');
       const inFlightRef = React.useRef(false);
+      const controlInFlightRef = React.useRef(false);
 
       const load = React.useCallback(async () => {
         try {
@@ -251,17 +310,22 @@ window.__ModuleLoader__.load({
           ? status.progress
           : null;
       const installing = progress !== null;
+      const paused = progress !== null && progress.paused === true;
+      const pausable = progress !== null && progress.pausable === true;
       const busyNow = busy !== '';
       const disabled = snap === null || busyNow || installing;
 
       // 安装期间才轮询：装完 installing 变 false，effect 清理定时器后自然停下。
+      // 卡片刚发起安装/更新时忙锁已置位但安装动作尚未返回，同样需要轮询才能在
+      // 进度出现后展示「暂停/取消安装」等下载控制。
+      const trackingInstall = installing || busy === 'install' || busy === 'update';
       React.useEffect(() => {
-        if (!installing) return undefined;
+        if (!trackingInstall) return undefined;
         const timer = setTimeout(() => {
           void load();
         }, POLL_MS);
         return () => clearTimeout(timer);
-      }, [installing, snap, load]);
+      }, [trackingInstall, snap, load]);
 
       async function run(action, extra, busyKey) {
         if (inFlightRef.current) return;
@@ -275,23 +339,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ action, ...extra }),
           });
           const body = await response.json().catch(() => null);
-          if (body && body.ok === true) {
-            setResult({
-              kind: 'ok',
-              text: typeof body.text === 'string' && body.text !== '' ? body.text : '完成。',
-            });
-          } else {
-            const message =
-              body && typeof body.error === 'string' && body.error !== ''
-                ? body.error
-                : body && typeof body.text === 'string' && body.text !== ''
-                  ? body.text
-                  : '';
-            setResult({
-              kind: 'error',
-              text: message !== '' ? message : `操作失败（HTTP ${response.status}），稍后再试。`,
-            });
-          }
+          setResult(resultFromBody(body, response));
         } catch (error) {
           setResult({ kind: 'error', text: readable(error) });
         }
@@ -300,8 +348,49 @@ window.__ModuleLoader__.load({
         await load();
       }
 
+      /**
+       * 下载控制（暂停/继续/取消安装）走独立通道：不占用主操作忙锁，
+       * 因为发起安装的请求会一直挂到安装结束，不能挡住中途的暂停/取消。
+       */
+      async function runInstallControl(action) {
+        if (controlInFlightRef.current) return;
+        controlInFlightRef.current = true;
+        setControlBusy(action);
+        setResult(null);
+        try {
+          const response = await fetch(ACTION_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          const body = await response.json().catch(() => null);
+          setResult(resultFromBody(body, response));
+        } catch (error) {
+          setResult({ kind: 'error', text: readable(error) });
+        }
+        controlInFlightRef.current = false;
+        setControlBusy('');
+        await load();
+      }
+
       function runSettings(patch) {
         void run('settings', { patch }, 'settings');
+      }
+
+      function controlButton(action, label) {
+        const isControlBusy = controlBusy === action;
+        return h(
+          ActionButton,
+          {
+            key: `control-${action}`,
+            variant: 'outline',
+            disabled: controlBusy !== '',
+            onClick: () => {
+              void runInstallControl(action);
+            },
+          },
+          isControlBusy ? `${label}…` : label,
+        );
       }
 
       function button(key, action, label, variant, extra, extraDisabled) {
@@ -371,13 +460,35 @@ window.__ModuleLoader__.load({
           h(Value, { key: 'installed-value' }, versions.length > 0 ? versions.join(' / ') : '无'),
         );
         if (installing) {
+          const versionText = typeof progress.version === 'string' ? progress.version : '…';
+          const sizeText = progressSizeText(progress);
+          const speedValue =
+            typeof progress.bytesPerSecond === 'number' &&
+            Number.isFinite(progress.bytesPerSecond) &&
+            progress.bytesPerSecond > 0
+              ? progress.bytesPerSecond
+              : null;
+          let progressText;
+          if (paused) {
+            progressText =
+              sizeText !== ''
+                ? `已暂停安装 ${versionText}：${sizeText}（已保留已下载进度，可继续或取消）`
+                : `已暂停安装 ${versionText}（已保留已下载进度，可继续或取消）`;
+          } else if (pausable) {
+            const speedText = speedValue !== null ? ` · ${formatSize(speedValue)}/s` : '';
+            progressText =
+              sizeText !== ''
+                ? `正在下载 ${versionText}：${sizeText}${speedText}`
+                : `正在下载 ${versionText}…${speedText}`;
+          } else {
+            progressText =
+              sizeText !== ''
+                ? `正在校验并启用 ${versionText}：${sizeText}`
+                : `正在安装 ${versionText}…`;
+          }
           runtimeRows.push(
             h(Label, { key: 'progress-label' }, '下载进度'),
-            h(
-              Value,
-              { key: 'progress-value' },
-              `正在安装 ${typeof progress.version === 'string' ? progress.version : '…'}…`,
-            ),
+            h(Value, { key: 'progress-value' }, progressText),
           );
         }
         runtimeRows.push(
@@ -409,12 +520,31 @@ window.__ModuleLoader__.load({
       const rollbackOptions = versions.map((version) =>
         h('option', { key: version, value: version }, version),
       );
+      // 安装中提供独立的下载控制：暂停/继续（仅下载阶段可暂停）与取消安装。
+      const installControls = installing
+        ? h(
+            'div',
+            {
+              className: 'oc_actions',
+              key: 'install-controls',
+              role: 'group',
+              'aria-label': '安装控制',
+            },
+            paused
+              ? controlButton('resume', '继续')
+              : pausable
+                ? controlButton('pause', '暂停')
+                : null,
+            controlButton('cancel', '取消安装'),
+          )
+        : null;
       elements.push(
         h(
           'div',
           { className: 'oc_section', key: 'runtime' },
           h('span', { className: 'oc_section_title' }, '运行时'),
           h('div', { className: 'oc_rows' }, runtimeRows),
+          installControls,
           h(
             'div',
             { className: 'oc_actions' },

@@ -2,7 +2,7 @@
 // 全部使用注入的假下载器/假进程，不访问公网、不真正执行外部二进制。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -195,5 +195,277 @@ test('check/rollback/configure 与 MCP 离线查找规则', async () => {
   } finally {
     await rm(home, { recursive: true, force: true });
     await rm(binDir, { recursive: true, force: true });
+  }
+});
+
+/** 可暂停等待、由测试控制何时完成/中止的假下载器（透传 PauseToken 观察暂停状态）。 */
+function controlledDownloader() {
+  const state = { pending: [] };
+  const downloader = {
+    async latest() {
+      return '1.0.167';
+    },
+    download(source, version, asset, dir, signal, pause, onProgress) {
+      return new Promise((resolve, reject) => {
+        const entry = {
+          version,
+          dir,
+          pause,
+          signal,
+          settled: false,
+          report: (downloaded, total) => onProgress?.({ downloaded, total }),
+        };
+        const abortErr = () =>
+          Object.assign(new Error('OfficeCLI 下载已被取消'), {
+            name: 'AbortError',
+            code: 'aborted',
+          });
+        const onAbort = () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          reject(abortErr());
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.finish = async () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          signal.removeEventListener('abort', onAbort);
+          await mkdir(dir, { recursive: true });
+          const tempPath = path.join(dir, '.part.controlled');
+          await writeFile(tempPath, PE_X64);
+          if (signal.aborted) {
+            await rm(tempPath, { force: true });
+            reject(abortErr());
+            return;
+          }
+          resolve({
+            tempPath,
+            source: source || 'https://www.example.test',
+            asset,
+            sha256: sha(PE_X64),
+            size: PE_X64.length,
+          });
+        };
+        state.pending.push(entry);
+      });
+    },
+  };
+  return { downloader, state };
+}
+
+async function waitFor(predicate, label, timeoutMs = 2000) {
+  const started = Date.now();
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() - started > timeoutMs) throw new Error(`等待超时：${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test('暂停/继续下载：状态反映暂停并保留任务，恢复后正常完成安装', async () => {
+  const home = await tempHome();
+  try {
+    const { downloader, state } = controlledDownloader();
+    const rt = createRuntime(home, baseDeps(downloader));
+    const installP = rt.install('1.0.167');
+    const entry = await waitFor(() => state.pending[0], '下载开始');
+    assert.deepEqual((await rt.status()).progress, {
+      version: '1.0.167',
+      active: true,
+      paused: false,
+      pausable: true,
+      downloaded: 0,
+      total: null,
+      bytesPerSecond: null,
+    });
+    assert.equal(entry.pause.isPaused(), false);
+
+    assert.deepEqual(await rt.pauseInstall(), { version: '1.0.167', changed: true });
+    assert.equal(entry.pause.isPaused(), true);
+    const paused = await rt.status();
+    assert.deepEqual(paused.progress, {
+      version: '1.0.167',
+      active: true,
+      paused: true,
+      pausable: true,
+      downloaded: 0,
+      total: null,
+      bytesPerSecond: null,
+    });
+    // 重复暂停幂等
+    assert.deepEqual(await rt.pauseInstall(), { version: '1.0.167', changed: false });
+
+    // 暂停后可等待恢复，取消信号会拒绝等待
+    const resumed = entry.pause.waitUntilResumed(new AbortController().signal);
+    await rt.resumeInstall();
+    await resumed;
+    assert.equal(entry.pause.isPaused(), false);
+    assert.equal((await rt.status()).progress.paused, false);
+    await assert.rejects(rt.resumeInstall(), (e) => e.code === 'not-paused');
+
+    await entry.finish();
+    const binary = await installP;
+    assert.equal(binary.version, '1.0.167');
+    const done = await rt.status();
+    assert.equal(done.progress, null);
+    assert.equal(done.settings.runtimeVersion, '1.0.167');
+    assert.ok(existsSync(binary.path));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('下载进度与速度：累计字节、暂停清零速度、恢复与进度回退按新样本计算', async () => {
+  const home = await tempHome();
+  try {
+    let nowMs = 0;
+    const { downloader, state } = controlledDownloader();
+    const rt = createRuntime(home, baseDeps(downloader, { clock: () => nowMs }));
+    const installP = rt.install('1.0.167');
+    const entry = await waitFor(() => state.pending[0], '下载开始');
+
+    nowMs = 1000;
+    entry.report(512, PE_X64.length);
+    let progress = (await rt.status()).progress;
+    assert.equal(progress.downloaded, 512);
+    assert.equal(progress.total, PE_X64.length);
+    assert.equal(progress.bytesPerSecond, null, '单个采样点不出速度');
+
+    nowMs = 2000;
+    entry.report(1536, PE_X64.length);
+    progress = (await rt.status()).progress;
+    assert.equal(progress.downloaded, 1536);
+    assert.equal(progress.bytesPerSecond, 1024, '1 秒写入 1024 字节即 1024 B/s');
+
+    // 暂停：保留已下载字节与总大小，速度不再给出
+    await rt.pauseInstall();
+    progress = (await rt.status()).progress;
+    assert.equal(progress.paused, true);
+    assert.equal(progress.downloaded, 1536);
+    assert.equal(progress.total, PE_X64.length);
+    assert.equal(progress.bytesPerSecond, null);
+
+    // 恢复：清空旧样本，首个采样点不直接给出速度
+    nowMs = 2500;
+    await rt.resumeInstall();
+    entry.report(1536, PE_X64.length);
+    progress = (await rt.status()).progress;
+    assert.equal(progress.paused, false);
+    assert.equal(progress.bytesPerSecond, null, '恢复后首个采样点不出速度');
+
+    // 服务端忽略 Range 从头重下：进度回退时旧样本作废，不产生负速度
+    nowMs = 3000;
+    entry.report(256, PE_X64.length);
+    progress = (await rt.status()).progress;
+    assert.equal(progress.downloaded, 256);
+    assert.equal(progress.bytesPerSecond, null, '进度回退后旧样本作废');
+
+    nowMs = 3500;
+    entry.report(768, PE_X64.length);
+    progress = (await rt.status()).progress;
+    assert.equal(progress.bytesPerSecond, 1024, '重下后按新样本计算速度');
+
+    await entry.finish();
+    const binary = await installP;
+    assert.equal(binary.version, '1.0.167');
+    assert.equal((await rt.status()).progress, null);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('启用阶段不可暂停；取消等待冒烟结束并回滚未启用版本', async () => {
+  const home = await tempHome();
+  try {
+    // 先装好旧版本作为基线
+    const baseline = fakeDownloader({ version: '1.0.166' });
+    const rt0 = createRuntime(home, baseDeps(baseline.downloader));
+    await rt0.install('1.0.166');
+
+    const { downloader, state } = controlledDownloader();
+    let releaseSmoke;
+    const smokeGate = new Promise((resolve) => {
+      releaseSmoke = resolve;
+    });
+    let smokeCalls = 0;
+    const rt = createRuntime(
+      home,
+      baseDeps(downloader, {
+        runVersion: async (bin, ver) => {
+          smokeCalls += 1;
+          await smokeGate;
+          return { ok: true, output: `officecli ${ver}` };
+        },
+      }),
+    );
+    const installP = rt.install('1.0.167');
+    const entry = await waitFor(() => state.pending[0], '下载开始');
+    await entry.finish();
+    await waitFor(() => smokeCalls === 1, '进入冒烟阶段');
+
+    const activating = await rt.status();
+    assert.deepEqual(activating.progress, {
+      version: '1.0.167',
+      active: true,
+      paused: false,
+      pausable: false,
+      downloaded: PE_X64.length,
+      total: PE_X64.length,
+      bytesPerSecond: null,
+    });
+    await assert.rejects(rt.pauseInstall(), (e) => e.code === 'not-pausable');
+
+    const cancelP = rt.cancelInstall();
+    releaseSmoke();
+    const cancelled = await cancelP;
+    assert.deepEqual(cancelled, { version: '1.0.167', completed: false });
+    await assert.rejects(installP, (e) => e.code === 'aborted');
+
+    const after = await rt.status();
+    assert.equal(after.progress, null);
+    assert.equal(after.settings.runtimeVersion, '1.0.166');
+    assert.equal(after.effective?.version, '1.0.166');
+    assert.equal(existsSync(path.join(home, 'runtime', '1.0.167')), false, '取消后新目录必须清理');
+    assert.equal(existsSync(path.join(home, 'runtime', '1.0.166', 'officecli.exe')), true);
+    await assert.rejects(rt.pauseInstall(), (e) => e.code === 'no-active-install');
+    await assert.rejects(rt.resumeInstall(), (e) => e.code === 'no-active-install');
+    await assert.rejects(rt.cancelInstall(), (e) => e.code === 'no-active-install');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('下载中或暂停中取消：等待清理完成、拒绝 aborted、不留目录且可重复请求报错', async () => {
+  for (const whilePaused of [false, true]) {
+    const home = await tempHome();
+    try {
+      const { downloader, state } = controlledDownloader();
+      const rt = createRuntime(home, baseDeps(downloader));
+      const installP = rt.install('1.0.167');
+      await waitFor(() => state.pending[0], '下载开始');
+      if (whilePaused) {
+        await rt.pauseInstall();
+        assert.equal((await rt.status()).progress.paused, true);
+      }
+      const cancelled = await rt.cancelInstall();
+      assert.deepEqual(cancelled, { version: '1.0.167', completed: false });
+      await assert.rejects(installP, (e) => e.code === 'aborted');
+      assert.equal((await rt.status()).progress, null);
+      assert.equal((await rt.status()).settings.runtimeVersion, '');
+      assert.equal(existsSync(path.join(home, 'runtime', '1.0.167')), false);
+      if (whilePaused) {
+        assert.equal(state.pending[0].pause.isPaused(), false, '取消必须解除暂停并唤醒等待者');
+      }
+      await assert.rejects(rt.cancelInstall(), (e) => e.code === 'no-active-install');
+      await assert.rejects(rt.pauseInstall(), (e) => e.code === 'no-active-install');
+      await assert.rejects(rt.resumeInstall(), (e) => e.code === 'no-active-install');
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   }
 });

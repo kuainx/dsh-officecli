@@ -14,6 +14,7 @@ import {
   latest as defaultLatest,
   download as defaultDownload,
   createDownloader,
+  createPauseSource,
   proxyForUrl,
 } from '../lib/src/core/download.js';
 
@@ -1080,4 +1081,353 @@ test('评审回归③：传相对 dir 时成功返回绝对路径 tempPath 且�
   } finally {
     await rm(absDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 暂停/恢复/取消（Range 断点续传）
+
+/** 构造可被 AbortSignal 中断的响应体：先产出首块，随后挂起直到被中止。 */
+function hangingBody(firstChunk, signal, onWaiting) {
+  return (async function* () {
+    yield firstChunk;
+    onWaiting();
+    await new Promise((_resolve, reject) => {
+      const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+      if (signal.aborted) {
+        reject(abortError());
+        return;
+      }
+      signal.addEventListener('abort', () => reject(abortError()), { once: true });
+    });
+  })();
+}
+
+async function waitForFileBytes(dir, expected) {
+  for (let i = 0; i < 100; i += 1) {
+    const names = await readdir(dir);
+    const part = names.find((name) => name.startsWith('.part.'));
+    if (part && (await readFile(path.join(dir, part))).equals(expected)) return part;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+test('暂停保留 .part 并在恢复后用 Range 续传（206 校验 Content-Range）', async () => {
+  await withTempDir(async (dir) => {
+    const pe = makePe('x64', MiB + 16384);
+    const chunkSize = 65536;
+    const firstChunk = pe.subarray(0, chunkSize);
+    const firstLen = firstChunk.length;
+    let markWaiting;
+    const waiting = new Promise((resolve) => {
+      markWaiting = resolve;
+    });
+    let attempt = 0;
+    const assetRequests = [];
+    const fetchLike = async (url, init) => {
+      if (String(url).endsWith('/SHA256SUMS')) {
+        return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+      }
+      attempt += 1;
+      assetRequests.push({ range: init.headers.range });
+      if (attempt === 1) {
+        return {
+          status: 200,
+          headers: {},
+          body: hangingBody(firstChunk, init.signal, markWaiting),
+        };
+      }
+      assert.equal(attempt, 2, '只应发起一次续传请求');
+      const offset = firstLen;
+      return {
+        status: 206,
+        headers: { 'content-range': `bytes ${offset}-${pe.length - 1}/${pe.length}` },
+        body: toAsyncChunks(pe.subarray(offset), chunkSize),
+      };
+    };
+    const { download } = createDownloader({ fetchLike, env: {} });
+    const pauseSource = createPauseSource();
+    const controller = new AbortController();
+    const progress = [];
+    let settled = false;
+    const pending = download(
+      'https://custom.test',
+      '1.0.166',
+      WIN_X64,
+      dir,
+      controller.signal,
+      pauseSource.token,
+      (item) => progress.push(item),
+    );
+    pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await waiting;
+    assert.ok(await waitForFileBytes(dir, firstChunk), '首块应已写入 .part');
+    assert.equal(pauseSource.pause(), true);
+    assert.equal(pauseSource.pause(), false, '重复暂停应幂等');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(settled, false, '暂停期间下载不得结束');
+    const part = (await readdir(dir)).find((name) => name.startsWith('.part.'));
+    assert.ok(part, '暂停期间必须保留 .part');
+    assert.ok((await readFile(path.join(dir, part))).equals(firstChunk));
+    assert.equal(assetRequests.length, 1, '暂停期间不得发新请求');
+    assert.equal(pauseSource.isPaused(), true);
+    assert.equal(pauseSource.resume(), true);
+    assert.equal(pauseSource.resume(), false, '未暂停时恢复应返回 false');
+
+    const out = await pending;
+    assert.equal(out.size, pe.length);
+    assert.equal(out.sha256, sha256(pe));
+    assert.ok((await readFile(out.tempPath)).equals(pe), '续传后字节必须与源完全一致');
+    assert.deepEqual(assetRequests, [{ range: undefined }, { range: `bytes=${firstLen}-` }]);
+    assert.deepEqual(await readdir(dir), [path.basename(out.tempPath)]);
+    // 206 Content-Range 携带总大小，续传时已在首包报告 offset 与总字节，最终报告完整大小
+    assert.ok(
+      progress.some((item) => item.downloaded === firstLen && item.total === pe.length),
+      '206 响应应报告已写 offset 与总大小',
+    );
+    assert.deepEqual(progress[progress.length - 1], {
+      downloaded: pe.length,
+      total: pe.length,
+    });
+  });
+});
+
+test('下载进度回调：初始 0/总大小并随写入字节推进（200 Content-Length）', async () => {
+  await withTempDir(async (dir) => {
+    const pe = makePe('x64', MiB + 16384);
+    const fetchLike = async (url) => {
+      if (String(url).endsWith('/SHA256SUMS')) {
+        return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+      }
+      return fakeRes({
+        status: 200,
+        headers: { 'content-length': String(pe.length) },
+        body: pe,
+      });
+    };
+    const { download } = createDownloader({ fetchLike, env: {} });
+    const progress = [];
+    const out = await download(
+      'https://custom.test',
+      '1.0.166',
+      WIN_X64,
+      dir,
+      new AbortController().signal,
+      undefined,
+      (item) => progress.push(item),
+    );
+    assert.equal(out.size, pe.length);
+    assert.deepEqual(progress[0], { downloaded: 0, total: pe.length });
+    assert.deepEqual(progress[progress.length - 1], {
+      downloaded: pe.length,
+      total: pe.length,
+    });
+    for (let i = 1; i < progress.length; i += 1) {
+      assert.ok(progress[i].downloaded >= progress[i - 1].downloaded, '进度不得回退');
+      assert.equal(progress[i].total, pe.length);
+    }
+    assert.ok(
+      progress.some((item) => item.downloaded > 0 && item.downloaded < pe.length),
+      '应报告中间进度',
+    );
+  });
+});
+
+test('续传时服务端忽略 Range 返回 200、416 或 Content-Range 不符：丢弃部分并完整重下', async () => {
+  const pe = makePe('x64', MiB + 16384);
+  const chunkSize = 65536;
+  const firstChunk = pe.subarray(0, chunkSize);
+  const firstLen = firstChunk.length;
+
+  for (const scenario of ['ignore-range', 'status-416', 'bad-content-range']) {
+    await withTempDir(async (dir) => {
+      let markWaiting;
+      const waiting = new Promise((resolve) => {
+        markWaiting = resolve;
+      });
+      let attempt = 0;
+      const assetRequests = [];
+      const fetchLike = async (url, init) => {
+        if (String(url).endsWith('/SHA256SUMS')) {
+          return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+        }
+        attempt += 1;
+        assetRequests.push({ range: init.headers.range });
+        if (attempt === 1) {
+          return {
+            status: 200,
+            headers: {},
+            body: hangingBody(firstChunk, init.signal, markWaiting),
+          };
+        }
+        if (attempt === 2) {
+          if (scenario === 'status-416') return fakeRes({ status: 416, body: 'range' });
+          if (scenario === 'bad-content-range') {
+            return {
+              status: 206,
+              headers: { 'content-range': `bytes 0-${pe.length - 1}/${pe.length}` },
+              body: toAsyncChunks(pe),
+            };
+          }
+          return fakeRes({ status: 200, body: pe, headers: {} });
+        }
+        return fakeRes({ status: 200, body: pe });
+      };
+      const { download } = createDownloader({ fetchLike, env: {} });
+      const pauseSource = createPauseSource();
+      const pending = download(
+        'https://custom.test',
+        '1.0.166',
+        WIN_X64,
+        dir,
+        new AbortController().signal,
+        pauseSource.token,
+      );
+      await waiting;
+      assert.ok(await waitForFileBytes(dir, firstChunk));
+      pauseSource.pause();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      pauseSource.resume();
+      const out = await pending;
+      assert.equal(out.size, pe.length, scenario);
+      assert.ok((await readFile(out.tempPath)).equals(pe), `${scenario} 最终文件必须完整`);
+      if (scenario === 'ignore-range') {
+        // 服务端返回 200 完整内容时直接以本次响应从头写入，无需第三次请求
+        assert.equal(attempt, 2, scenario);
+        assert.deepEqual(
+          assetRequests.map((item) => item.range),
+          [undefined, `bytes=${firstLen}-`],
+          scenario,
+        );
+      } else {
+        assert.equal(attempt, 3, `${scenario} 应重启一次`);
+        assert.deepEqual(
+          assetRequests.map((item) => item.range),
+          [undefined, `bytes=${firstLen}-`, undefined],
+          `${scenario} 重启请求不得再带 Range`,
+        );
+      }
+      assert.deepEqual(await readdir(dir), [path.basename(out.tempPath)]);
+    });
+  }
+});
+
+test('续传持续异常时达到重启上限并清理 .part', async () => {
+  await withTempDir(async (dir) => {
+    const pe = makePe('x64');
+    let assetRequests = 0;
+    const fetchLike = async (url) => {
+      if (String(url).endsWith('/SHA256SUMS')) {
+        return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+      }
+      assetRequests += 1;
+      return {
+        status: 206,
+        headers: { 'content-range': `bytes 0-${pe.length - 1}/${pe.length}` },
+        body: toAsyncChunks(pe),
+      };
+    };
+    const { download } = createDownloader({ fetchLike, env: {} });
+    await assert.rejects(
+      download(
+        'https://custom.test',
+        '1.0.166',
+        WIN_X64,
+        dir,
+        new AbortController().signal,
+        createPauseSource().token,
+      ),
+      { code: 'range-restart-limit' },
+    );
+    assert.equal(assetRequests, 3, '0 偏移收到 206 也应有限次重启后报错');
+    assert.deepEqual(await readdir(dir), []);
+  });
+});
+
+test('暂停后取消：清理 .part、拒绝 aborted、不发后续请求且不换默认源', async () => {
+  await withTempDir(async (dir) => {
+    const pe = makePe('x64');
+    const firstChunk = pe.subarray(0, 4096);
+    let markWaiting;
+    const waiting = new Promise((resolve) => {
+      markWaiting = resolve;
+    });
+    const hosts = new Set();
+    const fetchLike = async (url, init) => {
+      hosts.add(new URL(String(url)).host);
+      if (String(url).endsWith('/SHA256SUMS')) {
+        return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+      }
+      return { status: 200, headers: {}, body: hangingBody(firstChunk, init.signal, markWaiting) };
+    };
+    const { download } = createDownloader({ fetchLike, env: {} });
+    const pauseSource = createPauseSource();
+    const controller = new AbortController();
+    const pending = download('', '1.0.166', WIN_X64, dir, controller.signal, pauseSource.token);
+    await waiting;
+    assert.ok(await waitForFileBytes(dir, firstChunk));
+    pauseSource.pause();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await readdir(dir)).length, 1, '暂停时应保留 .part');
+    controller.abort();
+    await assert.rejects(pending, (err) => err.code === 'aborted' || err.name === 'AbortError');
+    assert.deepEqual(await readdir(dir), [], '取消后必须清理 .part');
+    assert.deepEqual([...hosts], ['d.officecli.ai'], '取消不得触发换源重试');
+  });
+});
+
+test('清单请求期间暂停：中止后恢复重试清单并正常完成下载', async () => {
+  await withTempDir(async (dir) => {
+    const pe = makePe('x64');
+    let manifestAttempts = 0;
+    let assetAttempts = 0;
+    let markWaiting;
+    const waiting = new Promise((resolve) => {
+      markWaiting = resolve;
+    });
+    const fetchLike = async (url, init) => {
+      if (String(url).endsWith('/SHA256SUMS')) {
+        manifestAttempts += 1;
+        if (manifestAttempts === 1) {
+          markWaiting();
+          await new Promise((_resolve, reject) => {
+            init.signal.addEventListener(
+              'abort',
+              () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+              { once: true },
+            );
+          });
+        }
+        return fakeRes({ body: makeSums([[WIN_X64, sha256(pe)]]) });
+      }
+      assetAttempts += 1;
+      return fakeRes({ body: pe });
+    };
+    const { download } = createDownloader({ fetchLike, env: {} });
+    const pauseSource = createPauseSource();
+    const pending = download(
+      'https://custom.test',
+      '1.0.166',
+      WIN_X64,
+      dir,
+      new AbortController().signal,
+      pauseSource.token,
+    );
+    await waiting;
+    pauseSource.pause();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(manifestAttempts, 1);
+    pauseSource.resume();
+    const out = await pending;
+    assert.equal(manifestAttempts, 2, '恢复后应重试清单请求');
+    assert.equal(assetAttempts, 1);
+    assert.ok((await readFile(out.tempPath)).equals(pe));
+  });
 });

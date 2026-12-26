@@ -14,7 +14,13 @@ import { access, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unl
 import os from 'node:os';
 import path from 'node:path';
 import { assetFor, detectLibc } from './release.js';
-import { createDownloader, normalizeSource, type Downloader } from './download.js';
+import {
+  createDownloader,
+  createPauseSource,
+  normalizeSource,
+  type Downloader,
+  type PauseSource,
+} from './download.js';
 import { OfficeCliError, fail } from './errors.js';
 
 export const BASELINE_VERSION = '1.0.166';
@@ -51,9 +57,23 @@ export interface RuntimeStatus {
   installed: Array<Manifest & { path: string }>;
   effective: Binary | null;
   source: string;
-  progress: { version: string; active: boolean } | null;
+  progress: InstallProgress | null;
   lastCheck: string | null;
   guide: string;
+}
+
+/** 正在进行的安装进度：paused 表示用户已暂停下载，pausable 表示当前阶段允许暂停。 */
+export interface InstallProgress {
+  version: string;
+  active: boolean;
+  paused: boolean;
+  pausable: boolean;
+  /** 已写入临时文件的字节数（下载完成后为资产完整大小）。 */
+  downloaded: number;
+  /** 资产总字节数；响应头未提供总长度时为 null。 */
+  total: number | null;
+  /** 最近约 3 秒的平均下载速度（字节/秒）；暂停、校验阶段或样本不足时为 null。 */
+  bytesPerSecond: number | null;
 }
 
 export interface RuntimeDeps {
@@ -63,6 +83,8 @@ export interface RuntimeDeps {
   libc?: 'glibc' | 'musl';
   env?: Record<string, string | undefined>;
   now?: () => Date;
+  /** 单调时钟（毫秒），仅用于计算下载速度；默认 performance.now。 */
+  clock?: () => number;
   runVersion?: (bin: string, expectedVersion?: string) => Promise<{ ok: boolean; output: string }>;
   smokeTimeoutMs?: number;
   homedir?: string;
@@ -78,12 +100,33 @@ export interface Runtime {
   readonly home: string;
   bundleDir(version: string): string;
   install(version?: string, signal?: AbortSignal): Promise<Binary>;
+  /** 暂停当前下载中的安装并保留已下载进度；无进行中下载或已过下载阶段时报错。 */
+  pauseInstall(): Promise<{ version: string; changed: boolean }>;
+  /** 恢复已暂停的下载（Range 断点续传）。 */
+  resumeInstall(): Promise<{ version: string }>;
+  /** 取消当前安装：中止下载、清理临时文件与新目录，不触碰已装旧版本；等待清理完成。 */
+  cancelInstall(): Promise<{ version: string; completed: boolean }>;
   check(): Promise<string>;
   rollback(version: string): Promise<Binary>;
   resolve(entry: 'dsh' | 'mcp', explicit?: string): Promise<Binary>;
   status(): Promise<RuntimeStatus>;
   configure(patch: Partial<Settings>): Promise<Settings>;
 }
+
+interface InstallTask {
+  readonly version: string;
+  readonly controller: AbortController;
+  readonly pauseSource: PauseSource;
+  phase: 'downloading' | 'activating';
+  completed: boolean;
+  promise: Promise<Binary>;
+  downloaded: number;
+  total: number | null;
+  samples: Array<{ at: number; bytes: number }>;
+}
+
+/** 下载速度取最近窗口内的平均字节速率。 */
+const SPEED_WINDOW_MS = 3000;
 
 const DEFAULT_SETTINGS: Settings = {
   runtimeVersion: '',
@@ -235,14 +278,64 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
   const arch = deps.arch ?? process.arch;
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
+  const clock = deps.clock ?? (() => performance.now());
   const downloader = deps.downloader ?? createDownloader();
   const timeoutMs = deps.smokeTimeoutMs ?? SMOKE_TIMEOUT_MS;
   const runVersion = deps.runVersion ?? makeDefaultRunVersion(timeoutMs);
   const settingsPath = path.join(root, 'settings.json');
   const runtimeRoot = path.join(root, 'runtime');
   const inflight = new Map<string, Promise<Binary>>();
-  let progress: { version: string; active: boolean } | null = null;
+  const tasks = new Set<InstallTask>();
   let lastCheck: string | null = null;
+
+  /** 当前可被暂停/取消的安装任务（最新创建且未结束者）。 */
+  function currentTask(): InstallTask | null {
+    let latest: InstallTask | null = null;
+    for (const task of tasks) latest = task;
+    return latest;
+  }
+
+  /** 清空速度样本：暂停、恢复、重下或进入校验时避免跨阶段产出失真速率。 */
+  function resetSpeed(task: InstallTask): void {
+    task.samples = [];
+  }
+
+  function recordProgress(task: InstallTask, downloaded: number, total: number | null): void {
+    task.downloaded = downloaded;
+    task.total = total;
+    const at = clock();
+    const samples = task.samples;
+    const last = samples[samples.length - 1];
+    // Range 重启或服务端重下导致进度回退：丢弃旧样本，避免出现负速率
+    if (last && downloaded < last.bytes) samples.length = 0;
+    const tail = samples[samples.length - 1];
+    if (!tail || downloaded > tail.bytes) samples.push({ at, bytes: downloaded });
+    const cutoff = at - SPEED_WINDOW_MS;
+    while (samples.length > 2 && (samples[1]?.at ?? at) < cutoff) samples.shift();
+  }
+
+  function currentSpeedBps(task: InstallTask): number | null {
+    if (task.phase !== 'downloading' || task.pauseSource.isPaused()) return null;
+    const samples = task.samples;
+    if (samples.length < 2) return null;
+    const current = clock();
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    if (!first || !last) return null;
+    if (current - first.at > SPEED_WINDOW_MS) {
+      while (samples.length > 1 && current - (samples[0]?.at ?? current) > SPEED_WINDOW_MS) {
+        samples.shift();
+      }
+    }
+    if (samples.length < 2) return null;
+    const head = samples[0];
+    const tail = samples[samples.length - 1];
+    if (!head || !tail) return null;
+    const elapsedMs = current - head.at;
+    const bytes = tail.bytes - head.bytes;
+    if (elapsedMs <= 0 || bytes <= 0) return null;
+    return Math.round((bytes * 1000) / elapsedMs);
+  }
 
   async function readSettings(): Promise<Settings> {
     try {
@@ -343,52 +436,107 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     await mkdir(dir, { recursive: true });
     const settings = await readSettings();
     const source = settings.binarySource;
-    progress = { version, active: true };
-    let tempPath: string | undefined;
-    const bin = binaryPath(version);
-    const existed = await stat(bin).then(() => true).catch(() => false);
+
+    const controller = new AbortController();
+    const pauseSource = createPauseSource();
+    const onExternalAbort = (): void => controller.abort();
+    if (signal !== undefined) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    let task: InstallTask;
+    const run = async (): Promise<Binary> => {
+      const bin = binaryPath(version);
+      const existed = await stat(bin).then(() => true).catch(() => false);
+      let tempPath: string | undefined;
+      try {
+        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        const dl = await downloader.download(
+          source,
+          version,
+          asset,
+          dir,
+          controller.signal,
+          pauseSource.token,
+          (progress) => {
+            recordProgress(task, progress.downloaded, progress.total);
+          },
+        );
+        tempPath = dl.tempPath;
+        // 下载已完成，不再可暂停；清掉可能同时落下的暂停标记并定格完整大小。
+        pauseSource.resume();
+        task.downloaded = dl.size;
+        task.total = dl.size;
+        resetSpeed(task);
+        task.phase = 'activating';
+        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        if (platform !== 'win32') {
+          const fh = await open(tempPath, 'r');
+          await fh.close().catch(() => undefined);
+          await import('node:fs/promises').then((fs) => fs.chmod(tempPath!, 0o755));
+        }
+        // 同目录原子改名；旧版本目录不会被触碰。
+        await rename(tempPath, bin);
+        tempPath = undefined;
+        let smokeTimer: ReturnType<typeof setTimeout> | undefined;
+        const smoke = await Promise.race([
+          runVersion(bin, version),
+          new Promise<{ ok: boolean; output: string }>((resolve) => {
+            smokeTimer = setTimeout(() => resolve({ ok: false, output: '冒烟检查超时' }), timeoutMs + 100);
+          }),
+        ]);
+        if (smokeTimer) clearTimeout(smokeTimer);
+        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        if (!smoke.ok) {
+          throw fail('smoke-failed', `OfficeCLI ${version} 冒烟检查失败（--version 输出异常或超时）：${smoke.output.slice(0, 200)}`);
+        }
+        const manifest: Manifest = {
+          version,
+          asset,
+          source: dl.source,
+          sha256: dl.sha256,
+          size: dl.size,
+          installedAt: now().toISOString(),
+        };
+        await writeJsonAtomic(path.join(dir, 'manifest.json'), manifest);
+        const current = await readSettings();
+        await writeSettings({ ...current, runtimeVersion: version });
+        task.completed = true;
+        return { path: bin, version, asset };
+      } catch (err) {
+        if (tempPath) await unlink(tempPath).catch(() => undefined);
+        if (!existed) await unlink(bin).catch(() => undefined);
+        if (!existed) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        // 取消信号触发的失败统一归一为 aborted（即便注入的下载器只抛普通 AbortError）。
+        if (controller.signal.aborted) {
+          const canceled = fail('aborted', '安装已取消');
+          canceled.name = 'AbortError';
+          throw canceled;
+        }
+        throw err;
+      }
+    };
+
+    task = {
+      version,
+      controller,
+      pauseSource,
+      phase: 'downloading',
+      completed: false,
+      promise: undefined as unknown as Promise<Binary>,
+      downloaded: 0,
+      total: null,
+      samples: [],
+    };
+    const promise = run();
+    task.promise = promise;
+    tasks.add(task);
     try {
-      const dl = await downloader.download(source, version, asset, dir, signal ?? new AbortController().signal);
-      tempPath = dl.tempPath;
-      if (signal?.aborted) throw fail('aborted', '安装已取消');
-      if (platform !== 'win32') {
-        const fh = await open(tempPath, 'r');
-        await fh.close().catch(() => undefined);
-        await import('node:fs/promises').then((fs) => fs.chmod(tempPath!, 0o755));
-      }
-      // 同目录原子改名；旧版本目录不会被触碰。
-      await rename(tempPath, bin);
-      tempPath = undefined;
-      let smokeTimer: ReturnType<typeof setTimeout> | undefined;
-      const smoke = await Promise.race([
-        runVersion(bin, version),
-        new Promise<{ ok: boolean; output: string }>((resolve) => {
-          smokeTimer = setTimeout(() => resolve({ ok: false, output: '冒烟检查超时' }), timeoutMs + 100);
-        }),
-      ]);
-      if (smokeTimer) clearTimeout(smokeTimer);
-      if (!smoke.ok) {
-        throw fail('smoke-failed', `OfficeCLI ${version} 冒烟检查失败（--version 输出异常或超时）：${smoke.output.slice(0, 200)}`);
-      }
-      const manifest: Manifest = {
-        version,
-        asset,
-        source: dl.source,
-        sha256: dl.sha256,
-        size: dl.size,
-        installedAt: now().toISOString(),
-      };
-      await writeJsonAtomic(path.join(dir, 'manifest.json'), manifest);
-      const current = await readSettings();
-      await writeSettings({ ...current, runtimeVersion: version });
-      return { path: bin, version, asset };
-    } catch (err) {
-      if (tempPath) await unlink(tempPath).catch(() => undefined);
-      if (!existed) await unlink(bin).catch(() => undefined);
-      if (!existed) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-      throw err;
+      return await promise;
     } finally {
-      progress = null;
+      tasks.delete(task);
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -461,12 +609,23 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     } else {
       guide = `已就绪：OfficeCLI ${effective.version}（${effective.asset}）。`;
     }
+    const activeTask = currentTask();
     return {
       settings,
       installed,
       effective,
       source: settings.binarySource === '' ? '默认（官方镜像优先，GitHub 兜底）' : settings.binarySource,
-      progress,
+      progress: activeTask
+        ? {
+            version: activeTask.version,
+            active: true,
+            paused: activeTask.pauseSource.isPaused(),
+            pausable: activeTask.phase === 'downloading',
+            downloaded: activeTask.downloaded,
+            total: activeTask.total,
+            bytesPerSecond: currentSpeedBps(activeTask),
+          }
+        : null,
       lastCheck,
       guide,
     };
@@ -495,6 +654,44 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       } finally {
         inflight.delete(key);
       }
+    },
+
+    async pauseInstall(): Promise<{ version: string; changed: boolean }> {
+      const task = currentTask();
+      if (!task) throw fail('no-active-install', '当前没有正在进行的 OfficeCLI 下载，无法暂停');
+      if (task.phase !== 'downloading') {
+        throw fail(
+          'not-pausable',
+          `OfficeCLI ${task.version} 正在校验或启用，无法暂停；请等待完成或直接取消安装`,
+        );
+      }
+      const changed = task.pauseSource.pause();
+      if (changed) resetSpeed(task);
+      return { version: task.version, changed };
+    },
+
+    async resumeInstall(): Promise<{ version: string }> {
+      const task = currentTask();
+      if (!task) throw fail('no-active-install', '当前没有已暂停的 OfficeCLI 下载，无法继续');
+      if (task.phase !== 'downloading' || !task.pauseSource.isPaused()) {
+        throw fail('not-paused', `OfficeCLI ${task.version} 当前未处于暂停状态`);
+      }
+      task.pauseSource.resume();
+      resetSpeed(task);
+      return { version: task.version };
+    },
+
+    async cancelInstall(): Promise<{ version: string; completed: boolean }> {
+      const task = currentTask();
+      if (!task) throw fail('no-active-install', '当前没有正在进行的 OfficeCLI 安装，无法取消');
+      task.controller.abort();
+      task.pauseSource.resume();
+      // 等待安装流程完成清理（临时 .part 与新目录）；预期以 aborted 拒绝。
+      await task.promise.then(
+        () => undefined,
+        () => undefined,
+      );
+      return { version: task.version, completed: task.completed };
     },
 
     async check(): Promise<string> {

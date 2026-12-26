@@ -66,7 +66,7 @@ function makeRuntime(initial = {}) {
             }
           : null,
         source: state.settings.binarySource || '默认（官方镜像优先，GitHub 兜底）',
-        progress: null,
+        progress: state.progress ?? null,
         lastCheck: null,
         guide: state.current
           ? `已就绪：OfficeCLI ${state.current}。`
@@ -332,6 +332,60 @@ test('settings 只允许清理模式/预览偏好/下载源，拒绝注入可执
   }
 });
 
+test('状态文本按大小展示下载进度与速度、暂停与校验阶段', async () => {
+  const { probe } = makeProbe();
+  {
+    const { rt } = makeRuntime({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: false,
+        pausable: true,
+        downloaded: 1572864,
+        total: 4194304,
+        bytesPerSecond: 524288,
+      },
+    });
+    const res = await control(rt, { action: 'status' }, { probe });
+    assert.equal(res.ok, true);
+    assert.match(res.text, /正在下载：1\.0\.167（1\.5 MB \/ 4\.0 MB（37%），512\.0 KB\/s）/);
+    assert.equal(res.data.status.progress.downloaded, 1572864);
+  }
+  {
+    const { rt } = makeRuntime({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: true,
+        pausable: true,
+        downloaded: 1572864,
+        total: null,
+        bytesPerSecond: null,
+      },
+    });
+    const res = await control(rt, { action: 'status' }, { probe });
+    assert.match(
+      res.text,
+      /已暂停安装：1\.0\.167（已下载 1\.5 MB，已保留已下载进度，可继续或取消）/,
+    );
+  }
+  {
+    const { rt } = makeRuntime({
+      progress: {
+        version: '1.0.167',
+        active: true,
+        paused: false,
+        pausable: false,
+        downloaded: 4194304,
+        total: 4194304,
+        bytesPerSecond: null,
+      },
+    });
+    const res = await control(rt, { action: 'status' }, { probe });
+    assert.match(res.text, /正在校验并启用：1\.0\.167（4\.0 MB \/ 4\.0 MB）/);
+  }
+});
+
 test('动作白名单拒绝额外字段，运行期错误转为可纠正中文诊断', async () => {
   const { rt, state } = makeRuntime();
   const { probe } = makeProbe();
@@ -365,4 +419,118 @@ test('动作白名单拒绝额外字段，运行期错误转为可纠正中文�
   assert.match(failed.text, /冒烟检查失败/);
   assert.match(failed.text, /检查二进制是否可执行/);
   assert.equal(failed.data.code, 'smoke-failed');
+});
+
+test('下载暂停/继续/取消动作：映射运行时、返回最新状态并拒绝额外字段', async () => {
+  const { probe } = makeProbe();
+  const calls = [];
+  const { rt, state } = makeRuntime();
+  let pauseReply = { version: '1.0.167', changed: true };
+  rt.pauseInstall = async () => {
+    calls.push('pause');
+    return pauseReply;
+  };
+  rt.resumeInstall = async () => {
+    calls.push('resume');
+    return { version: '1.0.167' };
+  };
+  let cancelReply = { version: '1.0.167', completed: false };
+  rt.cancelInstall = async () => {
+    calls.push('cancel');
+    return cancelReply;
+  };
+
+  const paused = await control(rt, { action: 'pause' }, { probe });
+  assert.equal(paused.ok, true);
+  assert.match(paused.text, /已暂停 OfficeCLI 1\.0\.167 下载/);
+  assert.match(paused.text, /断点续传/);
+  assert.equal(paused.data.version, '1.0.167');
+  assert.equal(paused.data.changed, true);
+  assert.equal(paused.data.status.settings.runtimeVersion, '1.0.166');
+  assert.equal('progress' in paused.data.status, true);
+
+  pauseReply = { version: '1.0.167', changed: false };
+  const pausedAgain = await control(rt, { action: 'pause' }, { probe });
+  assert.equal(pausedAgain.ok, true);
+  assert.match(pausedAgain.text, /已处于暂停状态/);
+  assert.equal(pausedAgain.data.changed, false);
+
+  const resumed = await control(rt, { action: 'resume' }, { probe });
+  assert.equal(resumed.ok, true);
+  assert.match(resumed.text, /已继续下载 OfficeCLI 1\.0\.167/);
+  assert.equal(resumed.data.version, '1.0.167');
+  assert.equal(resumed.data.status.settings.runtimeVersion, '1.0.166');
+
+  const cancelled = await control(rt, { action: 'cancel' }, { probe });
+  assert.equal(cancelled.ok, true);
+  assert.match(cancelled.text, /已取消 OfficeCLI 1\.0\.167 安装/);
+  assert.match(cancelled.text, /临时下载文件已清理/);
+  assert.equal(cancelled.data.completed, false);
+
+  cancelReply = { version: '1.0.167', completed: true };
+  const cancelLate = await control(rt, { action: 'cancel' }, { probe });
+  assert.equal(cancelLate.ok, true);
+  assert.match(cancelLate.text, /已完成，取消请求未生效/);
+  assert.equal(cancelLate.data.completed, true);
+  assert.deepEqual(calls, ['pause', 'pause', 'resume', 'cancel', 'cancel']);
+
+  // 额外字段一律拒绝，不触发运行时动作
+  const forged = await control(rt, { action: 'pause', version: '1.0.167' }, { probe });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.data.code, 'invalid-action');
+  assert.match(forged.text, /不接受字段/);
+  assert.deepEqual(calls, ['pause', 'pause', 'resume', 'cancel', 'cancel']);
+
+  // 无活动安装/未暂停/不可暂停等业务错误转为中文诊断与稳定错误码
+  const unpatched = makeRuntime();
+  unpatched.rt.pauseInstall = async () => {
+    throw new OfficeCliError('no-active-install', '当前没有正在进行的 OfficeCLI 下载，无法暂停');
+  };
+  const idlePause = await control(unpatched.rt, { action: 'pause' }, { probe });
+  assert.equal(idlePause.ok, false);
+  assert.equal(idlePause.data.code, 'no-active-install');
+  assert.match(idlePause.text, /无法暂停/);
+
+  const conflictRt = makeRuntime().rt;
+  conflictRt.pauseInstall = async () => {
+    throw new OfficeCliError('not-pausable', 'OfficeCLI 1.0.167 正在校验或启用，无法暂停');
+  };
+  conflictRt.resumeInstall = async () => {
+    throw new OfficeCliError('no-active-install', '当前没有已暂停的 OfficeCLI 下载，无法继续');
+  };
+  conflictRt.cancelInstall = async () => {
+    throw new OfficeCliError('no-active-install', '当前没有正在进行的 OfficeCLI 安装，无法取消');
+  };
+  const notPausable = await control(conflictRt, { action: 'pause' }, { probe });
+  assert.equal(notPausable.ok, false);
+  assert.equal(notPausable.data.code, 'not-pausable');
+  assert.match(notPausable.text, /无法暂停/);
+  const noPaused = await control(conflictRt, { action: 'resume' }, { probe });
+  assert.equal(noPaused.data.code, 'no-active-install');
+  const noCancel = await control(conflictRt, { action: 'cancel' }, { probe });
+  assert.equal(noCancel.data.code, 'no-active-install');
+  assert.match(noCancel.text, /无法取消/);
+
+  // 安装被用户取消：归一为“安装已取消，未启用新版本。”与 code=aborted
+  const aborting = makeRuntime({
+    installError: Object.assign(
+      new OfficeCliError('aborted', 'OfficeCLI 下载或版本探测已被调用方取消'),
+      {
+        name: 'AbortError',
+      },
+    ),
+  });
+  const aborted = await control(aborting.rt, { action: 'install', version: '1.0.167' }, { probe });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.text, '安装已取消，未启用新版本。');
+  assert.equal(aborted.data.code, 'aborted');
+  assert.equal(
+    aborting.state.calls.some((c) => c.op === 'install'),
+    true,
+  );
+  assert.equal(
+    state.calls.some((c) => ['install', 'check', 'configure', 'rollback'].includes(c.op)),
+    false,
+    '暂停/继续/取消之外的副作用不得因 pause/resume/cancel 或伪造请求发生',
+  );
 });

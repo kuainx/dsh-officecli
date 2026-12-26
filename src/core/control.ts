@@ -11,6 +11,7 @@ import { probe as defaultProbe, type BackendStatus, type ProbeDeps } from './pre
 import type {
   CleanupMode,
   ControlResult,
+  InstallProgress,
   PreviewBackend,
   Runtime,
   RuntimeStatus,
@@ -26,6 +27,9 @@ export interface SettingsPatch {
 export type ControlAction =
   | { action: 'status' }
   | { action: 'install'; version?: string }
+  | { action: 'pause' }
+  | { action: 'resume' }
+  | { action: 'cancel' }
   | { action: 'check' }
   | { action: 'update'; version?: string }
   | { action: 'rollback'; version: string }
@@ -117,7 +121,10 @@ function parseAction(action: unknown): ControlAction {
   switch (name) {
     case 'status':
     case 'check':
-    case 'probe': {
+    case 'probe':
+    case 'pause':
+    case 'resume':
+    case 'cancel': {
       rejectExtraFields(`动作 ${name}`, action, ['action']);
       return { action: name };
     }
@@ -176,6 +183,33 @@ function formatBackends(backends: readonly BackendStatus[]): string {
   return lines.join('\n');
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+}
+
+function progressSizeParts(progress: InstallProgress): { size: string; percent: number | null } {
+  const downloaded =
+    typeof progress.downloaded === 'number' && Number.isFinite(progress.downloaded)
+      ? Math.max(0, progress.downloaded)
+      : 0;
+  const total =
+    typeof progress.total === 'number' && Number.isFinite(progress.total) && progress.total > 0
+      ? progress.total
+      : null;
+  if (total === null)
+    return { size: downloaded > 0 ? `已下载 ${formatByteSize(downloaded)}` : '', percent: null };
+  const percent = Math.min(100, Math.max(0, Math.floor((downloaded / total) * 100)));
+  return { size: `${formatByteSize(downloaded)} / ${formatByteSize(total)}`, percent };
+}
+
 function formatRuntimeStatus(status: RuntimeStatus): string {
   const lines: string[] = [];
   if (status.effective) {
@@ -190,7 +224,35 @@ function formatRuntimeStatus(status: RuntimeStatus): string {
     `已安装版本：${status.installed.length > 0 ? status.installed.map((item) => item.version).join('、') : '无'}`,
   );
   lines.push(`下载源：${status.source || '默认（官方镜像优先，GitHub 兜底）'}`);
-  if (status.progress?.active) lines.push(`正在安装：${status.progress.version}…`);
+  if (status.progress?.active) {
+    const progress = status.progress;
+    const { size, percent } = progressSizeParts(progress);
+    const percentText = percent === null ? '' : `（${percent}%）`;
+    const speedText =
+      typeof progress.bytesPerSecond === 'number' && progress.bytesPerSecond > 0
+        ? formatByteSize(progress.bytesPerSecond) + '/s'
+        : '';
+    if (progress.paused) {
+      lines.push(
+        size === ''
+          ? `已暂停安装：${progress.version}（已保留已下载进度，可继续或取消）`
+          : `已暂停安装：${progress.version}（${size}，已保留已下载进度，可继续或取消）`,
+      );
+    } else if (progress.pausable) {
+      const parts = [`${size}${percentText}`, speedText].filter((item) => item !== '');
+      lines.push(
+        parts.length > 0
+          ? `正在下载：${progress.version}（${parts.join('，')}）`
+          : `正在下载：${progress.version}…`,
+      );
+    } else {
+      lines.push(
+        size === ''
+          ? `正在校验并启用：${progress.version}…`
+          : `正在校验并启用：${progress.version}（${size}）`,
+      );
+    }
+  }
   if (status.lastCheck) lines.push(`最近检查更新：${status.lastCheck}`);
   lines.push(
     `清理模式：${status.settings.cleanupMode}；预览偏好：${status.settings.previewBackend}`,
@@ -233,6 +295,37 @@ async function runControl(
         ok: true,
         text: `OfficeCLI ${binary.version} 已安装并生效。\n${formatRuntimeStatus(status)}`,
         data: { version: binary.version, status },
+      };
+    }
+    case 'pause': {
+      const result = await rt.pauseInstall();
+      const status = await rt.status();
+      return {
+        ok: true,
+        text: result.changed
+          ? `已暂停 OfficeCLI ${result.version} 下载，已保留已下载进度；点「继续」可断点续传。`
+          : `OfficeCLI ${result.version} 下载已处于暂停状态。`,
+        data: { version: result.version, changed: result.changed, status },
+      };
+    }
+    case 'resume': {
+      const result = await rt.resumeInstall();
+      const status = await rt.status();
+      return {
+        ok: true,
+        text: `已继续下载 OfficeCLI ${result.version}。`,
+        data: { version: result.version, status },
+      };
+    }
+    case 'cancel': {
+      const result = await rt.cancelInstall();
+      const status = await rt.status();
+      return {
+        ok: true,
+        text: result.completed
+          ? `OfficeCLI ${result.version} 安装已完成，取消请求未生效。`
+          : `已取消 OfficeCLI ${result.version} 安装，未启用新版本，临时下载文件已清理。`,
+        data: { version: result.version, completed: result.completed, status },
       };
     }
     case 'check': {
@@ -333,6 +426,9 @@ export async function control(
     return await runControl(rt, parsed, deps);
   } catch (err) {
     if (err instanceof OfficeCliError) {
+      if (err.code === 'aborted') {
+        return { ok: false, text: '安装已取消，未启用新版本。', data: { code: 'aborted' } };
+      }
       const suffix = err.hint ? `（${err.hint}）` : '';
       return {
         ok: false,

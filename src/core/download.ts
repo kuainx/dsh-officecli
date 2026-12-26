@@ -35,6 +35,8 @@ const HEAD_FALLBACK_STATUSES = new Set([400, 403, 405, 501]);
 const SENSITIVE_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const PREFIX_CAPTURE_BYTES = 8192;
+/** 断点续传遇到 Range 异常（服务端忽略/416/Content-Range 不符）时最多从头重启次数。 */
+const MAX_RANGE_RESTARTS = 2;
 
 /** 8 种官方原生资产文件名白名单（同时满足 officecli- 前缀且排除 /、\、..、空白与控制字符）。 */
 const ASSET_RE =
@@ -53,6 +55,15 @@ export interface Download {
   /** 文件字节数。 */
   size: number;
 }
+
+/** 下载字节进度快照：downloaded 为当前文件已写入字节，total 为响应头声明的总字节（未知为 null）。 */
+export interface DownloadProgress {
+  downloaded: number;
+  total: number | null;
+}
+
+/** 进度回调；每次调用应快速返回，回调异常由下载器吞掉，不影响下载与校验。 */
+export type DownloadProgressListener = (progress: DownloadProgress) => void;
 
 /** 注入的 fetch 形态初始化参数（与 fetch / undici.fetch 兼容的子集）。 */
 export interface FetchLikeInit {
@@ -110,7 +121,98 @@ export interface Downloader {
     asset: string,
     dir: string,
     signal: AbortSignal,
+    pause?: PauseToken,
+    onProgress?: DownloadProgressListener,
   ): Promise<Download>;
+}
+
+/**
+ * 下载暂停令牌：由调用方（Runtime）持有并切换暂停状态；下载器用它中止在途请求、
+ * 等待恢复并以 Range 断点续传。取消由 signal 表示，暂停与取消互不混淆。
+ */
+export interface PauseToken {
+  /** 当前是否处于暂停状态（同步读取）。 */
+  isPaused(): boolean;
+  /** 订阅“进入暂停”事件（用于中止在途请求）；已暂停时立即回调。返回退订函数。 */
+  onPause(listener: () => void): () => void;
+  /** 等待解除暂停；signal 中止（取消安装）时以 aborted 错误拒绝。 */
+  waitUntilResumed(signal: AbortSignal): Promise<void>;
+}
+
+/** 由调用方控制的暂停源：token 交给下载器，pause/resume 由 Runtime 调用。 */
+export interface PauseSource {
+  readonly token: PauseToken;
+  isPaused(): boolean;
+  /** 切换为暂停；状态实际改变返回 true。 */
+  pause(): boolean;
+  /** 解除暂停并唤醒等待者；状态实际改变返回 true。 */
+  resume(): boolean;
+}
+
+/** 创建进程内暂停源（不触碰任何全局状态）。 */
+export function createPauseSource(): PauseSource {
+  let paused = false;
+  const listeners = new Set<() => void>();
+  const waiters = new Set<() => void>();
+  const token: PauseToken = {
+    isPaused: () => paused,
+    onPause(listener) {
+      if (paused) {
+        try {
+          listener();
+        } catch {
+          // 订阅方异常不得影响暂停状态切换
+        }
+        return () => {};
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    waitUntilResumed(signal) {
+      if (!paused) return Promise.resolve();
+      if (signal.aborted) return Promise.reject(abortError());
+      return new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          waiters.delete(onResume);
+          signal.removeEventListener('abort', onAbort);
+        };
+        const onResume = () => {
+          cleanup();
+          resolve();
+        };
+        const onAbort = () => {
+          cleanup();
+          reject(abortError());
+        };
+        waiters.add(onResume);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  };
+  return {
+    token,
+    isPaused: () => paused,
+    pause() {
+      if (paused) return false;
+      paused = true;
+      for (const listener of listeners) {
+        try {
+          listener();
+        } catch {
+          // 单个订阅回调失败不影响暂停状态切换
+        }
+      }
+      return true;
+    },
+    resume() {
+      if (!paused) return false;
+      paused = false;
+      for (const waiter of waiters) waiter();
+      return true;
+    },
+  };
 }
 
 type CodedError = Error & { code: string };
@@ -303,6 +405,15 @@ async function discardBody(res: FetchLikeResponse): Promise<void> {
   } catch {
     // 丢弃响应体失败不影响主流程错误抛出。
   }
+}
+
+/** 解析响应头里的十进制字节数；缺失或非法返回 null。 */
+function parseByteCount(value: string | undefined): number | null {
+  if (value === undefined) return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 /** 将不同形态的响应体统一为异步字节序列。 */
@@ -507,9 +618,10 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
     initialUrl: string,
     method: 'HEAD' | 'GET',
     signal: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ res: FetchLikeResponse; finalUrl: string }> => {
     let currentUrl = initialUrl;
-    let headers: Record<string, string> = { ...baseHeaders };
+    let headers: Record<string, string> = { ...baseHeaders, ...extraHeaders };
     let redirects = 0;
 
     for (;;) {
@@ -633,12 +745,58 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
     asset: string,
     dir: string,
     signal: AbortSignal,
+    pause?: PauseToken,
+    onProgress?: DownloadProgressListener,
   ): Promise<Download> => {
     if (signal.aborted) throw abortError();
     const immutableBase = `${base}/releases/download/${tag}`;
+    const report = (downloaded: number, total: number | null): void => {
+      if (!onProgress) return;
+      try {
+        onProgress({ downloaded, total });
+      } catch {
+        // 进度回调异常不得中断下载与校验
+      }
+    };
+
+    /** 暂停后等待恢复；取消时抛出 aborted。 */
+    const waitResume = async (): Promise<void> => {
+      if (!pause) return;
+      await pause.waitUntilResumed(signal);
+      if (signal.aborted) throw abortError();
+    };
+
+    /** 无状态请求（清单/HEAD）：暂停时中止在途请求，恢复后重试同一请求。 */
+    const requestPaused = async (
+      url: string,
+      method: 'HEAD' | 'GET',
+    ): Promise<{ res: FetchLikeResponse; finalUrl: string }> => {
+      for (;;) {
+        if (signal.aborted) throw abortError();
+        if (pause?.isPaused()) {
+          await waitResume();
+          continue;
+        }
+        const attempt = new AbortController();
+        const unregister = pause ? pause.onPause(() => attempt.abort()) : () => undefined;
+        try {
+          const combined = pause ? AbortSignal.any([signal, attempt.signal]) : signal;
+          return await requestFollowing(url, method, combined);
+        } catch (err) {
+          if (signal.aborted) throw abortError();
+          if (pause?.isPaused() || attempt.signal.aborted) {
+            await waitResume();
+            continue;
+          }
+          throw err;
+        } finally {
+          unregister();
+        }
+      }
+    };
 
     // 1) 先拉 SHA256SUMS 并解析唯一匹配摘要；拉不到或无匹配直接停止（HTTP 错误绝不换源）。
-    const sumsResult = await requestFollowing(`${immutableBase}/SHA256SUMS`, 'GET', signal);
+    const sumsResult = await requestPaused(`${immutableBase}/SHA256SUMS`, 'GET');
     if (sumsResult.res.status < 200 || sumsResult.res.status >= 300) {
       await discardBody(sumsResult.res);
       throw httpStatusError(sumsResult.res.status, `${immutableBase}/SHA256SUMS`);
@@ -652,12 +810,7 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
     if (signal.aborted) throw abortError();
 
     // 2) 下载固定版本资产并在 dir 下 wx 独占创建 .part 临时文件，边写边算 SHA256。
-    const assetResult = await requestFollowing(`${immutableBase}/${asset}`, 'GET', signal);
-    if (assetResult.res.status < 200 || assetResult.res.status >= 300) {
-      await discardBody(assetResult.res);
-      throw httpStatusError(assetResult.res.status, `${immutableBase}/${asset}`);
-    }
-
+    //    暂停：中止在途请求、保留 .part 与已写字节；恢复：带 Range: bytes=<offset>- 续传。
     await mkdir(dir, { recursive: true });
     const tempPath = path.join(dir, `.part.${process.pid}.${randomBytes(8).toString('hex')}`);
     let fh: FileHandle | undefined;
@@ -665,39 +818,163 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
     let succeeded = false;
 
     try {
-      fh = await open(tempPath, 'wx');
-      created = true;
-      const hash = createHash('sha256');
-      const prefixChunks: Buffer[] = [];
+      let offset = 0;
+      let hash = createHash('sha256');
+      let prefixChunks: Buffer[] = [];
       let prefixLen = 0;
-      let size = 0;
+      let restarts = 0;
 
-      for await (const chunk of iterateBody(assetResult.res.body)) {
-        if (signal.aborted) throw abortError();
-        hash.update(chunk);
-        size += chunk.length;
-        if (prefixLen < PREFIX_CAPTURE_BYTES) {
-          const take = chunk.subarray(0, Math.min(chunk.length, PREFIX_CAPTURE_BYTES - prefixLen));
-          prefixChunks.push(take);
-          prefixLen += take.length;
+      /** 丢弃已写入部分，下一次请求从头下载（非预取消，不计入失败）。 */
+      const resetForRestart = async (): Promise<void> => {
+        restarts += 1;
+        if (restarts > MAX_RANGE_RESTARTS) {
+          throw fail(
+            'range-restart-limit',
+            `资产 ${asset} 断点续传重启次数超过上限（${MAX_RANGE_RESTARTS}），已中止`,
+          );
         }
-        let written = 0;
-        while (written < chunk.length) {
-          const w = await fh.write(chunk, written, chunk.length - written);
-          if (w.bytesWritten <= 0)
-            throw fail('write-failed', '写入临时文件时提前终止（bytesWritten=0）');
-          written += w.bytesWritten;
+        offset = 0;
+        hash = createHash('sha256');
+        prefixChunks = [];
+        prefixLen = 0;
+        if (fh) await fh.truncate(0);
+        report(0, null);
+      };
+
+      for (;;) {
+        if (signal.aborted) throw abortError();
+        if (pause?.isPaused()) {
+          await waitResume();
+          continue;
+        }
+        const attempt = new AbortController();
+        const unregister = pause ? pause.onPause(() => attempt.abort()) : () => undefined;
+        let pausedHere = false;
+        try {
+          const combined = pause ? AbortSignal.any([signal, attempt.signal]) : signal;
+          const extra = offset > 0 ? { range: `bytes=${offset}-` } : undefined;
+          const assetResult = await requestFollowing(
+            `${immutableBase}/${asset}`,
+            'GET',
+            combined,
+            extra,
+          );
+          const status = assetResult.res.status;
+          let total: number | null = null;
+          if (status === 416 && offset > 0) {
+            await discardBody(assetResult.res);
+            await resetForRestart();
+            continue;
+          }
+          if (status === 200 && offset > 0) {
+            // 服务端忽略 Range：丢弃已写部分，用本次完整响应从头写入
+            await resetForRestart();
+            total = parseByteCount(getHeader(assetResult.res.headers, 'content-length'));
+          } else if (status === 206) {
+            if (offset === 0) {
+              await discardBody(assetResult.res);
+              await resetForRestart();
+              continue;
+            }
+            const rangeHeader = getHeader(assetResult.res.headers, 'content-range') ?? '';
+            const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(rangeHeader.trim());
+            if (!match || Number(match[1]) !== offset) {
+              await discardBody(assetResult.res);
+              await resetForRestart();
+              continue;
+            }
+            total = match[3] === '*' || match[3] === undefined ? null : parseByteCount(match[3]);
+          } else if (status < 200 || status >= 300) {
+            await discardBody(assetResult.res);
+            throw httpStatusError(status, `${immutableBase}/${asset}`);
+          } else {
+            total = parseByteCount(getHeader(assetResult.res.headers, 'content-length'));
+          }
+          if (pause?.isPaused()) {
+            await discardBody(assetResult.res);
+            await waitResume();
+            continue;
+          }
+          let handle = fh;
+          if (!handle) {
+            handle = await open(tempPath, 'wx');
+            fh = handle;
+            created = true;
+          }
+          report(offset, total);
+          const iterator = iterateBody(assetResult.res.body)[Symbol.asyncIterator]();
+          let streamEnded = false;
+          for (;;) {
+            if (signal.aborted) throw abortError();
+            if (pause?.isPaused()) {
+              pausedHere = true;
+              attempt.abort();
+              break;
+            }
+            const next = await iterator.next();
+            if (next.done) {
+              streamEnded = true;
+              break;
+            }
+            const chunk = next.value;
+            hash.update(chunk);
+            if (prefixLen < PREFIX_CAPTURE_BYTES) {
+              const take = chunk.subarray(
+                0,
+                Math.min(chunk.length, PREFIX_CAPTURE_BYTES - prefixLen),
+              );
+              prefixChunks.push(take);
+              prefixLen += take.length;
+            }
+            let written = 0;
+            while (written < chunk.length) {
+              const w = await handle.write(
+                chunk,
+                written,
+                chunk.length - written,
+                offset + written,
+              );
+              if (w.bytesWritten <= 0) {
+                throw fail('write-failed', '写入临时文件时提前终止（bytesWritten=0）');
+              }
+              written += w.bytesWritten;
+            }
+            offset += chunk.length;
+            report(offset, total);
+          }
+          if (pausedHere) {
+            try {
+              await iterator.return?.(undefined);
+            } catch {
+              // 已被暂停中止的流无需继续消费
+            }
+            await waitResume();
+            continue;
+          }
+          if (streamEnded) break;
+        } catch (err) {
+          if (signal.aborted) throw abortError();
+          if (pause?.isPaused() || attempt.signal.aborted) {
+            // 暂停中止了在途请求：等恢复后按当前 offset 发 Range 续传
+            await waitResume();
+            continue;
+          }
+          throw err;
+        } finally {
+          unregister();
         }
       }
 
       if (signal.aborted) throw abortError();
-      await fh.close();
-      fh = undefined;
+      if (fh) {
+        await fh.close();
+        fh = undefined;
+      }
 
-      if (size < MIN_BINARY_SIZE) {
+      if (offset < MIN_BINARY_SIZE) {
         throw fail(
           'asset-too-small',
-          `资产 ${asset} 体积仅 ${size} 字节，小于最小 1 MiB 门禁，疑似截断或错误页`,
+          `资产 ${asset} 体积仅 ${offset} 字节，小于最小 1 MiB 门禁，疑似截断或错误页`,
         );
       }
       const actualSha = hash.digest('hex');
@@ -712,7 +989,7 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
       verifyBinaryMagic(header, asset);
 
       succeeded = true;
-      return { tempPath, source: base, asset, sha256: actualSha, size };
+      return { tempPath, source: base, asset, sha256: actualSha, size: offset };
     } finally {
       if (fh) {
         try {
@@ -771,6 +1048,8 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
       asset: string,
       dir: string,
       signal: AbortSignal,
+      pause?: PauseToken,
+      onProgress?: DownloadProgressListener,
     ): Promise<Download> {
       const bases = candidateSources(source);
       const tag = releaseTag(version); // 完整校验版本并剥离 -预发布/+构建 后缀为 vX.Y.Z
@@ -782,7 +1061,15 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
       let lastErr: unknown;
       for (let i = 0; i < bases.length; i += 1) {
         try {
-          return await downloadOnce(bases[i] as string, tag, asset, absDir, signalOrThrow);
+          return await downloadOnce(
+            bases[i] as string,
+            tag,
+            asset,
+            absDir,
+            signalOrThrow,
+            pause,
+            onProgress,
+          );
         } catch (err) {
           lastErr = err;
           // 调用方取消（signal.aborted 或 UND_ERR_ABORTED / AbortError）原样立即拒绝，绝不换源
@@ -809,6 +1096,8 @@ export function download(
   asset: string,
   dir: string,
   signal: AbortSignal,
+  pause?: PauseToken,
+  onProgress?: DownloadProgressListener,
 ): Promise<Download> {
-  return defaultDownloader.download(source, version, asset, dir, signal);
+  return defaultDownloader.download(source, version, asset, dir, signal, pause, onProgress);
 }
