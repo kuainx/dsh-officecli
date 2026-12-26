@@ -1,0 +1,689 @@
+/**
+ * 面向 Agent 的五种阅读范围（设计稿 §8.1 / T13）。
+ *
+ * - DOCX 走「部件 XML 索引 + 往返双态公式判定」：outline 只做索引计数，不触发任何 CLI；
+ *   content/node/equations/query 将 indexDocx 的块与 roundTrip/compareFormula 结果合并，
+ *   保序输出 segments 与同源 annotatedPreview（无损给 latex，有损给 omml + latexPreview）。
+ * - PPTX/XLSX 只提供 officecli 原生 outline/node/query；PPTX content 按幻灯片分页，
+ *   XLSX content 明确拒绝并引导改用 node/query，不套用 DOCX 公式语义。
+ */
+import { fail } from './errors.js';
+import type { Json } from './cli.js';
+import type { ReadScope, Req } from './requests.js';
+import type { Task } from './tasks.js';
+import {
+  indexDocx,
+  readDocxParaIds,
+  type Block,
+  type DocIndex,
+  type EquationMode,
+  type Location,
+  type Segment,
+} from './docx/index.js';
+import { OfficeCliFormulaConverter, roundTrip, type RoundTrip } from './docx/converter.js';
+import { compareFormula, type Verdict } from './docx/compare.js';
+
+const DEFAULT_START = 1;
+const DEFAULT_LIMIT = 30;
+const MAX_LIMIT = 100;
+const VALID_SCOPES: readonly ReadScope[] = ['outline', 'content', 'node', 'equations', 'query'];
+const LOSSY_PREVIEW_NOTE = '有损 LaTeX 预览，仅供参考；结构或样式以 omml 为准';
+
+export interface OutlineHeading {
+  level: number;
+  text: string;
+  path: string;
+}
+
+export interface DocxOutlineSummary {
+  totalBlocks: number;
+  equationCount: number;
+  blockEquationCount: number;
+  inlineEquationCount: number;
+  headings: OutlineHeading[];
+}
+
+export interface EquationView {
+  type: 'equation';
+  path: string;
+  mode: EquationMode;
+  lossless: boolean;
+  align?: string;
+  latex?: string;
+  omml?: string;
+  latexPreview?: string;
+  previewNote?: string;
+  lossyReasons?: string[];
+  part?: string;
+}
+
+export interface ReadSegment extends Segment {
+  lossless?: boolean;
+  mode?: EquationMode;
+  latex?: string;
+  omml?: string;
+  latexPreview?: string;
+  previewNote?: string;
+  lossyReasons?: string[];
+}
+
+export interface ReadBlock {
+  type: string;
+  path: string;
+  part?: string;
+  xpath?: string;
+  style?: string;
+  headingLevel?: number;
+  align?: string;
+  segments?: ReadSegment[];
+  annotatedPreview?: string;
+  equationId?: string;
+  rows?: number;
+  cols?: number;
+  children?: ReadBlock[];
+  mode?: EquationMode;
+  lossless?: boolean;
+  latex?: string;
+  omml?: string;
+  latexPreview?: string;
+  previewNote?: string;
+  lossyReasons?: string[];
+  equations?: EquationView[];
+  text?: string;
+  data?: Json;
+}
+
+export interface ReadResult {
+  scope: ReadScope;
+  format: string;
+  outline?: Json;
+  start?: number;
+  limit?: number;
+  totalBlocks?: number;
+  hasMore?: boolean;
+  blocks?: ReadBlock[];
+  path?: string;
+  node?: Json;
+  totalEquations?: number;
+  equations?: EquationView[];
+  selector?: string;
+  matches?: number;
+  results?: Array<Record<string, unknown>>;
+  total?: number;
+  equationCount?: number;
+  blockEquationCount?: number;
+  inlineEquationCount?: number;
+  headings?: OutlineHeading[];
+}
+
+export type Overview =
+  | ({ format: string } & DocxOutlineSummary)
+  | { format: string; outline: Json };
+
+interface FormulaState {
+  path: string;
+  mode: EquationMode;
+  lossless: boolean;
+  latex?: string;
+  /** 原始 OMML（来自 T10 Location.omml），始终保留用于有损回退。 */
+  omml: string;
+  latexPreview?: string;
+  previewNote?: string;
+  lossyReasons: string[];
+  align?: string;
+}
+
+interface EnhanceOptions {
+  includeFormatting: boolean;
+  includeOmml: boolean;
+}
+
+/* ------------------------------ 基础工具 ------------------------------ */
+
+function normalizeFormat(t: Task): string {
+  const raw = typeof t.source?.format === 'string' ? t.source.format : '';
+  return raw.trim().toLowerCase().replace(/^\./, '');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+function errorDetail(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function parsePagination(req: Req<'read'>): { start: number; limit: number } {
+  const start = req.start === undefined ? DEFAULT_START : req.start;
+  if (typeof start !== 'number' || !Number.isInteger(start) || start < 1) {
+    throw fail('invalid-argument', 'start 必须为不小于 1 的整数（1 基块序号）');
+  }
+  const limit = req.limit === undefined ? DEFAULT_LIMIT : req.limit;
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+    throw fail('invalid-argument', `limit 必须为 1–${MAX_LIMIT} 的整数`);
+  }
+  return { start, limit };
+}
+
+function requirePath(req: Req<'read'>): string {
+  const value = req.path;
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw fail('invalid-argument', 'scope:"node" 需要传入非空 path');
+  }
+  return value;
+}
+
+function requireSelector(req: Req<'read'>): string {
+  const value = req.selector;
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw fail('invalid-argument', 'scope:"query" 需要传入非空 selector');
+  }
+  return value;
+}
+
+function enhanceOptions(req: Req<'read'>): EnhanceOptions {
+  return {
+    includeFormatting: req.includeFormatting !== false,
+    includeOmml: req.includeOmml === true,
+  };
+}
+
+function segmentsPlainText(segments: Segment[]): string {
+  let out = '';
+  for (const seg of segments) {
+    if (seg.type === 'text') out += seg.text ?? '';
+    else if (seg.type === 'hyperlink') out += segmentsPlainText(seg.segments ?? []);
+  }
+  return out;
+}
+
+function collectHeadings(blocks: Block[], out: OutlineHeading[]): void {
+  for (const block of blocks) {
+    if (
+      block.type === 'paragraph' &&
+      typeof block.headingLevel === 'number' &&
+      block.headingLevel > 0
+    ) {
+      out.push({
+        level: block.headingLevel,
+        text: segmentsPlainText(block.segments ?? []),
+        path: block.path,
+      });
+    }
+    if (block.children && block.children.length > 0) collectHeadings(block.children, out);
+  }
+}
+
+function docxOutlineSummary(index: DocIndex): DocxOutlineSummary {
+  const headings: OutlineHeading[] = [];
+  collectHeadings(index.blocks, headings);
+  const blockEquationCount = index.equations.filter(
+    (eq) => (eq.mode ?? 'inline') === 'display',
+  ).length;
+  return {
+    totalBlocks: index.blocks.length,
+    equationCount: index.equations.length,
+    blockEquationCount,
+    inlineEquationCount: index.equations.length - blockEquationCount,
+    headings,
+  };
+}
+
+/* ------------------------------ 公式双态状态 ------------------------------ */
+
+function stateFromRoundTrip(eq: Location, rt: RoundTrip | undefined): FormulaState {
+  const mode: EquationMode = eq.mode ?? 'inline';
+  const omml = eq.omml ?? '';
+  if (!rt) {
+    const reasons = ['missing-roundtrip'];
+    return {
+      path: eq.path,
+      mode,
+      lossless: false,
+      omml,
+      previewNote: `有损：缺少往返转换结果（${reasons[0]}），结构或样式以 omml 为准`,
+      lossyReasons: reasons,
+      ...(eq.align !== undefined ? { align: eq.align } : {}),
+    };
+  }
+  let verdict: Verdict;
+  try {
+    verdict = compareFormula(eq, rt);
+  } catch (err) {
+    verdict = { lossless: false, lossyReasons: [`compare-error:${errorDetail(err)}`] };
+  }
+  let lossless = verdict.lossless;
+  let reasons = [...verdict.lossyReasons];
+  const hasPreview = typeof rt.latex === 'string' && rt.latex.trim() !== '';
+  if (lossless && !hasPreview) {
+    lossless = false;
+    reasons = ['empty-latex'];
+  }
+  if (lossless) {
+    return {
+      path: eq.path,
+      mode,
+      lossless: true,
+      latex: rt.latex ?? '',
+      omml,
+      lossyReasons: [],
+      ...(eq.align !== undefined ? { align: eq.align } : {}),
+    };
+  }
+  if (reasons.length === 0) reasons = [rt.error ?? 'lossy-unknown'];
+  const preview = hasPreview ? rt.latex : undefined;
+  const previewNote =
+    preview !== undefined
+      ? LOSSY_PREVIEW_NOTE
+      : `有损：无法生成 LaTeX 预览（${reasons[0] ?? '未知原因'}），结构或样式以 omml 为准`;
+  return {
+    path: eq.path,
+    mode,
+    lossless: false,
+    omml,
+    ...(preview !== undefined ? { latexPreview: preview } : {}),
+    previewNote,
+    lossyReasons: reasons,
+    ...(eq.align !== undefined ? { align: eq.align } : {}),
+  };
+}
+
+async function loadFormulaStates(t: Task, index: DocIndex): Promise<Map<string, FormulaState>> {
+  const states = new Map<string, FormulaState>();
+  if (index.equations.length === 0) return states;
+  const converter = new OfficeCliFormulaConverter(t);
+  const trips = await roundTrip(t, index, converter);
+  for (const eq of index.equations) {
+    states.set(eq.path, stateFromRoundTrip(eq, trips.get(eq.id)));
+  }
+  return states;
+}
+
+function formulaFields(
+  state: FormulaState | undefined,
+  path: string,
+  includeOmml: boolean,
+): EquationView {
+  if (!state) {
+    return {
+      type: 'equation',
+      path,
+      mode: 'inline',
+      lossless: false,
+      omml: '',
+      previewNote: '有损：缺少公式状态，无法证明无损；结构或样式以 omml 为准',
+      lossyReasons: ['missing-location'],
+    };
+  }
+  const out: EquationView = {
+    type: 'equation',
+    path,
+    mode: state.mode,
+    lossless: state.lossless,
+  };
+  if (state.align !== undefined) out.align = state.align;
+  if (state.lossless) {
+    out.latex = state.latex ?? '';
+    if (includeOmml) out.omml = state.omml;
+  } else {
+    out.omml = state.omml;
+    if (state.latexPreview !== undefined) out.latexPreview = state.latexPreview;
+    out.previewNote = state.previewNote ?? '';
+    out.lossyReasons = [...state.lossyReasons];
+  }
+  return out;
+}
+
+/* ------------------------------ 保序 segments / annotatedPreview ------------------------------ */
+
+function escapeMarkerValue(value: string): string {
+  return value.replace(/"/g, "'");
+}
+
+function annotateSegments(segments: ReadSegment[]): string {
+  let out = '';
+  for (const seg of segments) {
+    if (seg.type === 'text') {
+      out += seg.text ?? '';
+    } else if (seg.type === 'equation') {
+      const path = seg.path ?? '';
+      if (seg.lossless === true) {
+        out += `<<eq:${path} latex="${escapeMarkerValue(seg.latex ?? '')}">>`;
+      } else if (typeof seg.latexPreview === 'string' && seg.latexPreview.length > 0) {
+        out += `<<eq:${path} LOSSY preview="${escapeMarkerValue(seg.latexPreview)}">>`;
+      } else {
+        out += `<<eq:${path} LOSSY>>`;
+      }
+    } else if (seg.type === 'image') {
+      out += `<<image:${seg.path ?? ''}${seg.alt ? ` alt="${seg.alt}"` : ''}>>`;
+    } else if (seg.type === 'commentRange') {
+      out += `<<comment:${seg.action ?? ''}:${seg.id ?? ''}>>`;
+    } else if (seg.type === 'hyperlink') {
+      out += annotateSegments((seg.segments ?? []) as ReadSegment[]);
+    }
+  }
+  return out;
+}
+
+function enhanceSegment(
+  seg: Segment,
+  states: Map<string, FormulaState>,
+  opts: EnhanceOptions,
+): ReadSegment {
+  if (seg.type === 'equation') {
+    const path = seg.path ?? '';
+    const fields = formulaFields(states.get(path), path, opts.includeOmml);
+    return { ...fields } as ReadSegment;
+  }
+  if (seg.type === 'hyperlink') {
+    const inner = (seg.segments ?? []).map((child) => enhanceSegment(child, states, opts));
+    return { ...seg, segments: inner } as ReadSegment;
+  }
+  if (seg.type === 'text' && !opts.includeFormatting) {
+    const copy: ReadSegment = { ...seg };
+    delete copy.bold;
+    delete copy.italic;
+    delete copy.color;
+    delete copy.fill;
+    delete copy.highlight;
+    return copy;
+  }
+  return { ...seg };
+}
+
+function enhanceBlock(
+  block: Block,
+  states: Map<string, FormulaState>,
+  opts: EnhanceOptions,
+): ReadBlock {
+  if (block.type === 'paragraph') {
+    const segments = (block.segments ?? []).map((seg) => enhanceSegment(seg, states, opts));
+    return {
+      ...block,
+      segments,
+      annotatedPreview: annotateSegments(segments),
+    };
+  }
+  if (block.type === 'equation') {
+    const fields = formulaFields(states.get(block.path), block.path, opts.includeOmml);
+    return { ...fields, part: block.part };
+  }
+  return {
+    ...block,
+    children: enhanceBlocks(block.children ?? [], states, opts),
+  };
+}
+
+function enhanceBlocks(
+  blocks: Block[],
+  states: Map<string, FormulaState>,
+  opts: EnhanceOptions,
+): ReadBlock[] {
+  return blocks.map((block) => enhanceBlock(block, states, opts));
+}
+
+function findBlockInTree(blocks: Block[], target: string): Block | undefined {
+  for (const block of blocks) {
+    if (block.path === target) return block;
+    if (block.children && block.children.length > 0) {
+      const hit = findBlockInTree(block.children, target);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+function lookupBlocks(index: DocIndex, target: string): Block[] | undefined {
+  if (target === '/body' || target === '/document') return index.blocks;
+  const directPart = index.parts[target];
+  if (directPart) return directPart;
+  const inBody = findBlockInTree(index.blocks, target);
+  if (inBody) return [inBody];
+  for (const [key, blocks] of Object.entries(index.parts)) {
+    if (key === '/document') continue;
+    const hit = findBlockInTree(blocks, target);
+    if (hit) return [hit];
+  }
+  return undefined;
+}
+
+/* ------------------------------ DOCX 读取 ------------------------------ */
+
+function normalizeParaIdPath(logicalPath: string, paraIds: Record<string, string>): string {
+  const match = /^(.*\/)p\[@paraId=([^\]]+)\](.*)$/.exec(logicalPath);
+  if (!match) return logicalPath;
+  const key = (match[2] ?? '').trim().toLowerCase();
+  const mapped = paraIds[key];
+  if (!mapped) return logicalPath;
+  return `${mapped}${match[3] ?? ''}`;
+}
+
+async function readDocxQuery(
+  t: Task,
+  selector: string,
+  options: EnhanceOptions,
+): Promise<ReadResult> {
+  const index = await indexDocx(t);
+  const states = await loadFormulaStates(t, index);
+  const res = await t.cli.runCommand(t.workFile, 'query', [selector]);
+  const data = asRecord(res.data);
+  const rawResults = Array.isArray(data.results) ? data.results : [];
+  const hits = rawResults.filter(isRecord);
+  const needsParaIds = hits.some(
+    (hit) => typeof hit.path === 'string' && hit.path.includes('[@paraId='),
+  );
+  const paraIds = needsParaIds
+    ? await readDocxParaIds(t.workFile).catch(() => ({}) as Record<string, string>)
+    : {};
+  const results: Array<Record<string, unknown>> = [];
+  for (const hit of hits) {
+    const rawPath = typeof hit.path === 'string' ? hit.path : '';
+    const normalizedPath = normalizeParaIdPath(rawPath, paraIds);
+    const type = typeof hit.type === 'string' ? hit.type : '';
+    if (type === 'paragraph') {
+      const located = lookupBlocks(index, normalizedPath);
+      const rawBlock = located?.length === 1 ? located[0] : undefined;
+      const out: Record<string, unknown> = { ...hit, path: normalizedPath };
+      if (rawBlock) {
+        const enhanced = enhanceBlock(rawBlock, states, options);
+        out.segments = enhanced.segments;
+        out.annotatedPreview = enhanced.annotatedPreview;
+        out.equations = (enhanced.segments ?? []).filter((seg) => seg.type === 'equation');
+      }
+      results.push(out);
+      continue;
+    }
+    if (type === 'equation') {
+      const state = states.get(normalizedPath);
+      const fields = formulaFields(state, normalizedPath, options.includeOmml);
+      results.push({ ...hit, ...fields, path: normalizedPath });
+      continue;
+    }
+    results.push(normalizedPath === rawPath ? { ...hit } : { ...hit, path: normalizedPath });
+  }
+  const matches =
+    typeof data.matches === 'number' && Number.isFinite(data.matches)
+      ? data.matches
+      : results.length;
+  return {
+    scope: 'query',
+    format: 'docx',
+    selector,
+    matches,
+    results,
+  };
+}
+
+async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<ReadResult> {
+  if (scope === 'outline') {
+    const index = await indexDocx(t);
+    return { scope: 'outline', format: 'docx', ...docxOutlineSummary(index) };
+  }
+  if (scope === 'content') {
+    const { start, limit } = parsePagination(req);
+    const index = await indexDocx(t);
+    const states = await loadFormulaStates(t, index);
+    const all = enhanceBlocks(index.blocks, states, enhanceOptions(req));
+    const startIndex = start - 1;
+    const blocks = all.slice(startIndex, startIndex + limit);
+    const totalBlocks = index.blocks.length;
+    return {
+      scope: 'content',
+      format: 'docx',
+      start,
+      limit,
+      totalBlocks,
+      hasMore: startIndex + blocks.length < totalBlocks,
+      blocks,
+    };
+  }
+  if (scope === 'node') {
+    const target = requirePath(req);
+    const index = await indexDocx(t);
+    const rawBlocks = lookupBlocks(index, target);
+    const options = enhanceOptions(req);
+    if (rawBlocks) {
+      const states = await loadFormulaStates(t, index);
+      const blocks = enhanceBlocks(rawBlocks, states, options);
+      return { scope: 'node', format: 'docx', path: target, blocks };
+    }
+    const equation = index.equations.find((eq) => eq.path === target);
+    if (equation) {
+      const states = await loadFormulaStates(t, index);
+      const block: ReadBlock = {
+        ...formulaFields(states.get(equation.path), equation.path, options.includeOmml),
+        part: equation.part,
+      };
+      return { scope: 'node', format: 'docx', path: target, blocks: [block] };
+    }
+    throw fail('path-not-found', `未找到逻辑路径：${target}`);
+  }
+  if (scope === 'equations') {
+    const { start, limit } = parsePagination(req);
+    const options = enhanceOptions(req);
+    const index = await indexDocx(t);
+    const states = await loadFormulaStates(t, index);
+    const startIndex = start - 1;
+    const page = index.equations.slice(startIndex, startIndex + limit);
+    const equations: EquationView[] = page.map((loc) => ({
+      ...formulaFields(states.get(loc.path), loc.path, options.includeOmml),
+      part: loc.part,
+    }));
+    const totalEquations = index.equations.length;
+    return {
+      scope: 'equations',
+      format: 'docx',
+      start,
+      limit,
+      totalEquations,
+      hasMore: startIndex + equations.length < totalEquations,
+      equations,
+    };
+  }
+  const selector = requireSelector(req);
+  return await readDocxQuery(t, selector, enhanceOptions(req));
+}
+
+/* ------------------------------ PPTX / XLSX 原生读取 ------------------------------ */
+
+async function nativeOutline(t: Task): Promise<Json> {
+  const res = await t.cli.runCommand(t.workFile, 'view', ['outline']);
+  return res.data ?? {};
+}
+
+function totalSlideCount(outline: Json): number {
+  const obj = asRecord(outline);
+  if (typeof obj.totalSlides === 'number' && Number.isFinite(obj.totalSlides)) {
+    return Math.max(0, Math.floor(obj.totalSlides));
+  }
+  if (Array.isArray(obj.slides)) return obj.slides.length;
+  return 0;
+}
+
+async function readNative(
+  t: Task,
+  req: Req<'read'>,
+  scope: ReadScope,
+  format: string,
+): Promise<ReadResult> {
+  if (scope === 'outline') {
+    return { scope: 'outline', format, outline: await nativeOutline(t) };
+  }
+  if (scope === 'content') {
+    if (format === 'xlsx') {
+      throw fail(
+        'unsupported-scope',
+        'XLSX 不支持 scope:"content"；请改用 scope:"node" 指定工作表或区域，或用 scope:"query" 查询单元格',
+      );
+    }
+    const { start, limit } = parsePagination(req);
+    const outline = await nativeOutline(t);
+    const totalBlocks = totalSlideCount(outline);
+    const startIndex = start - 1;
+    const blocks: ReadBlock[] = [];
+    for (let slide = start; slide <= totalBlocks && blocks.length < limit; slide += 1) {
+      const path = `/slide[${slide}]`;
+      const res = await t.cli.runCommand(t.workFile, 'get', [path]);
+      blocks.push({ type: 'slide', path, data: res.data ?? {} });
+    }
+    return {
+      scope: 'content',
+      format,
+      start,
+      limit,
+      totalBlocks,
+      hasMore: startIndex + blocks.length < totalBlocks,
+      blocks,
+    };
+  }
+  if (scope === 'node') {
+    const target = requirePath(req);
+    const res = await t.cli.runCommand(t.workFile, 'get', [target]);
+    return { scope: 'node', format, path: target, node: res.data ?? {} };
+  }
+  if (scope === 'equations') {
+    throw fail(
+      'unsupported-scope',
+      `仅 DOCX 支持 scope:"equations"，${format.toUpperCase()} 请使用 outline、content、node 或 query`,
+    );
+  }
+  const selector = requireSelector(req);
+  const res = await t.cli.runCommand(t.workFile, 'query', [selector]);
+  const data = asRecord(res.data);
+  const rawResults = Array.isArray(data.results) ? data.results : [];
+  const results = rawResults.filter(isRecord);
+  const matches =
+    typeof data.matches === 'number' && Number.isFinite(data.matches)
+      ? data.matches
+      : results.length;
+  return { scope: 'query', format, selector, matches, results };
+}
+
+/* ------------------------------ 公开入口 ------------------------------ */
+
+export async function read(t: Task, req: Req<'read'>): Promise<ReadResult> {
+  const format = normalizeFormat(t);
+  const scope = req.scope ?? 'outline';
+  if (!VALID_SCOPES.includes(scope)) {
+    throw fail('invalid-argument', `未知的阅读范围 scope：${String(scope)}`);
+  }
+  if (format === 'docx') return await readDocx(t, req, scope);
+  if (format === 'pptx' || format === 'xlsx') return await readNative(t, req, scope, format);
+  throw fail('unsupported-format', `不支持的文档格式：${format || '未知'}`);
+}
+
+export async function overview(t: Task): Promise<Overview> {
+  const format = normalizeFormat(t);
+  if (format === 'docx') {
+    const index = await indexDocx(t);
+    return { format, ...docxOutlineSummary(index) };
+  }
+  if (format === 'pptx' || format === 'xlsx') {
+    return { format, outline: await nativeOutline(t) };
+  }
+  throw fail('unsupported-format', `不支持的文档格式：${format || '未知'}`);
+}
