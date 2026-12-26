@@ -1,1 +1,100 @@
 # dsh-officecli
+
+面向编码 Agent 的 Office 文档安全操作插件与独立 MCP 服务：同一个 npm 包同时提供 **DSH 插件入口** 与 **零宿主依赖的标准 stdio MCP 入口**，共享核心隔离副本、`.docx` 公式双态读写（OMML / LaTeX）、多后端预览与 Windows 回收站替换事务。当前验证基线为 `officecli 1.0.166`。
+
+## 安装与入口
+
+### 1. DSH 插件
+
+包内 `package.json` 的 `dsh` 字段与 `cordis.patch.yml` 声明了 DSH 插件清单，开发环境为 `>=0.1.7-rc.2`、Node `>=22.12.0`。将本包安装/链接到 DSH profile 并启用后：
+
+- 在「设置 → 插件 → `dsh-officecli`」显示自绘配置卡片：管理私有 OfficeCLI 运行时（安装/检查/更新/回退）、查看三级预览后端探测状态、设置清理模式/预览后端偏好/下载源；
+- 对话中可使用 `/officecli` 命令：`状态`、`检查更新`、`检测预览`、`安装 [版本]`、`更新 [版本]`、`回退 <版本>`；
+- 自动注册 10 项 `officecli_*` Agent 工具；视觉模型获得原生图片附件，纯文本模型收到中文诊断与元数据，不会假称已看图；
+- `officecli_replace` 通过宿主审批弹窗做二次确认，拒绝或未批准时不改动原件。
+
+### 2. 独立 stdio MCP 入口
+
+外部 MCP 客户端直接启动 bin 入口，不加载任何 DSH / Cordis 模块：
+
+```json
+{
+  "mcpServers": {
+    "officecli": {
+      "command": "node",
+      "args": ["<安装目录>/node_modules/dsh-officecli/lib/src/bin/officecli-plugin.js", "mcp"]
+    }
+  }
+}
+```
+
+也可使用包声明的可执行命令 `dsh-officecli mcp`。默认**禁用原件替换**（`officecli_replace` 返回明确拒绝并引导使用 `officecli_deliver`）；确需启用时在启动命令中显式传入 `--allow-replace` 或设置 `OFFICECLI_ALLOW_REPLACE=1`。打开 `.docx/.xlsx/.pptx` 时只解析已有运行时，不触发任何联网下载或自动更新。
+
+### 3. 纯 HTTP 运行时管理（无需外部 node / npm）
+
+```text
+dsh-officecli runtime status
+dsh-officecli runtime check
+dsh-officecli runtime install [version]
+dsh-officecli runtime update [version]
+dsh-officecli runtime rollback <version>
+dsh-officecli runtime probe
+```
+
+- 仅由用户主动触发联网，通过纯 HTTP 下载官方发布资产；严格校验 `SHA256SUMS`、文件体积与原生可执行魔数，同目录原子落盘并执行 `--version` 冒烟，失败自动清理临时文件且不破坏旧版本；
+- 数据根默认取 `$DSH_HOME/officecli`，否则已有 `~/.dsh/officecli`，再否则 `~/.dsh-officecli`；
+- 安装记录与偏好保存于 `<dataHome>/settings.json`（`runtimeVersion`、`cleanupMode`、`previewBackend`、`binarySource`）；`runtime probe` 与 `/officecli 检测预览` 等价，可就地重置 Word COM 熔断状态。
+
+## 工具与推荐使用顺序
+
+```text
+officecli_open → officecli_read → officecli_edit → officecli_checkpoint
+→ officecli_preview → officecli_deliver → officecli_close
+```
+
+- `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
+- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；
+- `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
+- `officecli_checkpoint`：`create` 不覆盖历史检查点，`restore` 前自动保护当前草稿；
+- `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
+- `officecli_close`：只读任务立即清理临时副本；编辑任务按 `cleanupMode`（`off`/`auto`/`on`）与三道安全闸门决定清理或保留工作目录；
+- `officecli_list`、`officecli_exec`（受控 CLI 兜底）同样可用；
+- `officecli_replace` 是**额外的授权出口**，不在默认工作流内：需要 `confirm: true` 且宿主批准（独立 MCP 还需显式 `--allow-replace`），仅 Windows 回收站事务可用，非 Windows 或不支持回收站时返回 `recycle-unavailable`，绝不以永久删除兜底。
+
+## 离线路径与配置覆盖
+
+以下本机可执行路径只在宿主配置、启动参数或环境变量中只读提供，不写入 `settings.json`（命令行参数优先于同名环境变量）：
+
+| 用途 | DSH 配置项 | 命令行参数 | 环境变量 |
+| --- | --- | --- | --- |
+| OfficeCLI 原生二进制 | `officecliPath` | `--officecli-bin` | `OFFICECLI_BIN` |
+| Python（Word COM） | `pythonPath` | `--python-bin` | `OFFICECLI_PYTHON` |
+| `pdftoppm`（Poppler） | `pdftoppmPath` | `--pdftoppm-bin` | `OFFICECLI_PDFTOPPM` |
+| LibreOffice `soffice` | `sofficePath` | `--soffice-bin` | `OFFICECLI_SOFFICE` |
+
+完全离线环境可直接通过 `officecliPath` / `--officecli-bin` / `OFFICECLI_BIN` 指向本地已校验的 `officecli` 二进制；DSH 入口不会自动采用系统 `PATH` 中的 officecli，独立 MCP 仅在未配置显式路径时回退 `PATH`。运行时解析、打开文档均不触发联网。
+
+## 预览依赖与降级
+
+- `.docx` 自动模式优先级：**Word COM**（Windows + Python 3 + `pywin32` + Poppler `pdftoppm`，保真度 `native`）→ **LibreOffice**（`soffice --headless` + Poppler，保真度 `libreoffice`）→ **HTML 近似渲染**（仅需 officecli 自身，保真度 `approximate-html`）；
+- `auto` 模式下不可用后端自动降级并在结果中标注 `degradedFrom` 与 `reason`；显式指定 `backend` 不可用或失败时直接报错，不拿近似图冒充；
+- Word COM 使用独立隐藏进程并禁用宏/弹窗，异常后熔断 10 分钟，只清理本次创建的专属 PID，绝不误杀用户自己的 Word；
+- `pages` 支持 `"1"`、`"1,3-4"`、`"1-6"` 或数组，`mode: "grid"` 生成联系表，`mode: "range"` 裁剪指定元素；`dpi` 范围 72–200（默认 120）；单次预览最多 8 张、联系表最多 36 页；
+- 图片只按需返回：DSH 视觉模型得到原生附件引用，纯文本模型得到元数据与诊断；独立 MCP 返回标准 `image/png` 内容块。
+
+## 权限边界与数据提示
+
+- 所有 OfficeCLI 调用固定关闭驻留进程、自动更新与惰性安装，工作在隔离副本上；只读任务不触碰源文件目录；
+- 交付只允许写入源文件所在目录或其子目录并使用独占创建，原件默认保持不变；
+- 原件替换仅在 Windows 回收站可用且获得明确授权时执行，带事务日志、文件锁与启动恢复；未能证明授权或安全回收时对应能力保持禁用；
+- **数据提示**：被处理文档的文字、表格、公式、文件路径、校验摘要、预览图片及工具结果会作为工具结果随当前模型请求发送给模型提供方；请勿用于超出授权范围的敏感文档。插件自身仅在你主动执行安装/检查更新时联网下载官方运行时资产，不另行上传文档内容。
+
+## 开发与验证
+
+```bash
+npm run check          # 构建并运行全部单元/集成测试
+npm run smoke:office   # 需要 OFFICECLI_BIN；可再加 OFFICECLI_ALT_BIN 输出双版本差异
+npm run smoke:stdio    # 需要 DSH_OFFICECLI_TEST_BIN 与可用的 OFFICECLI_BIN（或 PATH）
+```
+
+冒烟脚本在缺少二进制、构建产物或运行资源时会明确列出原因并退出非零，不会空跑通过。验收记录与未验证项见 [docs/acceptance.md](docs/acceptance.md)。

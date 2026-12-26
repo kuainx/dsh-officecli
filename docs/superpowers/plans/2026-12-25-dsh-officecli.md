@@ -350,15 +350,15 @@
 
 **Interfaces:** 输入 T20–22 的实际发布入口及 `assets/empty.docx`、`scripts/docx_preview.py`；产出 `npm run check`、`npm run smoke:office`、`npm run smoke:stdio` 和可重复的验收记录。冒烟脚本由环境指定测试二进制，未就绪要明确失败并列原因，不以空跑通过。
 
-- [ ] **RED** `test('发布清单包含所有运行资产且不含测试文档', …)`：用 `npm pack --dry-run --json --ignore-scripts` 的文件清单断言 `assert.ok(files.includes('scripts/docx_preview.py'))`、`assert.ok(files.includes('assets/empty.docx'))`、`assert.equal(files.some(p=>p.startsWith('test/')),false)`，同时核编译入口、声明、可执行 bin、`client.js`、patch 和无 DSH 硬依赖。测试在预先构建后运行，防止递归 prepack。
-- [ ] **看红** `npm run test:one -- test/package.test.mjs` → 未配置发布白名单或缺运行资源；若已齐全，用真实缺资产的隔离负例验证测试能报错。
-- [ ] **GREEN** `prepack` 只运行构建，锁定 `files`；补齐两条冒烟脚本和用户说明：DSH 安装、独立 stdio 配置、纯 HTTP 运行时安装/回退、离线路径、预览依赖、权限和数据可能随模型请求发送的提示。说明使用顺序 `open → read → edit → checkpoint → preview → deliver → close`，`replace` 是额外授权出口。
-- [ ] **洁净包** 在隔离检出执行 `npm ci`、`npm run check`、`npm pack --json`，临时消费目录 `npm install --omit=peer <本次生成的绝对tgz路径>` 后运行 `npm run smoke:stdio`（从项目根传入已安装 bin 路径 `DSH_OFFICECLI_TEST_BIN`）→ 无 DSH 依赖也能握手并列出 10 项；以实际工具调用核两页图和默认拒绝替换。
-- [ ] **真实文档** `npm run smoke:office` → 用 `OFFICECLI_BIN` 固定 1.0.166，另跑目标最新版；记录版本、库和平台。合成 DOCX/PPTX/XLSX，覆盖文字、表格、样式、批注、图片及原生表格/幻灯片读写；DOCX 至少 20 个真实 Word 公式，核对 OMML、无损判定和修改后回读。核原件哈希、`validate`、缓存与锁释放。输出两版本差异，不把旧版缺陷强定为未来版必然结果。
-- [ ] **真实渲染** Windows 上执行 `python -m unittest discover -s test -p test_word_preview.py`，再以合成 4 页样本请求 `1,3-4`、`grid`、`range`；实测 Word、LibreOffice 和 HTML，记录页号、后端、图片数、弹窗及残留进程。另用有权限的临时本地文件验证原件回收、恢复和拒绝；不支持的平台确认只准另存。
-- [ ] **真实 DSH** 在测试 profile 装同一包、重启或刷新目标宿主，验证卡片、命令、替换审批拒绝/允许、视觉与纯文本模型投递、两个会话互不可见。不能用另开的静态服务器替代 DSH。检查安装中断、回退与离线运行，完整跑一次无外部 node/npm 的桌面运行时安装。
-- [ ] **验收记录** `docs/acceptance.md` 每项列环境、命令、预期/实际、证据和状态。未具备 Word、平台或宿主权限的项标为「未验证」，不能宣称通过；未能证明安全替换或静默导出时对应能力保持禁用。运行 `git diff --check` → 无输出；整分支复核 §2 红线和下表后交用户决定合并、发布。
-- [ ] **提交** `git commit -m "test: 验收双入口发布包与真实文档工作流"`。
+- [x] **RED** `test('发布清单包含所有运行资产且不含测试文档', …)`：用 `npm pack --dry-run --json --ignore-scripts` 的文件清单断言 `assert.ok(files.includes('scripts/docx_preview.py'))`、`assert.ok(files.includes('assets/empty.docx'))`、`assert.equal(files.some(p=>p.startsWith('test/')),false)`，同时核编译入口、声明、可执行 bin、`client.js`、patch 和无 DSH 硬依赖。测试在预先构建后运行，防止递归 prepack。
+- [x] **看红** `npm run test:one -- test/package.test.mjs` → 未配置发布白名单或缺运行资源；若已齐全，用真实缺资产的隔离负例验证测试能报错。
+- [x] **GREEN** `prepack` 只运行构建，锁定 `files`；补齐两条冒烟脚本和用户说明：DSH 安装、独立 stdio 配置、纯 HTTP 运行时安装/回退、离线路径、预览依赖、权限和数据可能随模型请求发送的提示。说明使用顺序 `open → read → edit → checkpoint → preview → deliver → close`，`replace` 是额外授权出口。
+- [x] **洁净包** 在隔离检出执行 `npm ci`、`npm run check`、`npm pack --json`，临时消费目录 `npm install --omit=peer <本次生成的绝对tgz路径>` 后运行 `npm run smoke:stdio`（从项目根传入已安装 bin 路径 `DSH_OFFICECLI_TEST_BIN`）→ 无 DSH 依赖也能握手并列出 10 项；以实际工具调用核两页图和默认拒绝替换。
+- [x] **真实文档** `npm run smoke:office` → 用 `OFFICECLI_BIN` 固定 1.0.166，另跑目标最新版；记录版本、库和平台。合成 DOCX/PPTX/XLSX，覆盖文字、表格、样式、批注、图片及原生表格/幻灯片读写；DOCX 至少 20 个真实 Word 公式，核对 OMML、无损判定和修改后回读。核原件哈希、`validate`、缓存与锁释放。输出两版本差异，不把旧版缺陷强定为未来版必然结果。
+- [x] **真实渲染** Windows 上执行 `python -m unittest discover -s test -p test_word_preview.py`，再以合成 4 页样本请求 `1,3-4`、`grid`、`range`；实测 Word、LibreOffice 和 HTML，记录页号、后端、图片数、弹窗及残留进程。另用有权限的临时本地文件验证原件回收、恢复和拒绝；不支持的平台确认只准另存。（T23 实测：Word COM、HTML pages/grid、回收站替换/恢复/拒绝通过；LibreOffice 未安装与 HTML range 上游超时按「未验证」记录，详见 `docs/acceptance.md` §6）
+- [ ] **真实 DSH** 在测试 profile 装同一包、重启或刷新目标宿主，验证卡片、命令、替换审批拒绝/允许、视觉与纯文本模型投递、两个会话互不可见。不能用另开的静态服务器替代 DSH。检查安装中断、回退与离线运行，完整跑一次无外部 node/npm 的桌面运行时安装。（T23 状态：待用户在本机已安装的 DSH Desktop 0.3.0-rc.5 测试 profile 实测，步骤与样本见 `docs/acceptance.md` §8；结果回填前不宣称通过）
+- [x] **验收记录** `docs/acceptance.md` 每项列环境、命令、预期/实际、证据和状态。未具备 Word、平台或宿主权限的项标为「未验证」，不能宣称通过；未能证明安全替换或静默导出时对应能力保持禁用。运行 `git diff --check` → 无输出；整分支复核 §2 红线和下表后交用户决定合并、发布。
+- [x] **提交** `git commit -m "test: 验收双入口发布包与真实文档工作流"`。
 
 ### 首版验收索引
 

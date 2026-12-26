@@ -1,0 +1,219 @@
+# dsh-officecli 首版验收记录（T23）
+
+- 验收日期：2026-12-26（Asia/Shanghai）
+- 验收对象：`dsh-officecli` 0.1.0 首版（T01–T23）；分支 `main`，前置提交 `4c2ea5f`（T22），T23 提交见 `git log`。
+- 原则：只记录实际执行过的真机命令与观察结果。未执行、受环境限制或待用户真机执行的项目标为「未验证」或「待实测」，不宣称通过；单元测试的模拟宿主不计作真实宿主验收。
+- 状态图例：**通过**（真机实测且核对输出）；**未验证**（环境缺失或实测受阻，能力不宣称可用）；**待实测**（已备好安装包与步骤，等待在真实 DSH 桌面宿主中执行）。
+
+## 1. 环境与已知限制
+
+| 项目 | 实测值 / 说明 |
+| --- | --- |
+| 操作系统 | Windows，`win32/x64`，Git Bash |
+| Node / npm | `v22.23.4`（满足 `>=22.12.0`）；npm 随 Node 安装 |
+| Python | `Python 3.13.14`，含 `pywin32`（`win32com`） |
+| Microsoft Word | 本机 Word COM 可用；验收基线 `WINWORD.EXE` 进程列表为空，未触碰用户自行启动的 Word |
+| Poppler | `pdftoppm` 来自 TeX Live（`D:\texlive\2025\bin\windows\pdftoppm.exe`） |
+| LibreOffice | **未安装**（无 `soffice`） |
+| OfficeCLI 运行时 | 基线 `1.0.166`（受管安装）；目标最新版 `1.0.167`（经 `runtime install/update` 纯 HTTP 安装到隔离数据根） |
+| DSH 桌面宿主 | 已安装 `D:\DSH\DeepSeek Harness.exe`（`@deepseek-ai/dsh-desktop` `0.3.0-rc.5`，内置运行时 Node `24.22.3`）；`C:\Users\KUAI\.dsh\profiles\{desktop,web}` 存在；验收时 **未运行**；本机 `PATH` 中没有 `dsh` 命令 |
+| 沙箱限制 A | 系统临时目录 `%TEMP%` 下 officecli 写 `.internal\tmp*.tmp` 会被拒绝（`Access denied`）；所有实测均把 `TEMP/TMP` 指向可写的仓库内目录（`.scratch/tmp`、`test/.tmp/...` 或测试专属临时目录） |
+| 沙箱限制 B | 批量删除保护：单次递归删除超过 50 项会被拦截并要求确认（`SAFE_DELETE_BULK_CONFIRM_REQUIRED`）。仅影响部分测试遗留目录的自动清理；这些目录都在被忽略的 `test/.tmp/` 或 `.scratch/` 下，不是核心清理逻辑错误 |
+
+## 2. 结果速览
+
+| 验收面 | 状态 | 关键证据 |
+| --- | --- | --- |
+| 发布清单、构建、全部测试 | 通过 | `npm run check`：135 tests / 135 pass / 0 fail；`test/package.test.mjs` 2 项通过 |
+| 洁净检出 `npm ci` + `npm run check` + `npm pack` | 通过 | 隔离副本 `.scratch/t23/clean-final`；tarball 178,219 B，75 个文件，`assets/empty.docx` 与 `scripts/docx_preview.py` 在包内，无 `test/`、`docs/` |
+| 消费目录 `npm install --omit=peer` + `npm run smoke:stdio` | 通过 | 新增 101 包，无 `@deepseek-ai/*` / `@hyzyn/*`；stdin/stdout 握手、10 工具、两页 PNG、默认拒绝替换、退出码 0 |
+| 真实文档 `npm run smoke:office`（1.0.166 与 1.0.167） | 通过 | 合成 DOCX/PPTX/XLSX；24 条公式（21 无损 / 3 有损）、编辑回读、validate 0、缓存 4 文件、锁释放；双版本本批未观察到差异 |
+| `python -m unittest discover -s test -p test_word_preview.py` | 通过 | 17 tests OK（0.936s），真实 Word COM 导出链路 |
+| Word COM 预览（pages 1,3-4 / grid / 显式后端） | 通过 | 4 页合成 DOCX；`word-com/native`，3 张 993×1404 页图；缓存复读 674ms；grid 1 张 676×980 |
+| HTML 预览（pages / grid） | 通过 | `html/approximate-html`，3 张 794×1123 页图；`totalPages=null` 附带原因；grid 676×982 |
+| `range` 模式（仅 HTML 后端） | **未验证（实测受阻）** | 工具层 `/body/p[1]` 在 1.0.167 下 60s 超时（`preview-backend-unavailable`）；直接调用 officecli `--range` 在 1.0.166/1.0.167 多次 90s 超时、仅个别次成功；上游不稳定 |
+| LibreOffice 预览后端 | **未验证** | 本机未安装 `soffice`；探测返回不可用，显式请求返回 `preview-backend-unavailable`（未降级冒充） |
+| 原件替换 / 审批拒绝 / 平台门禁 / 回收站 / 中断恢复 | 通过 | 审批拒绝与默认禁用不改原件；真实 Windows 回收站可查到原件；在 `recycled` 阶段中断后 `recoverCommits` 从可信备份还原且哈希一致 |
+| 非 Windows 真实主机 | **未验证** | 仅通过注入 `platform:'linux'` 验证门禁返回 `recycle-unavailable`；未在真实 Linux/macOS 主机上运行 |
+| 纯 HTTP 运行时安装/检查/更新/回退 | 通过（隔离 `DSH_HOME`） | `runtime install 1.0.166` → `update 1.0.167` → `rollback 1.0.166` → `check`；已装版本 1.0.166/1.0.167，当前 1.0.166，最新 1.0.167 |
+| 真实 DSH 桌面宿主（卡片、`/officecli`、审批允许/拒绝、视觉/纯文本投递、会话隔离、中断/回退/离线、无外部 node/npm 安装） | **待实测** | 已备好测试包与步骤（§6），等待用户在真实 DSH 宿主中执行并回传结果；在此之前 DSH 专用能力不宣称真机通过 |
+
+## 3. 发布清单与包内容（`test/package.test.mjs`）
+
+- 测试：`test('发布清单包含所有运行资产且不含测试文档')`、`test('prepack 只构建且两条冒烟脚本指向真实集成入口')`。
+- **RED**：`npm run test:one -- test/package.test.mjs` → `# pass 0 / # fail 2`：`pkg.files` 缺少 `assets/empty.docx`；`prepack`/`smoke:*` 脚本缺失且 `README.md` 仅标题。
+- **GREEN**：
+  - `package.json` 的 `files` 锁定为 `lib/src`、`client.js`、`cordis.patch.yml`、`scripts/docx_preview.py`、`assets/empty.docx`、`README.md`；
+  - `scripts` 增加 `"prepack": "npm run build"`、`"smoke:office": "node test/integration/office.mjs"`、`"smoke:stdio": "node test/integration/stdio.mjs"`；
+  - 测试检查编译入口 `lib/src/index.js`、声明 `lib/src/index.d.ts`、可执行 bin `lib/src/bin/officecli-plugin.js`（首行 `#!/usr/bin/env node`、不导入 DSH、不导入 `../index.js`）、`client.js`、`cordis.patch.yml`；`dependencies` 不含 `@deepseek-ai/*` / `@hyzyn/*`；三个 peer 均为 optional；生成的编译产物中 `lib/src/core/**`、`lib/src/mcp/**`、bin 无 DSH 模块导入；`README.md` 非空且超过 200 字符。
+- 当前 `npm run check`：`# tests 135 / # pass 135 / # fail 0`。新增/修改的 T23 文件经 `npx oxfmt --write` 与 `npx oxlint` 检查为 0 警告；仓库既有 20 个历史文件未通过 `fmt:check`、历史 `oxlint` 有 27 个 warning（0 error），均为 T23 之前已存在，未在 T23 扩大修改范围。
+- 负例（未就绪明确失败）：
+  - `env -u DSH_OFFICECLI_TEST_BIN -u OFFICECLI_BIN -u OFFICECLI_ALT_BIN node test/integration/stdio.mjs` → 退出码 1，列出「缺少环境变量 DSH_OFFICECLI_TEST_BIN…」「未设置 OFFICECLI_BIN，且 PATH 中未找到 officecli…」；
+  - `env -u OFFICECLI_BIN -u OFFICECLI_ALT_BIN node test/integration/office.mjs` → 退出码 1，列出「缺少环境变量 OFFICECLI_BIN…」。
+
+## 4. 洁净包验收
+
+全部在隔离副本 `.scratch/t23/clean-final`（从工作区复制，排除 `node_modules`、`lib`、`.git`、`.scratch`、`.workbuddy`、`test/.tmp`、`*.tgz`）执行：
+
+1. `npm ci --no-audit --no-fund` → `added 120 packages`，退出码 0。
+2. `npm run check` → 构建成功，`# tests 135 / # pass 135 / # fail 0`，退出码 0。
+3. `npm pack --json` → `dsh-officecli-0.1.0.tgz`：`size=178219`、`unpackedSize=666403`、`entries=75`、`shasum=236bac5aa289e8d5ed2aef0b3898ddc19249b176`；文件清单含 `assets/empty.docx` 与 `scripts/docx_preview.py`，不含 `test/`、`docs/`。
+4. 消费目录 `.scratch/t23/consumer-final`：`npm install --omit=peer --no-audit --no-fund <上述 tgz 绝对路径>` → `added 101 packages`，退出码 0；`node_modules` 下**无** `@deepseek-ai`、`@hyzyn` 作用域；`node_modules/dsh-officecli` 含 `client.js`、`assets/empty.docx`、`scripts/docx_preview.py`、`lib/src/bin/officecli-plugin.js` 等发布文件。
+5. 从项目根执行 `npm run smoke:stdio`（`DSH_OFFICECLI_TEST_BIN=<消费目录>/node_modules/dsh-officecli/lib/src/bin/officecli-plugin.js`，`OFFICECLI_BIN=<1.0.166 原生二进制>`）→ 通过：
+   - 服务器 `dsh-officecli 0.1.0`（协议 `2025-03-26`）；
+   - 工具恰好 10 项：`officecli_checkpoint/close/deliver/edit/exec/list/open/preview/read/replace`，无运维/设置工具；
+   - `officecli_open {mode:'read'}` 打开合成的两页 DOCX，`format=docx`、`sourceSha256=817bbd4bc3e8…`；
+   - `officecli_preview {pages:'1-2'}` → `backend=word-com`、`fidelity=native`、`totalPages=2`、`renderedPages=[1,2]`，返回 2 个 `image/png` 内容块：page1 993×1404 / 15,889 B，page2 993×1404 / 10,109 B，PNG 签名与 IHDR 尺寸和元数据一致；
+   - `officecli_replace {confirm:true}` → `isError=true`，错误为 `tool-denied`（「当前入口未启用原件替换（外部 MCP 需启动参数 --allow-replace 或环境变量 OFFICECLI_ALLOW_REPLACE=1；DSH 需宿主审批授权）」并建议改用 `officecli_deliver`），源文件 SHA-256 未变；
+   - `officecli_close` → `retained=false`、`workspaceDir=null`；
+   - 关闭 stdin 后子进程退出码 0；stdout 6 行全部为合法 JSON-RPC 2.0，无杂散输出，stderr 为空。
+
+## 5. 真实文档验收（`npm run smoke:office`）
+
+命令：`OFFICECLI_BIN=<1.0.166> OFFICECLI_ALT_BIN=<1.0.167> npm run smoke:office`（两版本分别完整执行并输出差异）。合成资产：DOCX（标题/段落样式/自定义样式/表格/批注/PNG 图片/22 条 LaTeX 公式 + 2 条原生复杂 OMML 公式）、PPTX（2 页、表格）、XLSX（单元格/公式/批注/图片）。
+
+| 项目 | 1.0.166（基线） | 1.0.167（目标最新版） |
+| --- | --- | --- |
+| 环境 | `win32/x64`，Node `v22.23.4` | 同左 |
+| 二进制 | 受管运行时 `runtime/1.0.166/officecli.exe` | 经 `runtime update 1.0.167` 安装的 `runtime/1.0.167/officecli.exe` |
+| DOCX 公式 | 24 条：无损 21，有损 3 | 24 条：无损 21，有损 3 |
+| 有损公式与原因 | `/body/oMathPara[7]` `scope-diff:/m:oMath/m:limLow/m:lim`；`/body/p[18]/oMath[1]` `diff:/m:sPre`；`/body/p[19]/oMath[1]` `diff:/m:phant` | 同左 |
+| 合成文档 `validate` | DOCX/PPTX/XLSX 均 0 errors | 均 0 errors |
+| 编辑回读 | 行内公式 `/body/p[7]/oMath[1]` 用 LaTeX 改为 `x^2+y^2=z^2` 后读回一致；有损公式用 LaTeX 覆盖被 `lossy-overwrite` 拒绝；改用 OMML 覆盖 `/body/p[18]/oMath[1]` 为 `w=7` 成功；修改后 `validate` 0 errors | 同左 |
+| 预览与缓存 | `word-com/native`，`totalPages=1`，page1 993×1404 / 65,522 B；任务 `.internal/preview-cache` 4 个文件 | 同左 |
+| 检查点/交付/清理 | 检查点 1 个；交付 `smoke-edited.docx` 7,918 B，`sha256=629ec5ee3a1f…`，校验警告 0；关闭后工作目录已清理，原件哈希未变，写锁与事务锁文件不存在 | 交付 `smoke-edited.docx` 7,917 B，`sha256=69b96ac47389…`，校验警告 0；其余同左 |
+| PPTX | 幻灯片 2、content 块 2、validate 0；只读关闭已清理，原件哈希未变 | 同左 |
+| XLSX | 单元格 6、批注 1、图片 1、validate 0；只读关闭已清理，原件哈希未变 | 同左 |
+| 双版本差异 | 本批样本：公式无损判定、有损原因集合、预览后端、validate 结果一致；交付文件仅字节大小与哈希相差 1 B（`7918` vs `7917`） | 仅反映本次双版本实测，不把 1.0.166 的能力缺口推定为目标版本必然行为 |
+
+实测行为备注（记录事实，不改变安全边界）：
+
+- 块级公式用 `set_equation {latex}` 写回后，读回可能变为有损（试验样本观察到 `diff:/m:oMathParaPr/m:jc`，`omml` 仍可读）；行内公式 LaTeX 改写可保持无损。工具层默认按往返判定如实报告，不宣称无损。
+- 有损公式的 LaTeX 覆盖默认被拒（`lossy-overwrite`，提示可显式 `allowLossyOverwrite:true` 或改用 `omml`）；OMML 覆盖可成功。
+
+## 6. 真实渲染与原件替换验收
+
+### 6.1 Word COM 脚本单元测试
+
+- 命令：`python -m unittest discover -s test -p test_word_preview.py`
+- 结果：`Ran 17 tests in 0.936s — OK`（真实 `docx_preview.py` + Word COM 链路，非 Mock）。
+
+### 6.2 多页渲染（`.scratch/t23/accept-render.mjs`，合成 4 页 DOCX）
+
+样本：`four-pages.docx`（`sha256=ec05bc3da19d…`，`validate` 0 errors）。验收前后进程基线：`WINWORD=[]`、`soffice=[]`、`officecli=[]`。
+
+探测结果：`word-com` 可用（Word + Python 3.13.14 + pywin32 + pdftoppm）；`libreoffice` 不可用（缺少 `soffice`）；`html` 可用（显式 `--render html`）。
+
+| 场景 | 耗时 | 后端 / 保真度 | 页数与图片 | 状态 |
+| --- | --- | --- | --- | --- |
+| `auto` + `pages:'1,3-4'` | 10,660 ms | `word-com` / `native` | `totalPages=4`，`renderedPages=[1,3,4]`，3 张 993×1404（25,951 / 26,425 / 26,132 B） | 通过 |
+| 同上（缓存复读） | 674 ms | `word-com` / `native` | 3 张图，缓存文件保持 8 个未增加 | 通过 |
+| `auto` + `pages:'1-4'` + `mode:'grid'` | 2,147 ms | `word-com` / `native` | 1 张联系表 676×980，`pages=[1,2,3,4]` | 通过 |
+| 显式 `backend:'word-com'` + `pages:'1'` | 783 ms | `word-com` / `native` | 1 张 993×1404，`totalPages=4` | 通过 |
+| 显式 `backend:'word-com'` + `mode:'range'`，`range:'/body/p[2]'` | 0 ms | 拒绝 | `preview-backend-unavailable`：「预览后端 word-com 不支持 docx 的 range 模式；当前可用后端：html」 | 符合预期（不降级冒充） |
+| 显式 `backend:'libreoffice'` + `pages:'1'` | 762 ms | 拒绝 | `preview-backend-unavailable`：「预览后端 libreoffice 当前不可用：缺少 soffice…」 | 符合预期 |
+| 显式 `backend:'html'` + `pages:'1,3-4'` | 11,905 ms | `html` / `approximate-html` | `totalPages=null`（附原因），3 张 794×1123（17,387 / 17,815 / 17,639 B） | 通过 |
+| 显式 `backend:'html'` + `pages:'1-4'` + `mode:'grid'` | 5,436 ms | `html` / `approximate-html` | 1 张 676×982，`pages=[1,2,3,4]` | 通过 |
+| 工具层 `mode:'range'`（仅支持 HTML） | 61,321 ms（1.0.167） | — | `preview-backend-unavailable`：「所有候选预览后端均失败：html: OfficeCLI 命令执行超时（60000ms）」 | **未验证（上游不稳定）** |
+
+`range` 补充实测（1.0.166/1.0.167）：直接调用 `officecli view <docx> screenshot --render html --range …` 多次超时（1.0.166 对 `/body/p[1]`、`/body/p[2]` 在 90s 超时；1.0.167 对 `/body/p[2]` 90s 超时），仅个别次成功（1.0.167 对 `/body/p[1]` 一次 7,009 ms 产出 PNG；另一轮 `/body/p[2]` 12.7s 成功）。结论：`range` 在 HTML 截图路径上受上游 officecli 不稳定影响，首版**未验证通过**，不宣称该模式真机可用；其他模式不受影响。
+
+清理与弹窗/进程观察：
+
+- Word COM 任务与 HTML `pages/grid` 任务关闭均返回 `retained=false`、`workspaceDir=null`，只读临时副本已删除；HTML 读任务目录关闭后不存在。
+- 结束时 `WINWORD=[]`、`soffice=[]`、`officecli=[]`，无新增残留；脚本强制 `Visible=False`、`DisplayAlerts=0`、`AutomationSecurity=3`，未观察到弹窗（人工目视为准）。
+- **例外**：`range` 超时测试遗留了本次任务自己的 HeadlessEdge 临时目录（861 项）及 8 个 headless `msedge.exe` 进程（父进程已退出）；已按命令行属于仓库 `.scratch` 路径精确清理该进程树（未触碰用户自己的 Edge/Word）。任务关闭返回 `retained=true`，原因是被沙箱的批量删除保护（阈值 50 项）拦截，详见 §1 沙箱限制 B。
+
+### 6.3 原件替换、回收站与中断恢复（`.scratch/t23/accept-replace.mjs`）
+
+| 场景 | 预期 | 实测 | 状态 |
+| --- | --- | --- | --- |
+| 宿主审批拒绝（`approveReplace` 返回 false） | 拒绝，原件不变 | `approval-denied`「用户未批准替换原件，操作已取消」；源文件哈希不变 | 通过 |
+| 非 Windows 平台（注入 `platform:'linux'`） | 只准另存，绝不永久删除 | `recycle-unavailable`「仅 Windows 支持回收站替换；当前平台请使用 officecli_deliver 另存」；源文件哈希不变 | 通过（仅代码路径；真实非 Windows 主机未验证） |
+| 默认入口未启用替换 | 拒绝并引导 `deliver` | `tool-denied`（见 §4 stdio 冒烟）；源文件哈希不变 | 通过 |
+| 真实替换（Windows 回收站） | 审批通过 + 授权 + 锁；回收站可找回原件；交付草稿；无残留事务/锁 | 替换成功，`sha256=82ac50cb9b98…`、`size=5256`、校验警告 0；`commits/tx-*` 无残留，写锁/事务锁文件不存在；回收站中查询到 `accept-replace-a.docx`、`accept-replace-b.docx` | 通过 |
+| 在 `recycled` 阶段中断后恢复 | `recoverCommits` 从可信备份还原原件，哈希与初始一致，事务与锁清理 | 现场 `tx=tx-my4j40yi-50427d90 state=recycled`、源文件缺失、备份哈希匹配；恢复报告「事务 … 已从可信备份还原原件」；恢复后源文件哈希与初始一致；事务目录残余 `[]`，锁文件不存在 | 通过 |
+| 关闭 | 仅清理本次任务目录 | 两个任务关闭均 `retained=false`，原因「已通过三道安全闸门并清理工作目录」 | 通过 |
+
+注：回收站中的两条测试文件与 `test/.tmp/accept-replace-*`（ignored）作为真机证据保留，未做永久删除。
+
+### 6.4 §2 红线与反目标复核
+
+| 红线 | 复核结果与证据 |
+| --- | --- |
+| 禁止静默有损改写 | 有损公式 LaTeX 覆盖默认 `lossy-overwrite` 拒绝（§5）；有损公式读取返回原始 `omml` + `latexPreview` + `lossyReasons`；OMML 覆盖须显式提供 |
+| 禁止弹窗与误杀用户进程 | `docx_preview.py` 使用 `DispatchEx`、`Visible=False`、`DisplayAlerts=0`、`AutomationSecurity=3`，仅按记录的专属 PID 清理；17 项 Python 真机单测通过；4 页渲染前后无新增 `WINWORD` 残留，验收基线无用户的 Word 进程被操作 |
+| 禁止打开文档时静默联网 | `StatelessCliExecutor` 固定 `OFFICECLI_NO_AUTO_RESIDENT=1`、`OFFICECLI_SKIP_UPDATE=1`、`OFFICECLI_NO_AUTO_INSTALL=1`；运行时解析只读本地，安装/更新只由 `runtime` 或控制动作显式触发；独立 MCP 冒烟在离线解析路径下打开文档成功 |
+| 禁止绕过安全边界 | 工具 schema 仅暴露受控操作；`replace` 默认禁用（MCP 需显式参数）、DSH 需宿主批准；非 Windows 返回 `recycle-unavailable`；交付仅源目录或子目录独占另存；清理和原件保护由 `test/replace.test.mjs`、`test/cleanup.test.mjs` 等覆盖 |
+| 单包双入口、核心不依赖宿主 | `lib/src/core/**`、`lib/src/mcp/**`、bin 编译产物无 DSH 模块导入（`test/package.test.mjs`）；消费目录 `--omit=peer` 安装后 stdio 冒烟通过（§4） |
+| OMML 是事实来源 | 24 条真实公式实测：21 条往返无损展示 LaTeX，3 条有损展示 OMML + 原因；修改回读经 `validate` 0 errors 核对（§5） |
+| 预览优先级与显式后端不冒充 | `auto` 实测 `word-com`；HTML 显式返回 `approximate-html` 且 `totalPages=null` 并说明原因；显式不可用/不支持后端直接报错不降级（§6.2） |
+| 不自动操作用户原件/环境 | 验收全部使用 `.scratch/` 与 `test/.tmp/` 下合成文件；未 push、未发布、未升级用户环境 |
+
+## 7. 纯 HTTP 运行时安装、检查、更新与回退（隔离数据根）
+
+隔离目录：`<repo>/.scratch/t23/alt-dsh`（`DSH_HOME` 指向该目录，不触碰真实 `~/.dsh` 运行时）。
+
+| 步骤 | 实际结果 |
+| --- | --- |
+| `dsh-officecli runtime install 1.0.166` | 纯 HTTP 下载官方资产并经 `SHA256SUMS`、体积与原生魔数校验后原子安装，`--version` 冒烟通过；`runtime/1.0.166/officecli.exe` 与 `manifest.json` 生成 |
+| `dsh-officecli runtime update 1.0.167` | 安装 `/runtime/1.0.167/officecli.exe`，`settings.runtimeVersion` 指向 `1.0.167`；随后回退并验证 1.0.167 可独立作为 `OFFICECLI_ALT_BIN` 使用（§5） |
+| `dsh-officecli runtime rollback 1.0.166` | 当前生效版本回到 `1.0.166`，旧版本与清单完好 |
+| `dsh-officecli runtime status` | 打印「已就绪 1.0.166…」「已安装版本：1.0.166、1.0.167」「下载源：默认」「清理模式：auto；预览偏好：auto」及三级预览探测结果 |
+| `dsh-officecli runtime check` | 联网读取最新版本：`最新版本：1.0.167；当前版本：1.0.166；可执行更新` |
+| 无外部 node/npm 依赖 | 安装器直接由当前进程走 HTTP 下载与 SHA-256 校验，不调用外部 `node`/`npm` 或 JS 启动包装器；隔离目录内无 Node 运行时。说明：本次命令经本包 CLI 进程触发，真实 DSH 桌面内「无外部 node/npm」的点击安装仍列在 §8 待实测 |
+
+## 8. 真实 DSH 宿主验收（待用户实测）
+
+现状与判断：
+
+- 已确认本机安装 `D:\DSH\DeepSeek Harness.exe`（`@deepseek-ai/dsh-desktop` `0.3.0-rc.5`，内置 `@deepseek-ai/dsh` 等运行时包），并且 `C:\Users\KUAI\.dsh\profiles\desktop` 与 `web` 存在；验收时宿主未运行，`PATH` 无 `dsh` 命令。
+- 真实宿主中的卡片渲染、`/officecli` 命令、替换审批弹窗、视觉/纯文本模型投递与会话隔离必须由真实 DSH 桌面宿主验证，**不以静态服务器或模拟宿主替代**。用户已表示愿意使用 DSH 运行实测，因此本节状态为「待实测」。
+- 在真实宿主结果回填前，相关 DSH 专用能力不宣称真机通过；但安全默认值在代码中已固定（替换默认禁用，MCP 默认拒绝，拒绝/未批准不改原件），不依赖真机结论。
+
+供手测的资产（均已生成，路径相对仓库根）：
+
+- 安装包：`.scratch/t23/dsh-kit/dsh-officecli-0.1.0.tgz`（SHA-256 `7e8050289c96dda2e7d6ef144124504b3ea427e73ebe6357f8bad4f44e5cd887`，与 `npm pack` 产物一致）；或直接链接仓库目录 `D:\Github\dsh-officecli`（已含构建产物 `lib/`）。
+- 合成样本文档：`.scratch/t23/dsh-kit/sample.docx`（文字/表格/样式/批注/图片/公式）、`sample.pptx`、`sample.xlsx`、`four-pages.docx`（4 页，用于多页预览）、`formulas.docx`（24 条公式）。
+
+建议步骤（测试 profile，避免污染日常配置）：
+
+1. 创建/选用独立测试 profile（如 `officecli-test`），用 `dsh plugin --profile <测试profile> add <tgz 绝对路径或仓库目录>` 安装本包；若使用桌面端插件管理安装本地包，同样限定在测试 profile。安装后重启或刷新该 profile。
+2. 卡片：打开「设置 → 插件 → `dsh-officecli`」，核对运行时区、预览后端区、偏好区、结果区显示；记录当前版本（`1.0.166` 或已装版本）、三个后端状态（本机应为 `word-com` 可用、`libreoffice` 不可用并显示原因、`html` 可用）；尝试切换清理模式/预览偏好/下载源并重启确认持久化；安装/检查更新忙时按钮禁用且不重复提交，轮询仅在安装期间。
+3. 命令：在对话中执行 `/officecli 状态`、`/officecli 检测预览`、`/officecli 检查更新`（预期提示 `1.0.167` 可更新）、`/officecli 更新 1.0.167` 或安装、`/officecli 回退 1.0.166`，核对命令结果与卡片状态一致。
+4. 安装中断与离线：安装新版本过程中断开网络或中断，确认旧版本仍可用、无残留临时文件；随后在断网状态确认卡片加载、`/officecli 状态`、打开与预览文档正常（打开文档不触发下载）。
+5. 无外部 node/npm 安装：在桌面宿主环境（不把外部 `node`/`npm` 加到 `PATH`）下从卡片触发安装运行时，确认仅靠纯 HTTP 私有下载完成并可打开文档。
+6. 替换审批：让模型对 `.scratch/t23/dsh-kit/sample.docx` 的副本调用 `officecli_replace`（`confirm: true`）。先点「拒绝/取消」：应不改原件（可比对 SHA-256）；再点「允许」：应成功（Windows 回收站可找回原件，任务清理后无残留锁）。请记录弹窗文案及结果。
+7. 视觉模型投递：在支持视觉的模型会话中打开 `four-pages.docx` 并请求预览 `pages:'1,3-4'`，确认消息中显示 3 张页图（原生图片附件），元数据含 `backend=word-com`、`fidelity=native`、`totalPages=4`、`renderedPages=[1,3,4]`。
+8. 纯文本模型投递：切换到纯文本模型做同样调用，确认为中文诊断与图片元数据、无图片附件，且模型不声称已看到图片。
+9. 两会话隔离：会话 A 打开文档记下 `taskId`；会话 B 用该 `taskId` 调用 `officecli_read`/`close`/`preview`，预期返回 `not-found`（互不可见）；A 关闭不影响 B 的其他任务。
+10. 回传：请把第 2–9 步的通过/失败结论、实际界面文案或截图、DSH 版本与所用 profile 发回；我将把结果补入本节并更新状态与计划复选框。失败项请附最接近的 `code/message` 与日志片段（不要包含密钥）。
+
+## 9. 首版验收索引对照
+
+| 设计要求 | 主要验证任务 | 本轮证据与状态 |
+| --- | --- | --- |
+| §1–3 目标、隔离与分发 | T01、T19–T23 | 单包双入口：`package.test.mjs` + 洁净消费目录 `smoke:stdio` 通过；核心无宿主依赖；隔离副本/工作目录由单测与本记录 §4–6 佐证（§1–3：**通过**，真实 DSH 宿主见 §8） |
+| §4 安装与执行 | T01–T04、T22–T23 | 缺清单/坏哈希/魔数等单测通过；纯 HTTP 安装 1.0.166/1.0.167、回退、检查更新实测通过（§7）；打开文档不触发下载由 CLI 固定环境与测试覆盖；退出码 2 不重放由单元测试覆盖（真机离线打开见 §8 待测） |
+| §5 文件生命周期 | T05–T09、T21 | 只读临时副本清理、编辑工作目录与检查点/交付、原件哈希不变在 `smoke:office` 实测（§5）；`replace` 拒绝/回收/中断恢复真机实测（§6.3）；DSH 审批交互待 §8 |
+| §6.1–6.5 公式 | T10–T14、T23 | 24 条真实公式（22 LaTeX + 2 原生复杂 OMML）：21 无损、3 有损且原因正确；修改回读与防覆盖实测（§5）；双版本一致；块级 LaTeX 写回可能转有损已如实记录 |
+| §7 预览 | T15–T18、T20–T21 | Word COM 与 HTML 的 `pages`/`grid`、缓存命中、显式后端不冒充真实测（§6.2）；`range` 因上游不稳定未验证通过；LibreOffice 本机未安装未验证（§2、§6.2） |
+| §8–9 工具和卡片 | T06、T13–T15、T19–T23 | 10 项工具契约与 MCP 输出真实测（§4）；卡片与 `/officecli` 的单元测试通过，但真实宿主渲染与交互待 §8 实测 |
+| §10–11 阶段与技术边界 | 全部首版任务 | T01–T23 逐任务独立提交并全量回归 135 项通过；真机证据见 §4–6，未验证/待实测项已在 §2、§6.2、§8 单列 |
+
+## 10. 未验证与遗留事项
+
+1. **真实 DSH 宿主验收待实测**（§8）：卡片真实渲染、`/officecli` 命令交互、替换审批弹窗、视觉/纯文本模型投递、两会话隔离、安装中断/回退/离线、无外部 node/npm 的桌面安装。结果回填前不宣称这些能力真机通过。
+2. **`range` 预览模式未验证通过**：仅 HTML 后端支持，但 officecli 1.0.166/1.0.167 的 `--render html --range` 多次超时，偶发成功；超时后可能遗留 headless Edge 临时目录与进程（本次已手工清理自己创建的进程树）。属上游行为，建议后续升级 officecli 或二期前单独排查重试策略。
+3. **LibreOffice 预览后端未验证**：本机未安装 `soffice`，仅验证了探测返回不可用且显式请求报错不降级。
+4. **非 Windows 真实平台未验证**：仅通过注入 `platform:'linux'` 验证 `recycle-unavailable` 门禁与「只能另存」文案；未在真实 Linux/macOS 主机执行构建与测试。
+5. **块级公式 LaTeX 写回行为**：块级公式用 `set_equation {latex}` 写回后可能因 `m:oMathParaPr/m:jc` 被判定为有损；行内公式可保持无损。当前行为按 OMML 为准、如实报告有损，不视为回归安全缺陷，但应在用户文档/后续版本说明。
+6. **历史遗留（非 T23 引入）**：`npm run fmt:check` 仍有 20 个历史文件格式差异、`npm run lint` 有 27 个 warning（0 error）；`test/fixtures/word-math.docx` 含 2 个 `validate` schema 错误；`readDocxParaIds` 仅扫描主文档；devDependencies 声明的 SemVer 与当前安装版本存在漂移；`normalizeSource` 抛普通 `Error` 时 `control()` 归为 `control-failed`（HTTP 500）；`probe` 对 HTML 后端仅检查 `--version`；极早超时下 `docx_preview.py` 的 `cleanupRisk` 可能残留本次自建的唯一 WINWORD 进程；`pdftoppm` 来自 TeX Live 环境。
+7. **沙箱环境限制**：系统 `%TEMP%` 的 officecli 临时文件 ACL 拒绝需以 `TEMP/TMP` 覆盖绕过；批量删除超过 50 项的临时目录会被沙箱拦截，导致部分 HTML/`range` 失败任务遗留 ignored 临时目录（`.scratch/`、`test/.tmp/`），并非核心删除逻辑缺陷，但未在无该保护的宿主中回归验证。
+8. 本轮未执行任何 `git push` 或软件发布动作；三份设计/计划文档已随早期提交入库。
+
+## 11. 复核命令
+
+- `git diff --check` → 无输出（退出码 0）。
+- `npm run check` → `# tests 135 / # pass 135 / # fail 0`。
+- 洁净副本 `.scratch/t23/clean-final` → `npm ci`、`npm run check`、`npm pack --json`、消费目录 `npm install --omit=peer`、`npm run smoke:stdio` 全部退出码 0。

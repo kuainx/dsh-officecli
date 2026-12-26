@@ -10,6 +10,7 @@
     "client.js",
     "cordis.patch.yml",
     "scripts/docx_preview.py",
+    "assets/empty.docx",
     "README.md"
   ],
   "type": "module",
@@ -24,10 +25,13 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
     "test:one": "node --test --experimental-test-isolation=none",
     "test": "node --test --experimental-test-isolation=none \"test/*.test.mjs\"",
     "check": "npm run build && npm test",
+    "smoke:office": "node test/integration/office.mjs",
+    "smoke:stdio": "node test/integration/stdio.mjs",
     "lint": "oxlint src test",
     "fmt": "oxfmt --write src test package.json tsconfig.json .oxfmtrc.json .oxlintrc.json",
     "fmt:check": "oxfmt --check src test package.json tsconfig.json .oxfmtrc.json .oxlintrc.json"
