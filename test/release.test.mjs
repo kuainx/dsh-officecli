@@ -4,12 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  assetFor,
-  releaseTag,
-  detectLibc,
-  decideLibc,
-} from '../lib/src/core/release.js';
+import { assetFor, releaseTag, detectLibc, decideLibc } from '../lib/src/core/release.js';
 
 /** 错误信息必须为中文（校验失败一律抛带中文说明的 Error）。 */
 const CHINESE_ERROR = /[\u4e00-\u9fff]/;
@@ -155,10 +150,7 @@ test('libc 判定优先级与不猜测', () => {
 
   // 2) 无 glibcVersionRuntime 时，/etc/alpine-release 有内容即命中 musl（优先于 ldd）
   assert.equal(decideLibc({ alpineRelease: '3.20.3' }), 'musl');
-  assert.equal(
-    decideLibc({ alpineRelease: '3.20.3', lddOutput: 'ldd (GNU libc) 2.39' }),
-    'musl',
-  );
+  assert.equal(decideLibc({ alpineRelease: '3.20.3', lddOutput: 'ldd (GNU libc) 2.39' }), 'musl');
 
   // 3) 前两项均无结论时，ldd --version 输出含 musl（大小写不敏感）才命中 musl
   assert.equal(decideLibc({ lddOutput: 'musl libc (x86_64)\nVersion 1.2.5' }), 'musl');
@@ -181,7 +173,10 @@ test('libc 判定优先级与不猜测', () => {
     { alpineRelease: '', lddOutput: 'GNU libc 2.39' },
   ];
   for (const probe of unknownProbes) {
-    const error = assertChineseError(() => decideLibc(probe), `未知 libc 探测 ${JSON.stringify(probe)}`);
+    const error = assertChineseError(
+      () => decideLibc(probe),
+      `未知 libc 探测 ${JSON.stringify(probe)}`,
+    );
     assert.match(error.message, /libc|glibc|musl/i);
   }
 });
@@ -240,17 +235,18 @@ test('detectLibc 按优先级探测并短路，未知时抛中文错误', async 
 
   // 4) 前两项无结论 → 检查 ldd --version 输出是否含 musl
   reset();
-  assert.equal(
-    await detectLibc(makeDeps({ ldd: 'musl libc (x86_64)\nVersion 1.2.5' })),
-    'musl',
-  );
+  assert.equal(await detectLibc(makeDeps({ ldd: 'musl libc (x86_64)\nVersion 1.2.5' })), 'musl');
   assert.deepEqual(calls, { glibc: 1, alpine: 1, ldd: 1 });
 
   // 5) 前序探测抛错视为无结论，继续后续探测（不把系统异常泄漏为判定依据）
   reset();
   assert.equal(
     await detectLibc(
-      makeDeps({ glibc: new Error('report 不可用'), alpine: new Error('EACCES'), ldd: 'musl libc' }),
+      makeDeps({
+        glibc: new Error('report 不可用'),
+        alpine: new Error('EACCES'),
+        ldd: 'musl libc',
+      }),
     ),
     'musl',
   );
@@ -273,9 +269,7 @@ test('detectLibc 按优先级探测并短路，未知时抛中文错误', async 
   // 7) 三个探测回调全部抛错 → 同样以中文错误拒绝
   reset();
   await assert.rejects(
-    detectLibc(
-      makeDeps({ glibc: new Error('x'), alpine: new Error('y'), ldd: new Error('z') }),
-    ),
+    detectLibc(makeDeps({ glibc: new Error('x'), alpine: new Error('y'), ldd: new Error('z') })),
     (error) => error instanceof Error && CHINESE_ERROR.test(error.message),
     '探测全失败应抛中文 Error',
   );

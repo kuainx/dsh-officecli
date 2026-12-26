@@ -3,17 +3,25 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": {
-    "node": ">=22.12.0"
-  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test:one": "node --test --experimental-test-isolation=none",
     "test": "node --test --experimental-test-isolation=none \"test/*.test.mjs\"",
-    "check": "npm run build && npm test"
+    "check": "npm run build && npm test",
+    "lint": "oxlint src test",
+    "fmt": "oxfmt --write src test package.json tsconfig.json .oxfmtrc.json .oxlintrc.json",
+    "fmt:check": "oxfmt --check src test package.json tsconfig.json .oxfmtrc.json .oxlintrc.json"
+  },
+  "dependencies": {
+    "undici": "^7.30.5"
   },
   "devDependencies": {
-    "typescript": "~5.9.3",
-    "@types/node": "^22"
+    "@types/node": "^22",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.99.0",
+    "typescript": "~5.9.3"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }
