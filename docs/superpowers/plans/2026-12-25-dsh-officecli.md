@@ -61,12 +61,12 @@
 
 **Interfaces:** 输入 `process.platform`、`process.arch`、Linux libc 探测结果；输出 `assetFor(os:string, arch:string, libc?:'glibc'|'musl'):string`、`releaseTag(version:string):string`、`detectLibc():Promise<'glibc'|'musl'>`。
 
-- [ ] **RED** 建测试 `test('8 种资产与非法版本', …)`：`assert.equal(assetFor('linux','arm64','musl'),'officecli-linux-alpine-arm64')`、`assert.equal(releaseTag('1.0.166-test.1'),'v1.0.166')`、`assert.throws(()=>releaseTag('../1.0.166'))`；表驱动覆盖 8 种组合、未知架构及畸形后缀。
-- [ ] **看红** `node --test --experimental-test-isolation=none test/release.test.mjs` → 找不到 `lib/src/core/release.js`。
-- [ ] **GREEN** 建 `dsh-officecli` ESM 包，`engines.node >=22.12.0`，开发依赖 `typescript ~5.9.3`、`@types/node ^22`；锁版本。`NodeNext`、`ES2023`、`strict`、`noUncheckedIndexedAccess`、`declaration`，`rootDir=.`、`outDir=lib`、只编译 `src/**/*.ts`。忽略 `lib/`、`node_modules/`、本地测试产物。`build=tsc -p tsconfig.json`；`test:one=node --test --experimental-test-isolation=none`；`test=node --test --experimental-test-isolation=none "test/*.test.mjs"`；`check=npm run build && npm test`。入口由 T20–T22 接入，未接齐不发布。
-- [ ] **实现** 按 §4.1 映射 `officecli-{win,mac,linux,linux-alpine}-{x64,arm64}`，仅 Windows 加 `.exe`。先查 `glibcVersionRuntime`，无值再核 Alpine 标记/`ldd --version`，不能确认不猜。校验完整版本再取数字三段，拒绝路径字符。
-- [ ] **验绿** `npm install` 后 `npm run check` → 8 项映射匹配、非法输入全拒绝、`fail 0`；此处 npm 只用于开发构建。
-- [ ] **提交** `git commit -m "feat: 建立构建测试基线与运行时资产映射"`。
+- [x] **RED** 建测试 `test('8 种资产与非法版本', …)`：`assert.equal(assetFor('linux','arm64','musl'),'officecli-linux-alpine-arm64')`、`assert.equal(releaseTag('1.0.166-test.1'),'v1.0.166')`、`assert.throws(()=>releaseTag('../1.0.166'))`；表驱动覆盖 8 种组合、未知架构及畸形后缀。
+- [x] **看红** `node --test --experimental-test-isolation=none test/release.test.mjs` → 找不到 `lib/src/core/release.js`。
+- [x] **GREEN** 建 `dsh-officecli` ESM 包，`engines.node >=22.12.0`，开发依赖 `typescript ~5.9.3`、`@types/node ^22`；锁版本。`NodeNext`、`ES2023`、`strict`、`noUncheckedIndexedAccess`、`declaration`，`rootDir=.`、`outDir=lib`、只编译 `src/**/*.ts`。忽略 `lib/`、`node_modules/`、本地测试产物。`build=tsc -p tsconfig.json`；`test:one=node --test --experimental-test-isolation=none`；`test=node --test --experimental-test-isolation=none "test/*.test.mjs"`；`check=npm run build && npm test`。入口由 T20–T22 接入，未接齐不发布。
+- [x] **实现** 按 §4.1 映射 `officecli-{win,mac,linux,linux-alpine}-{x64,arm64}`，仅 Windows 加 `.exe`。先查 `glibcVersionRuntime`，无值再核 Alpine 标记/`ldd --version`，不能确认不猜。校验完整版本再取数字三段，拒绝路径字符。
+- [x] **验绿** `npm install` 后 `npm run check` → 8 项映射匹配、非法输入全拒绝、`fail 0`；此处 npm 只用于开发构建。
+- [x] **提交** `git commit -m "feat: 建立构建测试基线与运行时资产映射"`。
 
 ### T02　解析版本并安全取得下载流
 

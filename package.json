@@ -1,0 +1,19 @@
+{
+  "name": "dsh-officecli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test:one": "node --test --experimental-test-isolation=none",
+    "test": "node --test --experimental-test-isolation=none \"test/*.test.mjs\"",
+    "check": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "@types/node": "^22"
+  }
+}
