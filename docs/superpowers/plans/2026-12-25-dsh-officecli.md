@@ -74,12 +74,12 @@
 
 **Interfaces:** 用 T01 `releaseTag(version:string):string`；产出 `latest(source:string):Promise<string>`、`download(source:string, version:string, asset:string, dir:string, signal:AbortSignal):Promise<Download>`。`Download` 含 `tempPath,source,asset,sha256,size`，文件尚未执行。
 
-- [ ] **RED** `test('固定版本不查 latest，截断或缺摘要不落盘', …)`：注入假 HTTP 响应，`assert.equal(latestHits,0)`、`await assert.rejects(badDownload,{code:'checksum-mismatch'})`、`assert.deepEqual(await readdir(dir),[])`；再测重复清单项、空清单、体积不足、假魔数、取消、循环跳转、跨域凭据清除、代理绕行。
-- [ ] **看红** `npm run test:one -- test/download.test.mjs` → 缺下载器。
-- [ ] **GREEN** 空源依次使用 `https://d.officecli.ai`、`https://github.com/iOfficeAI/OfficeCLI`；指定源只用该源。`HEAD` 不支持则 `GET`，单次探测 8 秒；从 `/releases/latest` 最终 `/releases/tag/vX.Y.Z` 提取版本。固定版本直接读 `/releases/download/vX.Y.Z/{SHA256SUMS,资产名}`。仅网络不可达才按默认顺序重试同版本，摘要不符直接停止。支持 301/302/303/307/308，最多 10 跳，拒绝 HTTPS 降级；优先宿主代理，否则用兼容 Node 22 的代理客户端（如 `undici` 7 的环境代理，显式补 `ALL_PROXY` 回退），落实 `HTTP_PROXY/HTTPS_PROXY/NO_PROXY`，不改全局代理。
-- [ ] **实现校验** 精确匹配唯一资产名和 64 位十六进制摘要，支持 `*文件名`；同目录 `wx` 创建 `.part.<pid>.<rand>`，流式 SHA256，至少 1 MiB，核对 MZ/ELF/Mach-O 与目标架构。异常只清本次临时文件。自定义源须由用户配置，不能让文档或工具改源；同源哈希不能证明发布者身份。
-- [ ] **验绿** `npm run check` → 所有断言通过，测试不访问公网。
-- [ ] **提交** `git commit -m "feat: 按版本直下并校验 OfficeCLI 资产"`。
+- [x] **RED** `test('固定版本不查 latest，截断或缺摘要不落盘', …)`：注入假 HTTP 响应，`assert.equal(latestHits,0)`、`await assert.rejects(badDownload,{code:'checksum-mismatch'})`、`assert.deepEqual(await readdir(dir),[])`；再测重复清单项、空清单、体积不足、假魔数、取消、循环跳转、跨域凭据清除、代理绕行。
+- [x] **看红** `npm run test:one -- test/download.test.mjs` → 缺下载器。
+- [x] **GREEN** 空源依次使用 `https://d.officecli.ai`、`https://github.com/iOfficeAI/OfficeCLI`；指定源只用该源。`HEAD` 不支持则 `GET`，单次探测 8 秒；从 `/releases/latest` 最终 `/releases/tag/vX.Y.Z` 提取版本。固定版本直接读 `/releases/download/vX.Y.Z/{SHA256SUMS,资产名}`。仅网络不可达才按默认顺序重试同版本，摘要不符直接停止。支持 301/302/303/307/308，最多 10 跳，拒绝 HTTPS 降级；优先宿主代理，否则用兼容 Node 22 的代理客户端（如 `undici` 7 的环境代理，显式补 `ALL_PROXY` 回退），落实 `HTTP_PROXY/HTTPS_PROXY/NO_PROXY`，不改全局代理。
+- [x] **实现校验** 精确匹配唯一资产名和 64 位十六进制摘要，支持 `*文件名`；同目录 `wx` 创建 `.part.<pid>.<rand>`，流式 SHA256，至少 1 MiB，核对 MZ/ELF/Mach-O 与目标架构。异常只清本次临时文件。自定义源须由用户配置，不能让文档或工具改源；同源哈希不能证明发布者身份。
+- [x] **验绿** `npm run check` → 所有断言通过，测试不访问公网。
+- [x] **提交** `git commit -m "feat: 按版本直下并校验 OfficeCLI 资产"`。
 
 ### T03　安装、激活、回退和离线查找
 
