@@ -283,12 +283,12 @@
 
 **Interfaces:** 用 T15–17 请求与渲染器；输出 `probe(reset:boolean):Promise<BackendStatus[]>`、`preview(t:Task,req:Req<'preview'>,preference:Backend):Promise<PreviewResult>`。结果含 `backend,fidelity,totalPages,renderedPages,degradedFrom?,reason?,images`；每图描述路径和对应页/范围，不面向客户端泄露路径。
 
-- [ ] **RED** `test('首两页再取第三页仅导 PDF 一次', …)`：`assert.equal(pdfExports,1)`、`assert.equal(rasterCalls,3)`；改草稿后计数增加。假时钟覆盖 `599999/600000` 毫秒、手动重检、显式 Word 错误、后端中途失败、相同请求并发、切换 DPI 和图集顺序。
-- [ ] **看红** `npm run test:one -- test/preview.test.mjs` → 缺 `preview`。
-- [ ] **GREEN** 先 flush 并取一致快照；探测可执行路径、Python/pywin32/Word、soffice、Poppler 及 HTML 实际截图条件。Word 异常冷却 10 分钟，`probe(true)` 重置；自动降级记录失败原因，显式不降级。同一响应不混不同分页引擎，失败整组重做。`native/libreoffice/approximate-html` 如实标注，HTML 不虚报物理 DPI。
-- [ ] **缓存** 任务内 PDF 键为文档 SHA256 + 实际后端及版本，PNG 再加 DPI、页号或 range，grid 再加有序页集。相同工作去重，仅原子发布完整产物；读取时校验存在性与文件身份，关闭按 T09 清理。
-- [ ] **验绿** `npm run check` → 复读命中，换版本无陈图，强制失败不混入 HTML。
-- [ ] **提交** `git commit -m "feat: 调度多页预览和按版本缓存"`。
+- [x] **RED** `test('首两页再取第三页仅导 PDF 一次', …)`：`assert.equal(pdfExports,1)`、`assert.equal(rasterCalls,3)`；改草稿后计数增加。假时钟覆盖 `599999/600000` 毫秒、手动重检、显式 Word 错误、后端中途失败、相同请求并发、切换 DPI 和图集顺序。
+- [x] **看红** `npm run test:one -- test/preview.test.mjs` → 缺 `preview`。
+- [x] **GREEN** 先 flush 并取一致快照；探测可执行路径、Python/pywin32/Word、soffice、Poppler 及 HTML 实际截图条件。Word 异常冷却 10 分钟，`probe(true)` 重置；自动降级记录失败原因，显式不降级。同一响应不混不同分页引擎，失败整组重做。`native/libreoffice/approximate-html` 如实标注，HTML 不虚报物理 DPI。
+- [x] **缓存** 任务内 PDF 键为文档 SHA256 + 实际后端及版本，PNG 再加 DPI、页号或 range，grid 再加有序页集。相同工作去重，仅原子发布完整产物；读取时校验存在性与文件身份，关闭按 T09 清理。
+- [x] **验绿** `npm run check` → 复读命中，换版本无陈图，强制失败不混入 HTML。
+- [x] **提交** `git commit -m "feat: 调度多页预览和按版本缓存"`。
 
 ## Ⅴ　两个入口与发布验收（§3、§8–10）
 
