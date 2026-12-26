@@ -423,14 +423,15 @@ test('confirm 本身不是审批', async () => {
       assert.equal(h.host.approval.state.requests.length, 1);
       const request = h.host.approval.state.requests[0];
       assert.ok(
-        request.reason.includes(`源 SHA256：${sourceHash.slice(0, 8)}`),
+        request.reason.includes(`源：${sourceHash.slice(0, 8)}`),
         '审批文案应含源哈希前 8 位',
       );
       assert.ok(
-        request.reason.includes(`候选 SHA256：${draftHash.slice(0, 8)}`),
+        request.reason.includes(`候选：${draftHash.slice(0, 8)}`),
         '审批文案应含候选哈希前 8 位',
       );
       assert.ok(!request.reason.includes('前 8 位'), '审批文案不应向用户暴露截断说明');
+      assert.ok(!request.reason.includes('SHA256'), '审批文案不应展示 SHA256 字样');
       assert.ok(!request.reason.includes(sourceHash), '审批文案不应展示完整源哈希');
       assert.ok(!request.reason.includes(draftHash), '审批文案不应展示完整候选哈希');
 
