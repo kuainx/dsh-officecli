@@ -165,7 +165,7 @@
 
 ## 8. 真实 DSH 宿主验收（工具级通过，其余待实测）
 
-环境与方式：本机 `D:\DSH\DeepSeek Harness.exe`（`@deepseek-ai/dsh-desktop` `0.3.0-rc.5`）运行中；使用 `C:\Users\KUAI\.dsh\profiles\desktop` profile，`dsh-officecli` 以 `link:D:/Github/dsh-officecli` 接入（非独立测试 profile）；受管运行时为 `1.0.167`，`settings.json` 的 `binarySource=https://d.officecli.ai`、`cleanupMode=auto`、`previewBackend=auto`。以下结果来自真实 DSH 会话中模型调用 `officecli_*` 工具的实际返回（第一轮纯文本/不支持图片输入的模型；第二轮切换支持视觉的模型重跑预览项）。未以静态服务器或模拟宿主替代。
+环境与方式：本机 `D:\DSH\DeepSeek Harness.exe`（`@deepseek-ai/dsh-desktop` `0.3.0-rc.5`）运行中；使用 `C:\Users\KUAI\.dsh\profiles\desktop` profile，`dsh-officecli` 以 `link:D:/Github/dsh-officecli` 接入（非独立测试 profile）；受管运行时为 `1.0.167`，`settings.json` 的 `binarySource=https://d.officecli.ai`、`cleanupMode=auto`、`previewBackend=auto`。以下结果来自真实 DSH 会话中模型调用 `officecli_*` 工具的实际返回（第一轮纯文本/不支持图片输入的模型；第二轮切换支持视觉的模型重跑预览项；第三轮再次以纯文本模型复核 `four-pages.docx` 的多页预览，结果与前两轮一致）。未以静态服务器或模拟宿主替代。
 
 ### 8.1 已实测通过（工具级，2026-12-27）
 
@@ -176,7 +176,7 @@
 | `outline` 口径复核 | 首轮提示词要求“outline 能看到文字、表格、图片”，实际 `outline` 仅返回标题、顶层块总数与块级/行内公式统计（8 块、1 个 H1「Smoke 文档标题」、2 条公式），表格/图片需读取 `content`。与设计稿 §8 的 `outline` 契约一致，属验收提示词措辞偏差而非缺陷；补读 `content` 后该项通过 | **通过（按契约）** |
 | 公式无损判定（`formulas.docx`） | taskId `7cda8c68`；`read(scope="equations")` 返回 `totalEquations=24`、`hasMore=false`、21 无损 / 3 有损；有损原因分别为 `scope-diff:/m:oMath/m:limLow/m:lim`（`/body/oMathPara[7]`）、`diff:/m:sPre`（`/body/p[13]/oMath[1]`）、`diff:/m:phant`（`/body/p[14]/oMath[1]`）；`close` 清理成功 | **通过** |
 | 编辑→检查点→交付（`sample.docx` 副本） | 先复制到 `.scratch/t23/dsh-run/edit-copy.docx`（源/副本 SHA-256 均为 `07B7F52A…9335`）；taskId `84ca1fed`，`mode=edit`；`edit([{op:"set",path:"/body/p[3]",props:{text:"验收修改：表格段落（t23 edit set）"}}])` 成功且回读一致；`checkpoint(create)` 生成 v1（`1b5e429b…`）；`deliver(dir="delivered")` 产出 7176 B、`sha256=1B5E429B…588A`、`validationWarnings=[]`；`close` 返回 `retained=false`、`reason=已通过三道安全闸门并清理工作目录`，工作目录已从磁盘移除、delivered 文件保留；原件 `sample.docx` 哈希保持 `07B7F52A…9335` 不变 | **通过** |
-| 纯文本（不支持图片输入）模型投递 | 调用 `preview(pages="1")` 与 `preview(pages="1,3-4")` 均未收到图片附件，工具返回中文降级提示「当前模型不支持图片输入，已降级为仅返回预览元数据（未附图片）」；模型仅转述文字元数据并如实声明未看到图片。元数据：`sample.docx` → `word-com/native/totalPages=1/renderedPages=[1]`、1 张 993×1404；`four-pages.docx` → `word-com/native/totalPages=4/renderedPages=[1,3,4]`、3 张 993×1404 | **通过** |
+| 纯文本（不支持图片输入）模型投递 | 调用 `preview(pages="1")` 与 `preview(pages="1,3-4")` 均未收到图片附件，工具返回中文降级提示「当前模型不支持图片输入，已降级为仅返回预览元数据（未附图片）」；模型仅转述文字元数据并如实声明未看到图片。元数据：`sample.docx` → `word-com/native/totalPages=1/renderedPages=[1]`、1 张 993×1404；`four-pages.docx` → `word-com/native/totalPages=4/renderedPages=[1,3,4]`、3 张 993×1404；第三轮复核 `four-pages.docx`（taskId `ef6d18a8`）：`open(mode="read")` 返回 `workspaceDir=null`、`sourceSha256=9137aad4…c40ef`、`totalBlocks=11`、`equationCount=0`、`headings=[]`，`preview(pages="1,3-4")` 仍只返回降级诊断原文与元数据（`backend=word-com`、`fidelity=native`、`totalPages=4`、`renderedPages=[1,3,4]`、`dpi=120`、`mode=pages`；`images` 仅 3 项尺寸信息，均为 993×1404、`kind=page`），模型确认未收到任何图片且不对版式作判断，`close` 返回 `retained=false`、`reason=只读临时副本已清理` | **通过** |
 | 视觉模型投递（单页 + 多页） | 第二轮换支持视觉的模型重跑：`sample.docx` 第 1 页（taskId `d13dc77c`）收到 1 张 993×1404 图片（sha256 `fe08349b…2929`），模型实际辨认出蓝色标题「Smoke 文档标题」、正文与行内公式 $x^2+y^2=r^2$、「表格段落」与 3×3 表格、红色自定义样式段落、图片占位图、居中块级公式与结束段落，与 `content` 结构一致；`four-pages.docx` 请求 `pages="1,3-4"`（taskId `c56c1104`）实际到达 3 张 993×1404 图片（页 1/3/4），模型看到各页页眉「第 1 页 / 第 3 页 / 第 4 页」与正文，未渲染第 2 页，`renderedPages=[1,3,4]`；两任务关闭后均 `retained=false`、`workspaceDir=null` | **通过** |
 
 ### 8.2 仍待实测（不得视为通过）
@@ -185,7 +185,7 @@
 
 补充说明：
 - 本轮 `desktop` profile 直接链接仓库目录（而非此前建议的独立 `officecli-test`），未污染 `web` profile；`model-provider` 等 profile 配置保持用户原有内容。
-- 第一轮纯文本模型的工具提示与第二轮视觉模型的实收图片相互印证了“按模型图片能力决定是否附图片，不静默丢图”的契约。
+- 第一轮与第三轮纯文本模型的工具提示、第二轮视觉模型的实收图片，三者相互印证了“按模型图片能力决定是否附图片，不静默丢图”的契约。
 
 供手测的资产（均已生成，路径相对仓库根）：
 
@@ -210,12 +210,12 @@
 | §5 文件生命周期 | T05–T09、T21 | 只读临时副本清理、编辑工作目录与检查点/交付、原件哈希不变在 `smoke:office` 实测（§5）；`replace` 拒绝/回收/中断恢复真机实测（§6.3）；DSH 审批交互待 §8 |
 | §6.1–6.5 公式 | T10–T14、T23 | 24 条真实公式（22 LaTeX + 2 原生复杂 OMML）：21 无损、3 有损且原因正确；修改回读与防覆盖实测（§5）；双版本一致；块级 LaTeX 写回可能转有损已如实记录 |
 | §7 预览 | T15–T18、T20–T21 | Word COM 与 HTML 的 `pages`/`grid`、缓存命中、显式后端不冒充真实测（§6.2）；`range` 因上游不稳定未验证通过；LibreOffice 本机未安装未验证（§2、§6.2） |
-| §8–9 工具和卡片 | T06、T13–T15、T19–T23 | 10 项工具契约与 MCP 输出真实测（§4）；真实 DSH `desktop` profile 下工具级两轮实测通过（10 工具、读取/公式/编辑交付/视觉与纯文本投递，§8.1）；卡片渲染与 `/officecli` 命令的真实宿主交互仍待实测（单测通过） |
+| §8–9 工具和卡片 | T06、T13–T15、T19–T23 | 10 项工具契约与 MCP 输出真实测（§4）；真实 DSH `desktop` profile 下工具级三轮实测通过（10 工具、读取/公式/编辑交付/视觉与纯文本投递，§8.1）；卡片渲染与 `/officecli` 命令的真实宿主交互仍待实测（单测通过） |
 | §10–11 阶段与技术边界 | 全部首版任务 | T01–T23 逐任务独立提交并全量回归通过；真机证据见 §4–6、§8.1，未验证/待实测项已在 §2、§6.2、§8.2 单列 |
 
 ## 10. 未验证与遗留事项
 
-1. **真实 DSH 宿主验收未全量完成**（§8）：工具级链路（加载、只读/公式/编辑交付、视觉与纯文本模型投递）已在真实 DSH `desktop` profile 两轮实测通过；卡片交互、`/officecli` 命令、替换审批弹窗、两会话隔离、安装中断/回退/离线、无外部 node/npm 桌面安装仍待实测，回填前不宣称这些能力真机通过。
+1. **真实 DSH 宿主验收未全量完成**（§8）：工具级链路（加载、只读/公式/编辑交付、视觉与纯文本模型投递）已在真实 DSH `desktop` profile 三轮实测通过；卡片交互、`/officecli` 命令、替换审批弹窗、两会话隔离、安装中断/回退/离线、无外部 node/npm 桌面安装仍待实测，回填前不宣称这些能力真机通过。
 2. **`range` 预览模式未验证通过**：仅 HTML 后端支持，但 officecli 1.0.166/1.0.167 的 `--render html --range` 多次超时，偶发成功；超时后可能遗留 headless Edge 临时目录与进程（本次已手工清理自己创建的进程树）。属上游行为，建议后续升级 officecli 或二期前单独排查重试策略。
 3. **LibreOffice 预览后端未验证**：本机未安装 `soffice`，仅验证了探测返回不可用且显式请求报错不降级。
 4. **非 Windows 真实平台未验证**：仅通过注入 `platform:'linux'` 验证 `recycle-unavailable` 门禁与「只能另存」文案；未在真实 Linux/macOS 主机执行构建与测试。
