@@ -192,12 +192,12 @@
 
 **Interfaces:** 用 `DocIndex`、`Task.cli`；输出 `new OfficeCliFormulaConverter(t:Task)` 满足 `FormulaConverter`：`id:string`（含版本）、`ommlToLatexBatch(items:FormulaInput[]):Promise<Conversion[]>`、`latexToOmmlBatch(items:FormulaInput[]):Promise<Conversion[]>`。每项 `{id,mode,value}`，回包 `{id,value,warnings,error?}`。`roundTrip(t:Task,index:DocIndex,converter:FormulaConverter):Promise<Map<string,RoundTrip>>` 返回原文、预览、重建文和诊断。
 
-- [ ] **RED** `test('30 个公式一次重建，不按文本配对', …)`：重复文本、空结果和某项告警混排，`assert.equal(rebuildBatchCalls,1)`、`assert.equal(rows.get('eq-2').error,'unrecognized_latex_command')`；另测 100 项、批量告警无索引、结果缺项/乱序、取消、复读和更换转换器版本。
-- [ ] **看红** `npm run test:one -- test/converter.test.mjs` → 缺双向适配器。
-- [ ] **GREEN** `get` 子节点与 `query equation` 只取反解析 LaTeX，按 T10 路径核对；不能对齐时返回有原因的失败项。将非空 LaTeX 放到独占临时空模板，用一次 `batch --input` 逐项新增公式，读回 XML 核对数量、顺序和各项身份，不向重建器提供原 OMML。**一次指 LaTeX 重建批次，不是总进程数**。清理临时副本；逐项警告隔离，不能归因则整组未证无损，不移位配对、不缓存瞬时失败。
-- [ ] **实现缓存** 任务内按文档 SHA256、转换器标识与规则版本复用往返结果；无公式和仅需计数的大纲不触发重建。新草稿、恢复或更换后端不能误用旧结果。
-- [ ] **验绿** `npm run check` → 30/100 项各一批，命中缓存不重复转换；失败不触碰当前工作副本。
-- [ ] **提交** `git commit -m "feat: 使用 OfficeCLI 批量往返重建公式"`。
+- [x] **RED** `test('30 个公式一次重建，不按文本配对', …)`：重复文本、空结果和某项告警混排，`assert.equal(rebuildBatchCalls,1)`、`assert.equal(rows.get('eq-2').error,'unrecognized_latex_command')`；另测 100 项、批量告警无索引、结果缺项/乱序、取消、复读和更换转换器版本。
+- [x] **看红** `npm run test:one -- test/converter.test.mjs` → 缺双向适配器。
+- [x] **GREEN** `get` 子节点与 `query equation` 只取反解析 LaTeX，按 T10 路径核对；不能对齐时返回有原因的失败项。将非空 LaTeX 放到独占临时空模板，用一次 `batch --input` 逐项新增公式，读回 XML 核对数量、顺序和各项身份，不向重建器提供原 OMML。**一次指 LaTeX 重建批次，不是总进程数**。清理临时副本；逐项警告隔离，不能归因则整组未证无损，不移位配对、不缓存瞬时失败。
+- [x] **实现缓存** 任务内按文档 SHA256、转换器标识与规则版本复用往返结果；无公式和仅需计数的大纲不触发重建。新草稿、恢复或更换后端不能误用旧结果。
+- [x] **验绿** `npm run check` → 30/100 项各一批，命中缓存不重复转换；失败不触碰当前工作副本。
+- [x] **提交** `git commit -m "feat: 使用 OfficeCLI 批量往返重建公式"`。
 
 ### T12　六条规范化规则和逐式无损判定
 
