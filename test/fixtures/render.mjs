@@ -91,6 +91,7 @@ export function createFakeSpawn(handlers = {}) {
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
     child.killed = false;
     child.kill = () => {
       if (child.killed) return true;

@@ -270,12 +270,12 @@
 
 **Interfaces:** 用 `Task`；输出 `wordPdf(t:Task,out:string,signal?:AbortSignal):Promise<void>`。脚本参数仅工作副本、独占输出、超时；标准输出一条结果 JSON，错误非零退出。
 
-- [ ] **RED** `test('超时绝不终止用户 Word', …)`：`assert.deepEqual(killed,[ownedPid])`；Python `test_unverified_pid_never_killed`：`kill.assert_not_called()`，测 PID 复用、未激活、Open/导出卡死、Close 抛错。模拟 COM 无需安装 Office。
-- [ ] **看红** 分别运行 `npm run test:one -- test/word.test.mjs`、`python -m unittest discover -s test -p test_word_preview.py` → 缺目标模块。
-- [ ] **GREEN** 由独立 Python 监护进程监督 COM worker，先验证可写 ASCII 临时路径和静默条件，再 `DispatchEx`，通过窗口句柄核对新 PID、创建时间和可执行身份，打开前回传所有权。按 §7.2 设隐藏、`DisplayAlerts=0`、`AutomationSecurity=3`、只读、不加最近列表、禁更新外部链接，`ExportAsFixedFormat(...,17)`；所有路径尝试 Close 不保存与 Quit。无可靠静默隔离或归属时禁用该后端，不把隐藏窗口等同于零弹窗保证。
-- [ ] **超时** 30 秒硬截止或取消时，监护者只收回已确认的自有实例；不能只杀 Python 后遗留 Word。无 PID 证明则报告清理风险，禁止按进程名批量结束。不要调用 PowerShell 导出或 OfficeCLI native。
-- [ ] **验绿** `npm run check` 与上述 Python 命令 → `fail 0`、`OK`；实机多实例检查另见 T23。
-- [ ] **提交** `git commit -m "feat: 隔离 Word 导出并限定超时回收范围"`。
+- [x] **RED** `test('超时绝不终止用户 Word', …)`：`assert.deepEqual(killed,[ownedPid])`；Python `test_unverified_pid_never_killed`：`kill.assert_not_called()`，测 PID 复用、未激活、Open/导出卡死、Close 抛错。模拟 COM 无需安装 Office。
+- [x] **看红** 分别运行 `npm run test:one -- test/word.test.mjs`、`python -m unittest discover -s test -p test_word_preview.py` → 缺目标模块。
+- [x] **GREEN** 由独立 Python 监护进程监督 COM worker，先验证可写 ASCII 临时路径和静默条件，再 `DispatchEx`，通过窗口句柄核对新 PID、创建时间和可执行身份，打开前回传所有权。按 §7.2 设隐藏、`DisplayAlerts=0`、`AutomationSecurity=3`、只读、不加最近列表、禁更新外部链接，`ExportAsFixedFormat(...,17)`；所有路径尝试 Close 不保存与 Quit。无可靠静默隔离或归属时禁用该后端，不把隐藏窗口等同于零弹窗保证。
+- [x] **超时** 30 秒硬截止或取消时，监护者只收回已确认的自有实例；不能只杀 Python 后遗留 Word。无 PID 证明则报告清理风险，禁止按进程名批量结束。不要调用 PowerShell 导出或 OfficeCLI native。
+- [x] **验绿** `npm run check` 与上述 Python 命令 → `fail 0`、`OK`；实机多实例检查另见 T23。
+- [x] **提交** `git commit -m "feat: 隔离 Word 导出并限定超时回收范围"`。
 
 ### T18　渲染调度、二级缓存和熔断
 
