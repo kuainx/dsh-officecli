@@ -217,11 +217,11 @@
 
 **Interfaces:** 用 `indexDocx`、`roundTrip`、`compareFormula`、`Task.cli.runCommand`；输出 `read(t:Task,req:Req<'read'>):Promise<ReadResult>` 和 `overview(t:Task):Promise<Overview>`。`ReadResult` 按 `scope` 区分大纲、块列表、节点、公式列表和查询结果。
 
-- [ ] **RED** `test('若 x>0 且 y>0 则 x+y>0 保序', …)`：`assert.deepEqual(types,['text','equation','text','equation','text','equation','text'])`；`assert.equal(red.color,'#C00000')`、`assert.equal(yellow.fill,'#FFFF00')`、`assert.equal('omml' in simple,false)`、`assert.equal(lossy.omml,originalXml)`。覆盖分页末尾及 `limit=101`、`includeOmml`、`includeFormatting`、图片与批注锚点。
-- [ ] **看红** `npm run test:one -- test/read.test.mjs` → 缺 `read`。
-- [ ] **GREEN** 实现 §8.1：默认 `outline`；`content` 顶层块从 1 开始，默认 30、上限 100，返回 `totalBlocks,hasMore`；`node` 要求 `path`；`equations` 分页覆盖所有宿主；`query` 要求原生 `selector`。保序 `segments` 与 `annotatedPreview` 同源；命中段落/公式时一律按 §6.3 输出。无损默认 `latex`，有损返回 `omml,latexPreview,previewNote,lossyReasons`，预览缺失须明确原因，不虚构 LaTeX。
-- [ ] **验绿** `npm run check` → PPTX 按幻灯片分页，XLSX 的 `content` 引导 `node/query`，两者仅提供原生大纲、节点和查询，不误套 DOCX 公式语义。
-- [ ] **提交** `git commit -m "feat: 提供保序混排和可分页双态公式读取"`。
+- [x] **RED** `test('若 x>0 且 y>0 则 x+y>0 保序', …)`：`assert.deepEqual(types,['text','equation','text','equation','text','equation','text'])`；`assert.equal(red.color,'#C00000')`、`assert.equal(yellow.fill,'#FFFF00')`、`assert.equal('omml' in simple,false)`、`assert.equal(lossy.omml,originalXml)`。覆盖分页末尾及 `limit=101`、`includeOmml`、`includeFormatting`、图片与批注锚点。
+- [x] **看红** `npm run test:one -- test/read.test.mjs` → 缺 `read`。
+- [x] **GREEN** 实现 §8.1：默认 `outline`；`content` 顶层块从 1 开始，默认 30、上限 100，返回 `totalBlocks,hasMore`；`node` 要求 `path`；`equations` 分页覆盖所有宿主；`query` 要求原生 `selector`。保序 `segments` 与 `annotatedPreview` 同源；命中段落/公式时一律按 §6.3 输出。无损默认 `latex`，有损返回 `omml,latexPreview,previewNote,lossyReasons`，预览缺失须明确原因，不虚构 LaTeX。
+- [x] **验绿** `npm run check` → PPTX 按幻灯片分页，XLSX 的 `content` 引导 `node/query`，两者仅提供原生大纲、节点和查询，不误套 DOCX 公式语义。
+- [x] **提交** `git commit -m "feat: 提供保序混排和可分页双态公式读取"`。
 
 ### T14　合并普通编辑、原始 OMML 和 LaTeX 写入
 
