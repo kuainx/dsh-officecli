@@ -1,0 +1,422 @@
+/** 会话任务注册表、只读临时副本与编辑强制同级工作目录（设计稿 §5.1–5.2）。 */
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
+import { OfficeCliError, fail } from './errors.js';
+import { readLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
+import { resolveDocument, samePath, sha256File, type DocFormat, type Source } from './paths.js';
+import type { Binary, Runtime } from './runtime.js';
+
+export const WORKSPACE_PREFIX = 'dsh-';
+export const MAX_WORKSPACE_NAME_BYTES = 200;
+
+export interface TaskCli {
+  runCommand(file: string, verb: string, args?: string[], signal?: AbortSignal): Promise<CliResult>;
+  runBatch(file: string, items: BatchItem[], signal?: AbortSignal): Promise<CliResult>;
+  flushBeforeExternalRead(): Promise<void>;
+  disposeTask(): Promise<void>;
+}
+
+export interface Task {
+  taskId: string;
+  sessionId: string;
+  mode: 'read' | 'edit';
+  source: Source;
+  binary: Binary;
+  cli: TaskCli;
+  workFile: string;
+  workspaceDir: string | null;
+  internal: string;
+  ledger: Ledger;
+  draftHash: string;
+  closed: boolean;
+  closing: boolean;
+}
+
+export interface TaskView {
+  taskId: string;
+  sessionId: string;
+  mode: 'read' | 'edit';
+  sourcePath: string;
+  fileName: string;
+  format: DocFormat;
+  workspaceDir: string | null;
+  checkpointCount: number;
+  deliveryCount: number;
+  draftChanged: boolean;
+  status: 'open' | 'closed';
+}
+
+export interface Context {
+  sessionId: string;
+  cwd: string;
+  entry: 'dsh' | 'mcp';
+  home: string;
+  runtime: Runtime;
+  signal?: AbortSignal;
+  authorize(path: string, action: 'read' | 'write' | 'replace'): Promise<void>;
+  approveReplace?: (task: Task) => Promise<boolean>;
+  allowReplace?: boolean;
+  makeExecutor?: (binary: Binary, tempDir: string) => TaskCli;
+  now?: () => Date;
+  platform?: NodeJS.Platform;
+  recycle?: (path: string) => Promise<void>;
+  onReplaceStage?: (stage: 'prepared' | 'recycled' | 'published', tx: unknown) => void | Promise<void>;
+  lockActive?: (lockPath: string) => boolean;
+}
+
+export interface CloseResult {
+  taskId: string;
+  retained: boolean;
+  reason: string;
+  workspaceDir: string | null;
+}
+
+export interface CloseOptions {
+  discard?: boolean;
+  keepWorkspace?: boolean;
+}
+
+export interface Tasks {
+  open(ctx: Context, filePath: string, mode?: 'read' | 'edit'): Promise<Task>;
+  list(sessionId: string): TaskView[];
+  use<T>(ctx: Context, id: string, write: boolean, fn: (task: Task) => Promise<T>): Promise<T>;
+  getTask(sessionId: string, id: string): Task | undefined;
+  close(ctx: Context, id: string, options?: CloseOptions): Promise<CloseResult>;
+  closeSession(ctx: Context): Promise<CloseResult[]>;
+  markDraft(task: Task, sha256: string): void;
+}
+
+function pad(n: number, w = 2): string {
+  return String(n).padStart(w, '0');
+}
+
+export function formatStamp(at: Date): string {
+  const date = `${pad(at.getFullYear() % 100)}${pad(at.getMonth() + 1)}${pad(at.getDate())}`;
+  const time = `${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`;
+  return `${date}-${time}`;
+}
+
+/** 清理 Windows 非法字符与控制字符，且仅去掉尾部空格/点。 */
+export function sanitizeName(name: string): string {
+  return name.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_').replace(/[ .]+$/g, '');
+}
+
+function splitExt(name: string): [string, string] {
+  const at = name.lastIndexOf('.');
+  if (at <= 0 || at === name.length - 1) return [name, ''];
+  const ext = name.slice(at);
+  if (ext.length > 16 || /[\\/]/u.test(ext)) return [name, ''];
+  return [name.slice(0, at), ext];
+}
+
+/** 生成 `dsh-<含扩展原名>-<YYMMDD-HHmmss>-<8位ID>`；UTF-8 总字节 ≤200，仅截断主体保留扩展名。 */
+export function workspaceDirName(sourceFileName: string, taskId: string, at: Date): string {
+  const suffix = `-${formatStamp(at)}-${taskId}`;
+  let name = sanitizeName(sourceFileName) || `document${path.extname(sourceFileName)}`;
+  const budget = MAX_WORKSPACE_NAME_BYTES - Buffer.byteLength(WORKSPACE_PREFIX, 'utf8') - Buffer.byteLength(suffix, 'utf8');
+  if (Buffer.byteLength(name, 'utf8') > budget) {
+    const [stem, ext] = splitExt(name);
+    const chars = [...stem];
+    while (chars.length > 0 && Buffer.byteLength(chars.join('') + ext, 'utf8') > budget) chars.pop();
+    name = sanitizeName(chars.join('')) + ext;
+  }
+  return `${WORKSPACE_PREFIX}${name}${suffix}`;
+}
+
+function sameHash(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+function validateMode(mode: unknown): 'read' | 'edit' {
+  if (mode === undefined) return 'read';
+  if (mode !== 'read' && mode !== 'edit') throw fail('invalid-mode', `mode 只能是 "read" 或 "edit"：${JSON.stringify(mode)}`);
+  return mode;
+}
+
+export function createTasks(): Tasks {
+  const sessions = new Map<string, Map<string, Task>>();
+  const queues = new WeakMap<Task, Promise<void>>();
+
+  const sessionMap = (sessionId: string): Map<string, Task> => {
+    let m = sessions.get(sessionId);
+    if (!m) {
+      m = new Map();
+      sessions.set(sessionId, m);
+    }
+    return m;
+  };
+
+  const newId = (map: Map<string, Task>): string => {
+    for (let i = 0; i < 32; i += 1) {
+      const id = randomBytes(4).toString('hex');
+      if (!map.has(id)) return id;
+    }
+    throw fail('task-id-exhausted', '无法生成唯一任务 ID');
+  };
+
+  const findTask = (ctx: Context, id: string): Task => {
+    const task = sessions.get(ctx.sessionId)?.get(id);
+    if (!task) throw fail('task-not-found', `当前会话不存在任务 ${id}（不会跨会话访问其他任务）`);
+    return task;
+  };
+
+  async function verifyCopy(src: Source, dest: string): Promise<void> {
+    const destHash = await sha256File(dest);
+    if (!sameHash(destHash, src.sha256)) throw fail('copy-corrupt', '工作副本哈希与源文件不一致，拒绝继续');
+    const srcNow = await sha256File(src.path);
+    if (!sameHash(srcNow, src.sha256)) throw fail('source-changed', '复制期间源文件被外部修改，已中止并回收本次副本');
+  }
+
+  async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
+    const mode = validateMode(modeInput);
+    const doc = await resolveDocument(filePath, ctx.cwd);
+    await ctx.authorize(doc.path, 'read');
+    if (mode === 'edit') await ctx.authorize(doc.path, 'write');
+    const binary = await ctx.runtime.resolve(ctx.entry, undefined);
+    const map = sessionMap(ctx.sessionId);
+    const taskId = newId(map);
+    const at = ctx.now ? ctx.now() : new Date();
+
+    if (mode === 'read') {
+      let dir: string | undefined;
+      try {
+        for (let attempt = 0; attempt < 16; attempt += 1) {
+          const candidate = path.join(os.tmpdir(), `dsh-officecli-read-${taskId}${attempt ? `-${attempt}` : ''}`);
+          try {
+            await mkdir(candidate, { mode: 0o700 });
+            dir = candidate;
+            break;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+          }
+        }
+        if (!dir) throw fail('temp-dir-failed', '无法创建只读临时目录');
+        const workFile = path.join(dir, doc.name);
+        await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
+        await verifyCopy(doc, workFile);
+        const internal = path.join(dir, '.internal');
+        await mkdir(internal, { recursive: true });
+        const cli = ctx.makeExecutor ? ctx.makeExecutor(binary, internal) : new StatelessCliExecutor(binary, internal);
+        const ledger: Ledger = {
+          taskId,
+          sessionId: ctx.sessionId,
+          mode,
+          sourcePath: doc.path,
+          sourceName: doc.name,
+          sourceHash: doc.sha256,
+          workspaceDir: dir,
+          workFile,
+          createdAt: at.toISOString(),
+          status: 'open',
+          checkpoints: [],
+          deliveries: [],
+        };
+        const task: Task = {
+          taskId,
+          sessionId: ctx.sessionId,
+          mode,
+          source: doc,
+          binary,
+          cli,
+          workFile,
+          workspaceDir: null,
+          internal,
+          ledger,
+          draftHash: doc.sha256,
+          closed: false,
+          closing: false,
+        };
+        map.set(taskId, task);
+        return task;
+      } catch (err) {
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        throw err;
+      }
+    }
+
+    // 编辑模式：必须在源文件同级独占创建工作目录，不降级到临时目录。
+    let workspace: string | undefined;
+    try {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const name = workspaceDirName(doc.name, taskId, at);
+        const candidate = path.join(doc.dir, name);
+        try {
+          await mkdir(candidate);
+          workspace = candidate;
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EEXIST') {
+            lastErr = err;
+            continue;
+          }
+          if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+            throw fail('workspace-not-writable', `源文件所在目录不可写，无法创建安全工作目录，请申请写权限：${doc.dir}`);
+          }
+          throw err;
+        }
+      }
+      if (!workspace) throw fail('workspace-create-failed', `无法独占创建工作目录：${String(lastErr)}`);
+      const draftDir = path.join(workspace, 'draft');
+      const checkpointsDir = path.join(workspace, 'checkpoints');
+      const internal = path.join(workspace, '.internal');
+      await mkdir(draftDir);
+      await mkdir(checkpointsDir);
+      await mkdir(internal);
+      const workFile = path.join(draftDir, doc.name);
+      await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
+      await verifyCopy(doc, workFile);
+      const cli = ctx.makeExecutor ? ctx.makeExecutor(binary, internal) : new StatelessCliExecutor(binary, internal);
+      const ledger: Ledger = {
+        taskId,
+        sessionId: ctx.sessionId,
+        mode,
+        sourcePath: doc.path,
+        sourceName: doc.name,
+        sourceHash: doc.sha256,
+        workspaceDir: workspace,
+        workFile,
+        createdAt: at.toISOString(),
+        status: 'open',
+        checkpoints: [],
+        deliveries: [],
+      };
+      await writeLedgerExclusive(ledger);
+      const task: Task = {
+        taskId,
+        sessionId: ctx.sessionId,
+        mode,
+        source: doc,
+        binary,
+        cli,
+        workFile,
+        workspaceDir: workspace,
+        internal,
+        ledger,
+        draftHash: doc.sha256,
+        closed: false,
+        closing: false,
+      };
+      map.set(taskId, task);
+      return task;
+    } catch (err) {
+      if (workspace) await rm(workspace, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  function list(sessionId: string): TaskView[] {
+    const map = sessions.get(sessionId);
+    if (!map) return [];
+    return [...map.values()].map((t) => ({
+      taskId: t.taskId,
+      sessionId: t.sessionId,
+      mode: t.mode,
+      sourcePath: t.source.path,
+      fileName: t.source.name,
+      format: t.source.format,
+      workspaceDir: t.workspaceDir,
+      checkpointCount: t.ledger.checkpoints.length,
+      deliveryCount: t.ledger.deliveries.length,
+      draftChanged: !sameHash(t.draftHash, t.source.sha256),
+      status: t.closed ? 'closed' : 'open',
+    }));
+  }
+
+  async function use<T>(ctx: Context, id: string, write: boolean, fn: (task: Task) => Promise<T>): Promise<T> {
+    const task = findTask(ctx, id);
+    if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
+    if (write && task.mode !== 'edit') {
+      throw fail('tool-denied', '只读任务不允许写操作；请以 edit 模式重新打开文档');
+    }
+    const prev = queues.get(task) ?? Promise.resolve();
+    const run = prev.then(async () => {
+      if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
+      return fn(task);
+    });
+    queues.set(
+      task,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  async function close(ctx: Context, id: string, options: CloseOptions = {}): Promise<CloseResult> {
+    const task = findTask(ctx, id);
+    if (task.closing || task.closed) {
+      // 幂等：返回已结束状态
+      return {
+        taskId: task.taskId,
+        retained: Boolean(task.workspaceDir),
+        reason: task.closed ? '任务已关闭' : '任务正在关闭',
+        workspaceDir: task.workspaceDir,
+      };
+    }
+    task.closing = true;
+    // 等待已排队操作结束；之后不再接受新操作。
+    const tail = queues.get(task);
+    if (tail) await tail;
+    const result = await (await import('./cleanup.js')).closeTask(ctx, task, options);
+    task.closed = true;
+    map_delete(ctx.sessionId, id);
+    return result;  }
+
+  function map_delete(sessionId: string, id: string): void {
+    const map = sessions.get(sessionId);
+    if (!map) return;
+    map.delete(id);
+    if (map.size === 0) sessions.delete(sessionId);
+  }
+
+  async function closeSession(ctx: Context): Promise<CloseResult[]> {
+    const map = sessions.get(ctx.sessionId);
+    if (!map) return [];
+    const ids = [...map.keys()];
+    const results: CloseResult[] = [];
+    for (const id of ids) {
+      try {
+        results.push(await close(ctx, id, {}));
+      } catch (err) {
+        results.push({
+          taskId: id,
+          retained: true,
+          reason: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
+          workspaceDir: map.get(id)?.workspaceDir ?? null,
+        });
+      }
+    }
+    return results;
+  }
+
+  return {
+    open,
+    list,
+    use,
+    close,
+    closeSession,
+    getTask(sessionId, id) {
+      return sessions.get(sessionId)?.get(id);
+    },
+    markDraft(task, sha256) {
+      task.draftHash = sha256;
+    },
+  };
+}
+
+/** 重新读取工作目录台账（供恢复/清理模块使用，避免依赖任务内存中的旧对象）。 */
+export async function refreshLedger(task: Task): Promise<Ledger> {
+  if (!task.workspaceDir) return task.ledger;
+  const ledger = await readLedger(task.workspaceDir);
+  task.ledger = ledger;
+  return ledger;
+}
+
+export { samePath };
