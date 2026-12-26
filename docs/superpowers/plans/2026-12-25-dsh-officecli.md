@@ -245,11 +245,11 @@
 
 **Interfaces:** 用 §8 `Req<'preview'>`；输出 `normalizePreview(req:Req<'preview'>):PreviewRequest`、`candidates(format:string,req:PreviewRequest,preference:Backend):Renderer[]`，`Renderer='word-com'|'libreoffice'|'html'`，`Backend=Renderer|'auto'`。
 
-- [ ] **RED** `test('保留请求顺序且拒绝超量展开', …)`：`assert.deepEqual(parse('3,1,3,5-6').pages,[3,1,5,6])`、`assert.equal(parse('1').dpi,120)`、`assert.throws(()=>parse('1-999999999'))`；测 0、倒序、空数组、8/9 页、DPI 71/72/200/201、`grid` 九页和 `range` 缺目标。
-- [ ] **看红** `npm run test:one -- test/preview-request.test.mjs` → 缺页码解析。
-- [ ] **GREEN** 缺省第 1 页，正整数数组或逗号/区间字符串，按首次出现去重；展开前限制数量，独立页超过 8 时明确分批建议，已知页数越界返回总数和错误页，不部分冒充成功。联系表另限单次 36 页并限制像素。`range` 仅 HTML。按 §7.1 分清自动偏好与强制后端；PPTX/XLSX 默认 HTML，可指定 LibreOffice，拒绝显式 Word。
-- [ ] **验绿** `npm run check` → 后端候选顺序和参数边界全匹配，显式后端最多一个候选。
-- [ ] **提交** `git commit -m "feat: 约束预览页码与渲染优先级"`。
+- [x] **RED** `test('保留请求顺序且拒绝超量展开', …)`：`assert.deepEqual(parse('3,1,3,5-6').pages,[3,1,5,6])`、`assert.equal(parse('1').dpi,120)`、`assert.throws(()=>parse('1-999999999'))`；测 0、倒序、空数组、8/9 页、DPI 71/72/200/201、`grid` 九页和 `range` 缺目标。
+- [x] **看红** `npm run test:one -- test/preview-request.test.mjs` → 缺页码解析。
+- [x] **GREEN** 缺省第 1 页，正整数数组或逗号/区间字符串，按首次出现去重；展开前限制数量，独立页超过 8 时明确分批建议，已知页数越界返回总数和错误页，不部分冒充成功。联系表另限单次 36 页并限制像素。`range` 仅 HTML。按 §7.1 分清自动偏好与强制后端；PPTX/XLSX 默认 HTML，可指定 LibreOffice，拒绝显式 Word。
+- [x] **验绿** `npm run check` → 后端候选顺序和参数边界全匹配，显式后端最多一个候选。
+- [x] **提交** `git commit -m "feat: 约束预览页码与渲染优先级"`。
 
 ### T16　HTML、LibreOffice 和 PDF 栅格化
 
