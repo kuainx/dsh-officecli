@@ -324,12 +324,12 @@
 
 **Interfaces:** 用 `createTools(tasks)`、`recoverCommits(ctx)`；输出 DSH `name='officecli'`、`Config`、`apply(ctx:Context,config:ConfigData):void`（此处 Context 为 Cordis 上下文，核心 Context 用别名 `CallContext`）、`registerTools(agent:AgentPort,specs:ToolSpec[]):()=>void`，`AgentPort` 是宿主注册、附件、会话与审批服务的最小视图。
 
-- [ ] **RED** `test('附件引用不落 base64', …)`：`assert.equal(blocks[1].attachment.attachmentId,'p1')`、`assert.ok(!JSON.stringify(event).includes(pngBase64))`；覆盖模型仅文本、存储拒绝、超出单张/总字节/数量限制、旧版仅 `saveImage`。`test('confirm 本身不是审批', …)`：`assert.equal(recycleCalls,0)`，覆盖拒绝、审批缺失、跨会话重放和批准后换稿。
-- [ ] **看红** `npm run test:one -- test/dsh.test.mjs` → 缺宿主适配。
-- [ ] **GREEN** 按实际目标 DSH 核对 `agent/created`、`agent/disposed`、`tools/pre-execute`、附件和权限接口；对照参考插件装配 Cordis patch，`main` 和 `exports['.']` 指向 `lib/src/index.js`，类型指向声明。`@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@hyzyn/dsh-kit` 作为开发依赖和可选 peer；验证宿主能提供，不能提供时报告兼容缺口。每个 Agent 注册一次，取实时 cwd，最后一个会话使用者离开才回收；插件卸载释放监听器与任务。
-- [ ] **实现授权和图片** 替换必须经宿主 `ask` 并将批准绑定本次执行、源和候选哈希；不能证明已同意则拒绝。在 `execute` 检查 `inputModalities`、`maxImagesPerMessage/maxImageBytes/maxMessageImageBytes`；按宿主实际接口保存图片，`output.render` 同步返回文本及 `ImageAttachmentRef` 图片块。限制超出时明确要求分批或降 DPI，非视觉模型只给中文诊断和元数据，不能报告已看图。
-- [ ] **验绿** `npm run check` → 注册/销毁无重复；模拟审批同意一次只释放一次替换，附件顺序匹配请求。
-- [ ] **提交** `git commit -m "feat: 接入 DSH 工具审批和原生附件"`。
+- [x] **RED** `test('附件引用不落 base64', …)`：`assert.equal(blocks[1].attachment.attachmentId,'p1')`、`assert.ok(!JSON.stringify(event).includes(pngBase64))`；覆盖模型仅文本、存储拒绝、超出单张/总字节/数量限制、旧版仅 `saveImage`。`test('confirm 本身不是审批', …)`：`assert.equal(recycleCalls,0)`，覆盖拒绝、审批缺失、跨会话重放和批准后换稿。
+- [x] **看红** `npm run test:one -- test/dsh.test.mjs` → 缺宿主适配。
+- [x] **GREEN** 按实际目标 DSH 核对 `agent/created`、`agent/disposed`、`tools/pre-execute`、附件和权限接口；对照参考插件装配 Cordis patch，`main` 和 `exports['.']` 指向 `lib/src/index.js`，类型指向声明。`@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、`@hyzyn/dsh-kit` 作为开发依赖和可选 peer；验证宿主能提供，不能提供时报告兼容缺口。每个 Agent 注册一次，取实时 cwd，最后一个会话使用者离开才回收；插件卸载释放监听器与任务。
+- [x] **实现授权和图片** 替换必须经宿主 `ask` 并将批准绑定本次执行、源和候选哈希；不能证明已同意则拒绝。在 `execute` 检查 `inputModalities`、`maxImagesPerMessage/maxImageBytes/maxMessageImageBytes`；按宿主实际接口保存图片，`output.render` 同步返回文本及 `ImageAttachmentRef` 图片块。限制超出时明确要求分批或降 DPI，非视觉模型只给中文诊断和元数据，不能报告已看图。
+- [x] **验绿** `npm run check` → 注册/销毁无重复；模拟审批同意一次只释放一次替换，附件顺序匹配请求。
+- [x] **提交** `git commit -m "feat: 接入 DSH 工具审批和原生附件"`。
 
 ### T22　配置卡片与斜杠命令
 
