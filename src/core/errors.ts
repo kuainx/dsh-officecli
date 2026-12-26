@@ -1,0 +1,28 @@
+/** 统一的可行动错误：中文说明 + 稳定错误码 + 可选建议。 */
+export class OfficeCliError extends Error {
+  readonly code: string;
+  readonly hint?: string;
+
+  constructor(code: string, message: string, hint?: string) {
+    super(message);
+    this.name = 'OfficeCliError';
+    this.code = code;
+    if (hint !== undefined) this.hint = hint;
+  }
+}
+
+export function fail(code: string, message: string, hint?: string): OfficeCliError {
+  return new OfficeCliError(code, message, hint);
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; name?: unknown };
+  return e.code === 'aborted' || e.code === 'ABORT_ERR' || e.name === 'AbortError';
+}
+
+export function abortError(message = '操作已取消'): OfficeCliError {
+  const err = fail('aborted', message);
+  err.name = 'AbortError';
+  return err;
+}
