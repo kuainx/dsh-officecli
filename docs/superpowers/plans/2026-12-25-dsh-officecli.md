@@ -337,12 +337,12 @@
 
 **Interfaces:** 用 T19 `control(rt,action)`；输出 `registerControl(ctx:Context,rt:Runtime):()=>void`（Cordis）、`GET /api/officecli/status`、`POST /api/officecli/action` 与 `/officecli`。动作返回 `ok,text` 和更新后的状态或可纠正错误。
 
-- [ ] **RED** `test('卡片和命令共用运维状态', …)`：`assert.equal(slot.key,'dsh-officecli')`、`assert.equal(unauthorizedCalls,0)`、`assert.equal(installCount,1)`、`assert.equal(settings.binarySource,'')`。覆盖非法来源、路由卸载、禁写可执行路径、旧宿主无槽位、忙时重复点击和动态主题。
-- [ ] **看红** `npm run test:one -- test/card.test.mjs` → 缺控制路由/卡片。
-- [ ] **GREEN** 两条精确路由先 `admitRoute` 再验证方法、请求体、管理权限与动作；命令映射 `状态/安装/检查更新/更新/回退/检测预览`。配置持久化按 §9.2，`settingsEntryScope` 不可用仍可重启读回，避免并发覆盖。`client.js` 用 `window.__ModuleLoader__.load`，`plugins.bundle.config` 键为包名，`exports['./client']`、`dsh.client` 和 UI primitives 注入对齐 §9.1。
-- [ ] **实现卡片** 运行时/下载进度、三级预览依赖与重检、清理 `off/auto/on`、后端偏好、下载源三档并兼容已存自定义镜像。无 Node 门禁和工作目录开关。使用 DSH 色板、可聚焦按钮、字段标签、可读状态，轮询仅安装期间开启，卸载停止；无 UI 时命令可用。
-- [ ] **验绿** `npm run check` → 路由鉴权和重载测试通过；真机截图与交互在 T23 留证。
-- [ ] **提交** `git commit -m "feat: 管理 OfficeCLI 运行时与预览偏好"`。
+- [x] **RED** `test('卡片和命令共用运维状态', …)`：`assert.equal(slot.key,'dsh-officecli')`、`assert.equal(unauthorizedCalls,0)`、`assert.equal(installCount,1)`、`assert.equal(settings.binarySource,'')`。覆盖非法来源、路由卸载、禁写可执行路径、旧宿主无槽位、忙时重复点击和动态主题。
+- [x] **看红** `npm run test:one -- test/card.test.mjs` → 缺控制路由/卡片。
+- [x] **GREEN** 两条精确路由先 `admitRoute` 再验证方法、请求体、管理权限与动作；命令映射 `状态/安装/检查更新/更新/回退/检测预览`。配置持久化按 §9.2，`settingsEntryScope` 不可用仍可重启读回，避免并发覆盖。`client.js` 用 `window.__ModuleLoader__.load`，`plugins.bundle.config` 键为包名，`exports['./client']`、`dsh.client` 和 UI primitives 注入对齐 §9.1。
+- [x] **实现卡片** 运行时/下载进度、三级预览依赖与重检、清理 `off/auto/on`、后端偏好、下载源三档并兼容已存自定义镜像。无 Node 门禁和工作目录开关。使用 DSH 色板、可聚焦按钮、字段标签、可读状态，轮询仅安装期间开启，卸载停止；无 UI 时命令可用。
+- [x] **验绿** `npm run check` → 路由鉴权和重载测试通过；真机截图与交互在 T23 留证。
+- [x] **提交** `git commit -m "feat: 管理 OfficeCLI 运行时与预览偏好"`。
 
 ### T23　打包验收与交接，不自动发布
 

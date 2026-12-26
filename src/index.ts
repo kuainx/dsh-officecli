@@ -12,12 +12,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { dshHome, getService, plainConfig } from '@hyzyn/dsh-kit';
 import type { PreviewToolPaths } from './core/preview/pdf.js';
-import type { PreviewDeps } from './core/preview/render.js';
+import type { PreviewDeps, ProbeDeps } from './core/preview/render.js';
 import { recoverCommits } from './core/replace.js';
 import { createRuntime, type Runtime } from './core/runtime.js';
 import { sha256File } from './core/paths.js';
 import { createTasks, type Context as CallContext, type Tasks } from './core/tasks.js';
 import { createTools, type ToolSpec } from './core/tools.js';
+import { registerControl, type ControlOptions } from './dsh/control.js';
 import {
   createReplaceApprovals,
   registerTools,
@@ -115,8 +116,8 @@ export interface ApplyDeps {
   onReplaceStage?: CallContext['onReplaceStage'];
 }
 
-export { registerTools, createReplaceApprovals };
-export type { AgentPort, ReplaceApprovals };
+export { registerTools, createReplaceApprovals, registerControl };
+export type { AgentPort, ReplaceApprovals, ControlOptions };
 
 type HostListener = (...args: unknown[]) => unknown;
 
@@ -193,6 +194,18 @@ function buildPreviewDeps(
   if (soffice !== undefined) toolPath.soffice = soffice;
   if (pdftoppm !== undefined) toolPath.pdftoppm = pdftoppm;
   if (toolPath.soffice !== undefined || toolPath.pdftoppm !== undefined) deps.toolPath = toolPath;
+  return deps;
+}
+
+function probeDepsFromPreview(
+  preview: PreviewDeps,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): ProbeDeps {
+  const deps: ProbeDeps = { env, platform };
+  if (preview.pythonPath !== undefined) deps.pythonPath = preview.pythonPath;
+  if (preview.officeCliPath !== undefined) deps.officeCliPath = preview.officeCliPath;
+  if (preview.toolPath !== undefined) deps.toolPath = preview.toolPath;
   return deps;
 }
 
@@ -513,6 +526,19 @@ export function apply(
     });
   }) as HostListener);
   if (typeof onDisposed === 'function') disposers.push(onDisposed as () => void);
+
+  // 配置卡片控制面：两条精确路由与 /officecli 命令，与工具层共用同一 Runtime。
+  try {
+    const disposeControl = registerControl(ctx, runtime, {
+      env,
+      platform,
+      probeDeps: probeDepsFromPreview(preview, env, platform),
+      log,
+    });
+    if (typeof disposeControl === 'function') disposers.push(disposeControl);
+  } catch (error) {
+    log('初始化 OfficeCLI 控制面失败', error);
+  }
 
   const shutdown = (): Promise<void> => {
     for (const dispose of disposers.splice(0)) {
