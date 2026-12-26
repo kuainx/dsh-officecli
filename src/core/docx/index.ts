@@ -6,7 +6,6 @@
  *   始终按真实 `word/document.xml` 的 `w:p` 顺序计数（包装段也计入 `w:p[K]`）。
  * - 公式 id 由部件 + 字面 XPath 派生，绝不使用公式文本作为键。
  */
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import yauzl from 'yauzl';
@@ -274,7 +273,8 @@ function assertSafeXmlText(text: string, label: string): void {
 }
 
 function parseXmlStrict(bytes: Buffer, label: string): any {
-  const text = bytes.toString('utf8');
+  // 部分 OOXML 部件带 UTF-8 BOM；xmldom 要求 XML 声明位于文档绝对起点。
+  const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
   assertSafeXmlText(text, label);
   let parseError: Error | undefined;
   let doc: any;
@@ -432,7 +432,7 @@ function literalPath(node: XmlNodeLike, root?: XmlNodeLike): string {
   return `${parentPath}/${elName(ns, node.prefix, local)}[${index}]`;
 }
 
-const KNOWN_NS_KEYS = Object.keys(PREFIX_BY_NS);
+const W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml';
 
 /** 提取 OMML 子树并补齐独立序列化所需命名空间声明；不修改原始 DOM。 */
 export function serializeOmml(node: XmlNodeLike): string {
@@ -699,6 +699,8 @@ function imageSegment(
 class IndexBuilder {
   readonly equations: Location[] = [];
   readonly partsOut: Record<string, Block[]> = {};
+  /** w14:paraId（小写）→ 该段落的 T10 逻辑路径；重复或冲突的 paraId 记为空串，拒绝猜测。 */
+  readonly paraIds: Record<string, string> = {};
   private readonly idSet = new Set<string>();
   readonly docRoot: XmlNodeLike;
   readonly part: string;
@@ -893,6 +895,12 @@ class IndexBuilder {
   }
 
   private processParagraph(p: XmlNodeLike, logicalPath: string, litP: string): Block {
+    const paraId = (attr(p, 'paraId', W14_NS) ?? anyAttr(p, 'paraId') ?? '').trim().toLowerCase();
+    if (paraId) {
+      const existing = this.paraIds[paraId];
+      if (existing !== undefined && existing !== logicalPath) this.paraIds[paraId] = '';
+      else this.paraIds[paraId] = logicalPath;
+    }
     const props = paragraphProps(p);
     const segments: Segment[] = [];
     const counters = {
@@ -1177,7 +1185,7 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
   if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
   const rootRelsDoc = parseXmlStrict(rootRelsBytes, '_rels/.rels');
   const rootRels = parseRels(rootRelsDoc, '', '_rels/.rels');
-  const officeRel = rootRels.find((r) => /\/officeDocument$/.test(r.type));
+  const officeRel = rootRels.find((r) => r.type.endsWith('/officeDocument'));
   if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
   const mainPart = officeRel.target;
 
@@ -1207,10 +1215,10 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
     endnotes: [] as string[],
   };
   for (const rel of rels) {
-    if (/\/header$/.test(rel.type)) byKind.header.push(rel.target);
-    else if (/\/footer$/.test(rel.type)) byKind.footer.push(rel.target);
-    else if (/\/footnotes$/.test(rel.type)) byKind.footnotes.push(rel.target);
-    else if (/\/endnotes$/.test(rel.type)) byKind.endnotes.push(rel.target);
+    if (rel.type.endsWith('/header')) byKind.header.push(rel.target);
+    else if (rel.type.endsWith('/footer')) byKind.footer.push(rel.target);
+    else if (rel.type.endsWith('/footnotes')) byKind.footnotes.push(rel.target);
+    else if (rel.type.endsWith('/endnotes')) byKind.endnotes.push(rel.target);
   }
   const dedupe = (arr: string[]): string[] => [...new Set(arr)].sort(naturalCompare);
   for (const [idx, target] of dedupe(byKind.header).entries()) {
@@ -1261,6 +1269,33 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
     equations: builder.equations,
     parts: builder.partsOut,
   };
+}
+
+/**
+ * 读取主文档段落的 w14:paraId → T10 逻辑路径映射。
+ *
+ * officecli 在文档含 paraId 时会把输出路径写成 `/body/p[@paraId=XXXX]/oMath[1]`；
+ * 转换器用本映射把这些路径归一为 T10 顺序路径，绝不按返回数组下标猜测。
+ */
+export async function readDocxParaIds(file: string): Promise<Record<string, string>> {
+  const zip = await readZipXmlEntries(file);
+  const rootRelsBytes = zip.entries.get('_rels/.rels');
+  if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
+  const rootRels = parseRels(parseXmlStrict(rootRelsBytes, '_rels/.rels'), '', '_rels/.rels');
+  const officeRel = rootRels.find((r) => r.type.endsWith('/officeDocument'));
+  if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
+  const mainPart = officeRel.target;
+  const mainBytes = zip.entries.get(mainPart.toLowerCase());
+  if (!mainBytes) throw fail('missing-part', `DOCX 缺少部件：${mainPart}`);
+  const mainDoc = parseXmlStrict(mainBytes, mainPart);
+  const mainRoot = mainDoc.documentElement as XmlNodeLike;
+  if (!(nsOf(mainRoot) === W_NS && localOf(mainRoot) === 'document'))
+    throw fail('invalid-docx', '主文档根元素不是 w:document');
+  const body = childEls(mainRoot).find((e) => nsOf(e) === W_NS && localOf(e) === 'body');
+  if (!body) throw fail('invalid-docx', '主文档缺少 w:body');
+  const builder = new IndexBuilder(mainDoc, '/document', '/document');
+  builder.processBodyContainer(body);
+  return { ...builder.paraIds };
 }
 
 export function locate(index: DocIndex, logicalPath: string): Location {
