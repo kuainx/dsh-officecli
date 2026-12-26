@@ -311,12 +311,12 @@
 
 **Interfaces:** 用 T19 `ToolSpec[]` 和 `control`；输出 `serve(ctx:Context,tasks:Tasks):Promise<void>`、`main(argv:string[],env:NodeJS.ProcessEnv):Promise<number>`，`bin.dsh-officecli=lib/src/bin/officecli-plugin.js`。
 
-- [ ] **RED** `test('stdio 完成握手并返回两张 PNG', …)`：发 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`，`assert.deepEqual(content.map(b=>b.type),['text','image','image'])`、`assert.deepEqual(Buffer.from(content[1].data,'base64'),png1)`、`assert.equal(replaceDenied.isError,true)`。测错误请求后仍能服务、EOF 关闭、stderr 不混入 stdout，及命令参数覆盖环境变量。
-- [ ] **看红** `npm run test:one -- test/mcp.test.mjs test/bin.test.mjs` → 缺入口。
-- [ ] **GREEN** 选官方 MCP SDK 的 stdio Server，使用低层 `tools/list` 与 `tools/call` 保留共享 Schema；UTF-8 标准输出仅协议，错误分协议错误和工具 `isError`。每连接独立会话，目录按启动 cwd 与客户端授权边界，启动先恢复，退出 `closeSession`。图片按页顺序用 RFC 4648 base64，`mimeType:'image/png'`。默认禁替换，仅进程显式 `--allow-replace` 或 `OFFICECLI_ALLOW_REPLACE=1` 加本次 `confirm:true` 才授权，仍经 T08。
-- [ ] **实现 CLI** 入口保留 Node shebang。`mcp` 与 `runtime status|install|check|update|rollback|probe` 分发，安装/更新版本可选、回退必填；支持 §9.2 四组路径参数及变量。独立入口不加载 Cordis、DSH 或客户端模块。
-- [ ] **验绿** `npm run check` 后 `node lib/src/bin/officecli-plugin.js runtime status` → 输出本机状态或缺失指引，不联网；握手测试含完整协议交互。
-- [ ] **提交** `git commit -m "feat: 提供独立 MCP 和运行时命令入口"`。
+- [x] **RED** `test('stdio 完成握手并返回两张 PNG', …)`：发 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`，`assert.deepEqual(content.map(b=>b.type),['text','image','image'])`、`assert.deepEqual(Buffer.from(content[1].data,'base64'),png1)`、`assert.equal(replaceDenied.isError,true)`。测错误请求后仍能服务、EOF 关闭、stderr 不混入 stdout，及命令参数覆盖环境变量。
+- [x] **看红** `npm run test:one -- test/mcp.test.mjs test/bin.test.mjs` → 缺入口。
+- [x] **GREEN** 选官方 MCP SDK 的 stdio Server，使用低层 `tools/list` 与 `tools/call` 保留共享 Schema；UTF-8 标准输出仅协议，错误分协议错误和工具 `isError`。每连接独立会话，目录按启动 cwd 与客户端授权边界，启动先恢复，退出 `closeSession`。图片按页顺序用 RFC 4648 base64，`mimeType:'image/png'`。默认禁替换，仅进程显式 `--allow-replace` 或 `OFFICECLI_ALLOW_REPLACE=1` 加本次 `confirm:true` 才授权，仍经 T08。
+- [x] **实现 CLI** 入口保留 Node shebang。`mcp` 与 `runtime status|install|check|update|rollback|probe` 分发，安装/更新版本可选、回退必填；支持 §9.2 四组路径参数及变量。独立入口不加载 Cordis、DSH 或客户端模块。
+- [x] **验绿** `npm run check` 后 `node lib/src/bin/officecli-plugin.js runtime status` → 输出本机状态或缺失指引，不联网；握手测试含完整协议交互。
+- [x] **提交** `git commit -m "feat: 提供独立 MCP 和运行时命令入口"`。
 
 ### T21　DSH 生命周期、附件和替换审批
 

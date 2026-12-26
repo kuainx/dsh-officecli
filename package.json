@@ -2,6 +2,9 @@
   "name": "dsh-officecli",
   "version": "0.1.0",
   "private": true,
+  "bin": {
+    "dsh-officecli": "lib/src/bin/officecli-plugin.js"
+  },
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -13,6 +16,7 @@
     "fmt:check": "oxfmt --check src test package.json tsconfig.json .oxfmtrc.json .oxlintrc.json"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@xmldom/xmldom": "^0.9.12",
     "pngjs": "^7.0.0",
     "undici": "^7.30.5",
