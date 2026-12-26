@@ -229,13 +229,13 @@
 
 **Interfaces:** 用 `planEdit/planExec`、`mutate`、`locate`、`FormulaConverter`、`compareFormula`；输出 `formulaItems(t:Task,index:DocIndex,ops:Operation[]):Promise<BatchItem[]>`、`edit(ctx:Context,t:Task,ops:Operation[]):Promise<CliResult>`、`exec(ctx:Context,t:Task,req:Req<'exec'>):Promise<CliResult>`。
 
-- [ ] **RED** `test('任何入口均不能静默覆盖有损公式', …)`：分别经 `set_equation`、`set.props.formula`、`exec batch`、父段落改写和 `raw-set` 尝试，`assert.equal(err.code,'lossy-overwrite')`、`assert.equal(await sha256File(t.workFile),before)`。测前插段后改第二个同文公式、锚点冲突、`&amp;`、错误命名空间、非法 XML、未识别 LaTeX、纯样式编辑和整批回滚。
-- [ ] **看红** `npm run test:one -- test/edit.test.mjs test/formula-write.test.mjs` → 缺写入器。
-- [ ] **GREEN** `add_equation` 必须二选一 `latex/omml`；`set_equation` 改内容时二选一，仅改样式或 mode 时直接改原树，空操作拒绝。`remove_equation` 精确删除。`before/after` 互斥且同父，支持 §8.1 的 mode、align、mathFont、fontSizePt。`lossless:false` 的 LaTeX 覆盖仅接受显式布尔 `allowLossyOverwrite:true`，拒绝时返回原 OMML 和原因；该标志不能放过转换错误。公式保护同样适用于通用 `add/set/remove/move/swap`、批项与受控 XML 写，不允许父节点隐式吞掉公式。
-- [ ] **落盘** LaTeX 先经当前转换器批量生成，按 §6.5 补回统一字体与字号并保留颜色；OMML 严格验根与命名空间、禁 DTD/外部引用。行内 `m:oMath`，块级 `m:oMathPara` 保留 `m:jc`；原位替换/锚点插入用精确部件 XPath，追加用 `add equation` 带必需 `formula` 占位及 `xml`，绝不用 `set xml`。注释说明只忽略默认包装、允许用户改字体。回读核对目标与未修改公式，不以 `validate` 单独判定保真。
-- [ ] **合批** 整批共用一个写前快照。无路径依赖的操作合并为一次 CLI batch；遇结构变化先在事务内更新索引、按原始身份重定位，无法证明唯一则拒绝并恢复，不能静默顺延到别的公式。`exec` 只读不进写事务，写入与 `edit` 同一流程。
-- [ ] **验绿** `npm run check` → 合法 OMML 修改、明确允许的有损替换、字体修改、三格式普通操作通过；旧告警与新损坏可区分，失败草稿哈希不变。
-- [ ] **提交** `git commit -m "feat: 批量编辑并保护公式作用域与字体"`。
+- [x] **RED** `test('任何入口均不能静默覆盖有损公式', …)`：分别经 `set_equation`、`set.props.formula`、`exec batch`、父段落改写和 `raw-set` 尝试，`assert.equal(err.code,'lossy-overwrite')`、`assert.equal(await sha256File(t.workFile),before)`。测前插段后改第二个同文公式、锚点冲突、`&amp;`、错误命名空间、非法 XML、未识别 LaTeX、纯样式编辑和整批回滚。
+- [x] **看红** `npm run test:one -- test/edit.test.mjs test/formula-write.test.mjs` → 缺写入器。
+- [x] **GREEN** `add_equation` 必须二选一 `latex/omml`；`set_equation` 改内容时二选一，仅改样式或 mode 时直接改原树，空操作拒绝。`remove_equation` 精确删除。`before/after` 互斥且同父，支持 §8.1 的 mode、align、mathFont、fontSizePt。`lossless:false` 的 LaTeX 覆盖仅接受显式布尔 `allowLossyOverwrite:true`，拒绝时返回原 OMML 和原因；该标志不能放过转换错误。公式保护同样适用于通用 `add/set/remove/move/swap`、批项与受控 XML 写，不允许父节点隐式吞掉公式。
+- [x] **落盘** LaTeX 先经当前转换器批量生成，按 §6.5 补回统一字体与字号并保留颜色；OMML 严格验根与命名空间、禁 DTD/外部引用。行内 `m:oMath`，块级 `m:oMathPara` 保留 `m:jc`；原位替换/锚点插入用精确部件 XPath，追加用 `add equation` 带必需 `formula` 占位及 `xml`，绝不用 `set xml`。注释说明只忽略默认包装、允许用户改字体。回读核对目标与未修改公式，不以 `validate` 单独判定保真。
+- [x] **合批** 整批共用一个写前快照。无路径依赖的操作合并为一次 CLI batch；遇结构变化先在事务内更新索引、按原始身份重定位，无法证明唯一则拒绝并恢复，不能静默顺延到别的公式。`exec` 只读不进写事务，写入与 `edit` 同一流程。
+- [x] **验绿** `npm run check` → 合法 OMML 修改、明确允许的有损替换、字体修改、三格式普通操作通过；旧告警与新损坏可区分，失败草稿哈希不变。
+- [x] **提交** `git commit -m "feat: 批量编辑并保护公式作用域与字体"`。
 
 ## Ⅳ　多页预览（§7）
 
