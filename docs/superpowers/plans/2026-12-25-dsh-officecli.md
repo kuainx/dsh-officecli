@@ -87,12 +87,12 @@
 
 **Interfaces:** 用 T01–02 的资产、版本与 `download`；输出 `createRuntime(home:string):Runtime`，`Runtime.install(version?:string):Promise<Binary>`、`check():Promise<string>`、`rollback(version:string):Promise<Binary>`、`resolve(entry:'dsh'|'mcp', explicit?:string):Promise<Binary>`、`status():Promise<RuntimeStatus>`、`configure(patch:Partial<Settings>):Promise<Settings>`。`Binary` 为 `{path,version,asset}`；`Settings` 四键取 §9.2，`RuntimeStatus` 含设置、已装列表、当前来源、下载进度和最近一次检查结果。
 
-- [ ] **RED** `test('新版本冒烟失败，旧版本仍可执行', …)`：假下载器和进程时钟返回版本不符/超时，`assert.equal((await rt.status()).settings.runtimeVersion,'1.0.166')`、`assert.equal(spawnOptions.timeout,5000)`；测同版并发、已有文件被改、无安装时零网络、DSH 不用 PATH、MCP 不启用 npm shim。
-- [ ] **看红** `npm run test:one -- test/runtime.test.mjs` → 缺 `createRuntime`。
-- [ ] **GREEN** `home` 即插件数据根：DSH 为 `<dshHome>/officecli`，独立端先找 `DSH_HOME/officecli`、已有 `~/.dsh/officecli`，否则 `~/.dsh-officecli`。`runtime/<version>/officecli(.exe)` 平行保存；并发去重且跨进程独占安装，Unix 先 `0755`，原子改名，带三项环境开关跑 `--version`，通过才按 §4.1 写 `manifest.json` 并原子更新 `settings.json`。失败不删曾验证版本；回退重核哈希、版本和平台。新任务选新版本，旧任务持有原 `Binary`。
-- [ ] **实现解析** 显式路径优先于已选版本，仅 MCP 允许 PATH 兜底；显式路径无效报错。只认原生文件，拒绝脚本及重定向；状态查询不检查远端。低于 `1.0.166` 提示升级。缺运行时给卡片、`/officecli 安装` 和 `dsh-officecli runtime install` 指引。
-- [ ] **验绿** `npm run check` → 并发一次下载，超时后旧版本及其清单不变。
-- [ ] **提交** `git commit -m "feat: 管理私有版本激活和离线回退"`。
+- [x] **RED** `test('新版本冒烟失败，旧版本仍可执行', …)`：假下载器和进程时钟返回版本不符/超时，`assert.equal((await rt.status()).settings.runtimeVersion,'1.0.166')`、`assert.equal(spawnOptions.timeout,5000)`；测同版并发、已有文件被改、无安装时零网络、DSH 不用 PATH、MCP 不启用 npm shim。
+- [x] **看红** `npm run test:one -- test/runtime.test.mjs` → 缺 `createRuntime`。
+- [x] **GREEN** `home` 即插件数据根：DSH 为 `<dshHome>/officecli`，独立端先找 `DSH_HOME/officecli`、已有 `~/.dsh/officecli`，否则 `~/.dsh-officecli`。`runtime/<version>/officecli(.exe)` 平行保存；并发去重且跨进程独占安装，Unix 先 `0755`，原子改名，带三项环境开关跑 `--version`，通过才按 §4.1 写 `manifest.json` 并原子更新 `settings.json`。失败不删曾验证版本；回退重核哈希、版本和平台。新任务选新版本，旧任务持有原 `Binary`。
+- [x] **实现解析** 显式路径优先于已选版本，仅 MCP 允许 PATH 兜底；显式路径无效报错。只认原生文件，拒绝脚本及重定向；状态查询不检查远端。低于 `1.0.166` 提示升级。缺运行时给卡片、`/officecli 安装` 和 `dsh-officecli runtime install` 指引。
+- [x] **验绿** `npm run check` → 并发一次下载，超时后旧版本及其清单不变。
+- [x] **提交** `git commit -m "feat: 管理私有版本激活和离线回退"`。
 
 ### T04　隔离进程与文件身份
 
@@ -100,12 +100,12 @@
 
 **Interfaces:** 用 T03 `Binary`；输出 `resolveDocument(path:string,cwd:string):Promise<Source>`（`path,dir,name,format,size,sha256`）、`sha256File(path:string):Promise<string>`；`new StatelessCliExecutor(binary:Binary, temp:string)`，`runCommand(file:string,verb:string,args:string[],signal?:AbortSignal):Promise<CliResult>`、`runBatch(file:string,items:BatchItem[],signal?:AbortSignal):Promise<CliResult>`、`flushBeforeExternalRead():Promise<void>`、`disposeTask():Promise<void>`。`CliResult` 含 `exitCode,data,warnings,items`，警告保留 `code,message,index?`。
 
-- [ ] **RED** `test('警告不重放，失败只报一次', …)`：用注入的测试进程模拟退出 0/1/2、分块 UTF-8、损坏 JSON、信号退出；`assert.equal(result.exitCode,2)`、`assert.equal(calls,1)`、`assert.equal(result.warnings[0].index,1)`。`test('真实路径拒绝重定向', …)`：`await assert.rejects(resolveDocument(link,cwd),{code:'path-redirected'})`，覆盖 junction、目录、伪扩展、中文空格。
-- [ ] **看红** `npm run test:one -- test/cli.test.mjs test/paths.test.mjs` → 两模块缺失。
-- [ ] **GREEN** 使用 `stat/lstat/realpath` 核文件身份，Windows 规范化大小写；无路径权限即拒绝。执行器用 `spawn`、`shell:false`、`windowsHide:true`，并行排空输出、限制体积、超时/取消等待退出；结构化命令加 `--json`，`help` 等按实际输出处理。1、异常终止、错误信封均抛错；2 提取顶层/子项及 `UNSUPPORTED`，不自动重试。
-- [ ] **实现批处理** 写私有 UTF-8 `batch-<seq>.json`，运行 `batch <副本> --input <文件> --stop-on-error --json`，不传 `--best-effort`；逐项核对结果，最后清载荷。首版 flush/dispose 不启动驻留进程；注释写清未来 `save/close` 的放锁时机。
-- [ ] **验绿** `npm run check` → 40 KiB 中文参数未进 argv，三项开关生效，取消不留批文件；真实进程受沙箱限制时另记录未验证项，不降低产品隔离。
-- [ ] **提交** `git commit -m "feat: 校验文档身份并支持无驻留批处理"`。
+- [x] **RED** `test('警告不重放，失败只报一次', …)`：用注入的测试进程模拟退出 0/1/2、分块 UTF-8、损坏 JSON、信号退出；`assert.equal(result.exitCode,2)`、`assert.equal(calls,1)`、`assert.equal(result.warnings[0].index,1)`。`test('真实路径拒绝重定向', …)`：`await assert.rejects(resolveDocument(link,cwd),{code:'path-redirected'})`，覆盖 junction、目录、伪扩展、中文空格。
+- [x] **看红** `npm run test:one -- test/cli.test.mjs test/paths.test.mjs` → 两模块缺失。
+- [x] **GREEN** 使用 `stat/lstat/realpath` 核文件身份，Windows 规范化大小写；无路径权限即拒绝。执行器用 `spawn`、`shell:false`、`windowsHide:true`，并行排空输出、限制体积、超时/取消等待退出；结构化命令加 `--json`，`help` 等按实际输出处理。1、异常终止、错误信封均抛错；2 提取顶层/子项及 `UNSUPPORTED`，不自动重试。
+- [x] **实现批处理** 写私有 UTF-8 `batch-<seq>.json`，运行 `batch <副本> --input <文件> --stop-on-error --json`，不传 `--best-effort`；逐项核对结果，最后清载荷。首版 flush/dispose 不启动驻留进程；注释写清未来 `save/close` 的放锁时机。
+- [x] **验绿** `npm run check` → 40 KiB 中文参数未进 argv，三项开关生效，取消不留批文件；真实进程受沙箱限制时另记录未验证项，不降低产品隔离。
+- [x] **提交** `git commit -m "feat: 校验文档身份并支持无驻留批处理"`。
 
 ## Ⅱ　任务、备份与交付（§5、§8）
 
@@ -115,11 +115,11 @@
 
 **Interfaces:** 用 T03–04 `Binary,Source,StatelessCliExecutor`；输出 `createTasks():Tasks`，`open(ctx:Context,path:string,mode?:'read'|'edit'):Promise<Task>`、`list(sessionId:string):TaskView[]`、`use<T>(ctx:Context,id:string,write:boolean,fn:(task:Task)=>Promise<T>):Promise<T>`。`Context` 持有 `sessionId,cwd,entry,home,runtime,signal,authorize(path,action)`；`Task` 持有 `taskId,sessionId,mode,source,binary,cli,workFile,workspaceDir,internal,ledger`。`TaskView` 不暴露进程句柄或私有临时路径。
 
-- [ ] **RED** `test('同文件两会话不串稿', …)`：`assert.equal(ro.workspaceDir,null)`、`assert.notEqual(ro.workFile,rw.workFile)`、`await assert.rejects(tasks.use(other,rw.taskId,false,readBytes),{code:'task-not-found'})`。覆盖只读写拒绝、同秒重名、超长中文、父目录不可写和复制中源被改。
-- [ ] **看红** `npm run test:one -- test/tasks.test.mjs` → 缺注册表。
-- [ ] **GREEN** 先按调用会话授权并求当前 cwd，再校验文件，开副本前后核对 SHA256。`read` 用 `mkdtemp`；`edit` 用 `dsh-<含扩展原名>-<YYMMDD-HHmmss>-<8位十六进制ID>`，目录名最多 200 UTF-8 字节，仅截主体，按 §5.2 清非法字符，独占冲突换 ID。创建 `draft/`、`checkpoints/`、`.internal/` 和 `wx` 台账 `.officecli-task.json`，登记身份、源哈希、检查点、交付、受管产物。首个失败只回收本次新建项。
-- [ ] **验绿** `npm run check` → 每任务队列串行，不阻塞其他任务；源哈希不变，读模式不创建同级目录。
-- [ ] **提交** `git commit -m "feat: 隔离只读临时副本和编辑工作目录"`。
+- [x] **RED** `test('同文件两会话不串稿', …)`：`assert.equal(ro.workspaceDir,null)`、`assert.notEqual(ro.workFile,rw.workFile)`、`await assert.rejects(tasks.use(other,rw.taskId,false,readBytes),{code:'task-not-found'})`。覆盖只读写拒绝、同秒重名、超长中文、父目录不可写和复制中源被改。
+- [x] **看红** `npm run test:one -- test/tasks.test.mjs` → 缺注册表。
+- [x] **GREEN** 先按调用会话授权并求当前 cwd，再校验文件，开副本前后核对 SHA256。`read` 用 `mkdtemp`；`edit` 用 `dsh-<含扩展原名>-<YYMMDD-HHmmss>-<8位十六进制ID>`，目录名最多 200 UTF-8 字节，仅截主体，按 §5.2 清非法字符，独占冲突换 ID。创建 `draft/`、`checkpoints/`、`.internal/` 和 `wx` 台账 `.officecli-task.json`，登记身份、源哈希、检查点、交付、受管产物。首个失败只回收本次新建项。
+- [x] **验绿** `npm run check` → 每任务队列串行，不阻塞其他任务；源哈希不变，读模式不创建同级目录。
+- [x] **提交** `git commit -m "feat: 隔离只读临时副本和编辑工作目录"`。
 
 ### T06　把 exec 和编辑操作收敛到同一权限入口
 
@@ -127,11 +127,11 @@
 
 **Interfaces:** 用 T05 `Context,Task`；输出 `planExec(ctx:Context,t:Task,req:Req<'exec'>):Promise<Intent[]>`、`planEdit(ctx:Context,t:Task,ops:Operation[]):Promise<Intent[]>`。`Intent` 区分只读命令、已校验 DOM 写入、公式专用操作；读写标志由解析器推导，不信任调用者。
 
-- [ ] **RED** `test('批中藏写入也整批拒绝', …)`：`await assert.rejects(planExec(ctx,ro,hiddenWrite),{code:'tool-denied'})`、`assert.equal(spawns,0)`。穷举 §8 禁用动词和路径标志，含 `--save=x`、短选项、大小写、嵌套 batch、`src=../`、URL、NUL、重定向链接及用户自填文档参数。
-- [ ] **看红** `npm run test:one -- test/policy.test.mjs` → 缺策略模块。
-- [ ] **GREEN** 仅允许 §8 的只读/编辑动词，按动词重新组装合法字段、参数和 DOM 路径；`batchItems` 必须非空且逐项复用同一策略。`src` 仅准授权可读的本地媒体，验证真实路径后复制到受管暂存，再交给 CLI。拒绝隐式外部文件、进程控制、任意输出及可开启联网的选项。`raw-set` 仅受控部件、唯一目标和受检 XML，公式或其祖先交 T14 审核；不可证明安全则拒绝。内部预览与 batch 参数只能由核心生成。
-- [ ] **验绿** `npm run check` → 合法 `get/query` 可读，合法 `set` 仅编辑可用，非法项不执行任何命令。
-- [ ] **提交** `git commit -m "feat: 统一审核工具参数与批处理子项"`。
+- [x] **RED** `test('批中藏写入也整批拒绝', …)`：`await assert.rejects(planExec(ctx,ro,hiddenWrite),{code:'tool-denied'})`、`assert.equal(spawns,0)`。穷举 §8 禁用动词和路径标志，含 `--save=x`、短选项、大小写、嵌套 batch、`src=../`、URL、NUL、重定向链接及用户自填文档参数。
+- [x] **看红** `npm run test:one -- test/policy.test.mjs` → 缺策略模块。
+- [x] **GREEN** 仅允许 §8 的只读/编辑动词，按动词重新组装合法字段、参数和 DOM 路径；`batchItems` 必须非空且逐项复用同一策略。`src` 仅准授权可读的本地媒体，验证真实路径后复制到受管暂存，再交给 CLI。拒绝隐式外部文件、进程控制、任意输出及可开启联网的选项。`raw-set` 仅受控部件、唯一目标和受检 XML，公式或其祖先交 T14 审核；不可证明安全则拒绝。内部预览与 batch 参数只能由核心生成。
+- [x] **验绿** `npm run check` → 合法 `get/query` 可读，合法 `set` 仅编辑可用，非法项不执行任何命令。
+- [x] **提交** `git commit -m "feat: 统一审核工具参数与批处理子项"`。
 
 ### T07　草稿写事务与检查点恢复
 
@@ -139,12 +139,12 @@
 
 **Interfaces:** 用 `Task.cli.runBatch`、`sha256File`；输出 `validateDraft(t:Task):Promise<string[]>`、`mutate<T>(t:Task,fn:()=>Promise<T>):Promise<T>`、`checkpoint(t:Task,req:Req<'checkpoint'>):Promise<Checkpoint[]>`，`Checkpoint` 含 `version,path,sha256,size,note?`。调用方持有 T05 队列，内部不重入。
 
-- [ ] **RED** `test('第二步失败整批回滚', …)`：模拟先改字节再抛错，`assert.equal(await sha256File(t.workFile),before)`；`test('恢复前保护当前稿', …)`：`assert.equal(restoredHash,v1.sha256)`、`assert.equal(backupHash,beforeRestore)`；再测旧检查点被篡改、磁盘满、取消和退出 2。
-- [ ] **看红** `npm run test:one -- test/mutation.test.mjs test/checkpoint.test.mjs` → 缺事务/检查点。
-- [ ] **GREEN** 写前校验草稿，记录既有诊断，把验证过的副本原子发布为 `.internal/last-good.<ext>`，备份失败不写。执行后重新打开校验，新增损坏、未知公式命令、未应用的必需属性、未定位的批失败均恢复并核哈希；纯提示保留警告。恢复失败锁住后续写并返回备份位置。按错误位置、部件和描述区别旧告警，不能只比条数。
-- [ ] **实现检查点** `create` 默认按 §5.2 独占递增 `-v<N>`，校验后原子更新台账；`list` 仅返回登记项；`restore` 按正整数 `version` 核路径与摘要，先建当前稿检查点再恢复。缓存随内容哈希切换，不复用旧路径索引。
-- [ ] **验绿** `npm run check` → 失败后草稿字节还原、未覆盖任何历史版本。
-- [ ] **提交** `git commit -m "feat: 写前快照与可验证检查点恢复"`。
+- [x] **RED** `test('第二步失败整批回滚', …)`：模拟先改字节再抛错，`assert.equal(await sha256File(t.workFile),before)`；`test('恢复前保护当前稿', …)`：`assert.equal(restoredHash,v1.sha256)`、`assert.equal(backupHash,beforeRestore)`；再测旧检查点被篡改、磁盘满、取消和退出 2。
+- [x] **看红** `npm run test:one -- test/mutation.test.mjs test/checkpoint.test.mjs` → 缺事务/检查点。
+- [x] **GREEN** 写前校验草稿，记录既有诊断，把验证过的副本原子发布为 `.internal/last-good.<ext>`，备份失败不写。执行后重新打开校验，新增损坏、未知公式命令、未应用的必需属性、未定位的批失败均恢复并核哈希；纯提示保留警告。恢复失败锁住后续写并返回备份位置。按错误位置、部件和描述区别旧告警，不能只比条数。
+- [x] **实现检查点** `create` 默认按 §5.2 独占递增 `-v<N>`，校验后原子更新台账；`list` 仅返回登记项；`restore` 按正整数 `version` 核路径与摘要，先建当前稿检查点再恢复。缓存随内容哈希切换，不复用旧路径索引。
+- [x] **验绿** `npm run check` → 失败后草稿字节还原、未覆盖任何历史版本。
+- [x] **提交** `git commit -m "feat: 写前快照与可验证检查点恢复"`。
 
 ### T08　安全另存和 Windows 原件替换
 
@@ -152,13 +152,13 @@
 
 **Interfaces:** 用 T05 `Context,Task`、T07 `validateDraft`；输出 `deliver(ctx:Context,t:Task,req:Req<'deliver'>):Promise<Delivery>`、`replace(ctx:Context,t:Task,confirm:boolean):Promise<Delivery>`、`recoverCommits(ctx:Context):Promise<string[]>`、`recycle(path:string):Promise<void>`。`Delivery` 含 `path,size,sha256,validationWarnings`。`Context` 增加仅适配层可提供的 `approveReplace(t:Task):Promise<boolean>`。
 
-- [ ] **RED** `test('同名抢占不覆盖', …)`：`assert.equal(basename(out.path),'报告 (2).docx')`；测 `dir` 越界、`fileName` 含分隔符/设备名/异扩展、工作区内落盘、99 个重名。`test('回收后中断不覆盖后来者', …)`：`assert.equal(await sha256File(source),thirdPartyHash)`、`assert.ok(backupRetained)`；注入每个日志阶段中断、无审批、哈希变化、锁占用、无回收站。
-- [ ] **看红** `npm run test:one -- test/deliver.test.mjs test/replace.test.mjs` → 缺交付与恢复模块。
-- [ ] **GREEN** 交付只准源目录及其真实子目录，拒绝工作目录，校验草稿并 `COPYFILE_EXCL`，`EEXIST` 依次尝试 `(2)`…`(99)`；核哈希才记账。保留历史告警，不发布新增结构错误。
-- [ ] **实现替换** 仅 `win32` 本地可回收盘、`confirm === true` 且可信审批通过。锁真实路径，复查身份、权限和源/候选哈希；在 `home/commits/` 核验恢复副本，日志 `.tmp → fsync → rename`。按 §5.3 经环境变量传路径给回收适配器，事前无法保证可回收即拒绝；事后核回收站记录。候选独占发布、核哈希、更新基准并记交付。不得用永久删除回退。
-- [ ] **实现恢复** 启动在同一锁内核 `prepared/recycled/published` 与实际文件：原件仍在则不重复回收；路径缺失且备份可信、授权有效时独占还原；候选已在则核验收尾；未知占用、可疑日志、活跃锁或权限不足均保留证据并报告，不凭日志任意写路径。
-- [ ] **验绿** `npm run check` → 故障矩阵全部通过；真实回收另见 T23，不用模拟结果冒充。
-- [ ] **提交** `git commit -m "feat: 独占交付与可恢复的 Windows 原件替换"`。
+- [x] **RED** `test('同名抢占不覆盖', …)`：`assert.equal(basename(out.path),'报告 (2).docx')`；测 `dir` 越界、`fileName` 含分隔符/设备名/异扩展、工作区内落盘、99 个重名。`test('回收后中断不覆盖后来者', …)`：`assert.equal(await sha256File(source),thirdPartyHash)`、`assert.ok(backupRetained)`；注入每个日志阶段中断、无审批、哈希变化、锁占用、无回收站。
+- [x] **看红** `npm run test:one -- test/deliver.test.mjs test/replace.test.mjs` → 缺交付与恢复模块。
+- [x] **GREEN** 交付只准源目录及其真实子目录，拒绝工作目录，校验草稿并 `COPYFILE_EXCL`，`EEXIST` 依次尝试 `(2)`…`(99)`；核哈希才记账。保留历史告警，不发布新增结构错误。
+- [x] **实现替换** 仅 `win32` 本地可回收盘、`confirm === true` 且可信审批通过。锁真实路径，复查身份、权限和源/候选哈希；在 `home/commits/` 核验恢复副本，日志 `.tmp → fsync → rename`。按 §5.3 经环境变量传路径给回收适配器，事前无法保证可回收即拒绝；事后核回收站记录。候选独占发布、核哈希、更新基准并记交付。不得用永久删除回退。
+- [x] **实现恢复** 启动在同一锁内核 `prepared/recycled/published` 与实际文件：原件仍在则不重复回收；路径缺失且备份可信、授权有效时独占还原；候选已在则核验收尾；未知占用、可疑日志、活跃锁或权限不足均保留证据并报告，不凭日志任意写路径。
+- [x] **验绿** `npm run check` → 故障矩阵全部通过；真实回收另见 T23，不用模拟结果冒充。
+- [x] **提交** `git commit -m "feat: 独占交付与可恢复的 Windows 原件替换"`。
 
 ### T09　关闭、保留与清理
 
@@ -166,11 +166,11 @@
 
 **Interfaces:** 用 `Task.ledger`、`Delivery` 和 `Settings.cleanupMode`；产出 `Tasks.close(ctx:Context,id:string,options:{discard?:boolean;keepWorkspace?:boolean}):Promise<CloseResult>`、`Tasks.closeSession(ctx:Context):Promise<CloseResult[]>`，结果含 `retained,reason,workspaceDir`。
 
-- [ ] **RED** `test('旧交付不能授权删除新稿', …)`：先交付再改稿，`assert.equal((await closeOn()).retained,true)`；同样覆盖交付丢失、未知文件、污染台账、目录联接、清理失败、未交付断线；`assert.equal(autoKeep.retained,true)`、`assert.equal(onVerified.retained,false)`。
-- [ ] **看红** `npm run test:one -- test/cleanup.test.mjs` → 缺关闭行为。
-- [ ] **GREEN** 停收新操作、等待队列、释放 CLI，再按 §5.3 核创建身份、最新草稿对应的外部交付哈希或明确放弃、无未登记文件（包括内部暂存区）。不跟随链接，不对未核验树递归删。`off` 总保留，`auto` 尊重 `keepWorkspace`，`on` 仅忽略保留偏好。断线不得合成 `discard`；只读回收本任务私有目录。
-- [ ] **验绿** `npm run check` → 五类保留原因可见，会话清理不涉及其他会话。
-- [ ] **提交** `git commit -m "feat: 按最新交付和目录归属安全收尾"`。
+- [x] **RED** `test('旧交付不能授权删除新稿', …)`：先交付再改稿，`assert.equal((await closeOn()).retained,true)`；同样覆盖交付丢失、未知文件、污染台账、目录联接、清理失败、未交付断线；`assert.equal(autoKeep.retained,true)`、`assert.equal(onVerified.retained,false)`。
+- [x] **看红** `npm run test:one -- test/cleanup.test.mjs` → 缺关闭行为。
+- [x] **GREEN** 停收新操作、等待队列、释放 CLI，再按 §5.3 核创建身份、最新草稿对应的外部交付哈希或明确放弃、无未登记文件（包括内部暂存区）。不跟随链接，不对未核验树递归删。`off` 总保留，`auto` 尊重 `keepWorkspace`，`on` 仅忽略保留偏好。断线不得合成 `discard`；只读回收本任务私有目录。
+- [x] **验绿** `npm run check` → 五类保留原因可见，会话清理不涉及其他会话。
+- [x] **提交** `git commit -m "feat: 按最新交付和目录归属安全收尾"`。
 
 ## Ⅲ　DOCX 混排与公式（§6、§8.1）
 
@@ -180,11 +180,11 @@
 
 **Interfaces:** 用 T05 `Task`；输出 `indexDocx(t:Task):Promise<DocIndex>`、`locate(index:DocIndex,path:string):Location`。`DocIndex` 含 `sha256,blocks,equations`；`Location` 含 `part,xpath,path,parent,mode?,align?,omml?,baseline?`。公式 `id` 用本次索引的部件和字面路径，不以公式文本为键。
 
-- [ ] **RED** `test('包装段落不占逻辑 p 序号', …)`：正文顺序为普通段、块公式、含两条相同公式的混排段。`assert.equal(locate(idx,'/body/p[2]/oMath[2]').xpath,'/w:document/w:body/w:p[3]/m:oMath[2]')`；再覆盖超链接、嵌套表格、复用页眉、页脚、脚注、尾注、不同命名空间前缀及多 `oMath` 的同一块。
-- [ ] **看红** `npm run test:one -- test/docx-index.test.mjs` → 缺 `indexDocx`。
-- [ ] **GREEN** 用 `yauzl` 按需读取包内部件、`@xmldom/xmldom` 严格解析；测试用 `yazl` 造最小 OOXML 夹具。拒绝重复/越界条目、外部关系解析、DTD 和实体声明，限制解压量与深度。不把整个 ZIP 解到磁盘。按关系和部件去重；对齐 §6.1 逻辑路径和 XML 字面 XPath，保留原始子树及继承命名空间。块与内部公式不重复计数；不能唯一对齐则可读原文、拒绝猜写。
-- [ ] **验绿** `npm run check` → 索引路径、计数、节点顺序一致；若缺真实 Word 夹具，记录阻塞而非把程序生成件当作真机样本。
-- [ ] **提交** `git commit -m "feat: 索引 DOCX 公式宿主与混排节点"`。
+- [x] **RED** `test('包装段落不占逻辑 p 序号', …)`：正文顺序为普通段、块公式、含两条相同公式的混排段。`assert.equal(locate(idx,'/body/p[2]/oMath[2]').xpath,'/w:document/w:body/w:p[3]/m:oMath[2]')`；再覆盖超链接、嵌套表格、复用页眉、页脚、脚注、尾注、不同命名空间前缀及多 `oMath` 的同一块。
+- [x] **看红** `npm run test:one -- test/docx-index.test.mjs` → 缺 `indexDocx`。
+- [x] **GREEN** 用 `yauzl` 按需读取包内部件、`@xmldom/xmldom` 严格解析；测试用 `yazl` 造最小 OOXML 夹具。拒绝重复/越界条目、外部关系解析、DTD 和实体声明，限制解压量与深度。不把整个 ZIP 解到磁盘。按关系和部件去重；对齐 §6.1 逻辑路径和 XML 字面 XPath，保留原始子树及继承命名空间。块与内部公式不重复计数；不能唯一对齐则可读原文、拒绝猜写。
+- [x] **验绿** `npm run check` → 索引路径、计数、节点顺序一致；若缺真实 Word 夹具，记录阻塞而非把程序生成件当作真机样本。
+- [x] **提交** `git commit -m "feat: 索引 DOCX 公式宿主与混排节点"`。
 
 ### T11　首版 OfficeCLI 批量双向转换
 
