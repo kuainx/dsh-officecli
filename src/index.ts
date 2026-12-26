@@ -390,8 +390,8 @@ export function apply(
       kind: 'ask',
       reason: [
         `OfficeCLI 将把原文件移入回收站并用当前草稿替换它：${task.source.path}`,
-        `源 SHA256：${sourceHash}`,
-        `候选 SHA256：${candidateHash}`,
+        `源 SHA256：${sourceHash.slice(0, 8)}`,
+        `候选 SHA256：${candidateHash.slice(0, 8)}`,
         '本次批准仅绑定当前这一次执行；若草稿或原件随后变化，执行将自动拒绝。确认继续？',
       ].join('\n'),
     };
