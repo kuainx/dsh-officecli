@@ -205,11 +205,11 @@
 
 **Interfaces:** 用 `RoundTrip` 和 `Location`；输出 `compareFormula(original:Location,rt:RoundTrip):Verdict`，`Verdict={lossless:boolean,lossyReasons:string[]}`。只比较副本树，不把规范化结果写回原 XML。
 
-- [ ] **RED** `test('词法差异可合并，语义与样式边界不可合并', …)`：`assert.equal(check(prefixOnly).lossless,true)`、`assert.equal(check(wrongNamespace).lossless,false)`、`assert.match(check(shortIntegral).lossyReasons[0],/m:nary.*m:e/)`。六条规则各准备一对正、反例，含 `m:t` 内空格、带样式的 `m:ctrlPr`、书签、非默认字体、字号、`w:color`、自定义括号、复合函数参数及分子分母边界。
-- [ ] **看红** `npm run test:one -- test/compare.test.mjs` → 缺比对器。
-- [ ] **GREEN** 按 §6.2 对两侧对称处理：① 先核命名空间 URI，再比 LocalName、无序属性和有序子节点，仅消除排版空白；② 只消解确认无语义的编辑痕迹和空包装；③ 只折叠可重建的默认 Cambria Math、语言和基线字号；④ 仅对确定的布尔类型和已证实默认值折叠；⑤ 仅对无额外属性、参数边界明确的等价正体函数归一；⑥ 仅同父、相邻、同样式纯文本 run 合并。不能证明等价时保留差异。保留 `m:oMathParaPr` 非对齐信息、修订、OLE、绘图和非空控制属性；书签即使不参与数学比较也必须能原位保留，否则阻止覆盖。
-- [ ] **验绿** `npm run check` → `m:sPre` 被压平、`m:phant` 可见化、`m:box` 丢失、积分主体移出 `m:e`、自定义字体丢失、空输出及转换告警均不能判无损；首差异定位到节点/属性，不按标签预判所有积分。按 §6.5 留源码注释。
-- [ ] **提交** `git commit -m "feat: 比对规范化 OMML 并报告首个有损差异"`。
+- [x] **RED** `test('词法差异可合并，语义与样式边界不可合并', …)`：`assert.equal(check(prefixOnly).lossless,true)`、`assert.equal(check(wrongNamespace).lossless,false)`、`assert.match(check(shortIntegral).lossyReasons[0],/m:nary.*m:e/)`。六条规则各准备一对正、反例，含 `m:t` 内空格、带样式的 `m:ctrlPr`、书签、非默认字体、字号、`w:color`、自定义括号、复合函数参数及分子分母边界。
+- [x] **看红** `npm run test:one -- test/compare.test.mjs` → 缺比对器。
+- [x] **GREEN** 按 §6.2 对两侧对称处理：① 先核命名空间 URI，再比 LocalName、无序属性和有序子节点，仅消除排版空白；② 只消解确认无语义的编辑痕迹和空包装；③ 只折叠可重建的默认 Cambria Math、语言和基线字号；④ 仅对确定的布尔类型和已证实默认值折叠；⑤ 仅对无额外属性、参数边界明确的等价正体函数归一；⑥ 仅同父、相邻、同样式纯文本 run 合并。不能证明等价时保留差异。保留 `m:oMathParaPr` 非对齐信息、修订、OLE、绘图和非空控制属性；书签即使不参与数学比较也必须能原位保留，否则阻止覆盖。
+- [x] **验绿** `npm run check` → `m:sPre` 被压平、`m:phant` 可见化、`m:box` 丢失、积分主体移出 `m:e`、自定义字体丢失、空输出及转换告警均不能判无损；首差异定位到节点/属性，不按标签预判所有积分。按 §6.5 留源码注释。
+- [x] **提交** `git commit -m "feat: 比对规范化 OMML 并报告首个有损差异"`。
 
 ### T13　面向 Agent 的五种阅读范围
 
