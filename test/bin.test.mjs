@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { main } from '../lib/src/bin/officecli-plugin.js';
 import { serve } from '../lib/src/mcp/server.js';
+import { defaultDataHome } from '../lib/src/core/runtime.js';
 
 const BIN = path.resolve('lib/src/bin/officecli-plugin.js');
 
@@ -14,17 +15,23 @@ async function tempHome() {
   return await mkdtemp(path.join(os.tmpdir(), 'dsh-bin-'));
 }
 
+// 只放行启动 Node 所需变量；父进程的 DSH_HOME、路径覆盖与替换开关一律不继承，
+// 子进程只解析测试 home，extra 用于测试显式覆盖。
+const BASE_ENV_KEYS = ['SYSTEMROOT', 'windir', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'LANG', 'LC_ALL'];
+
 function minimalEnv(home, extra = {}) {
-  return {
-    ...process.env,
+  const env = {
     HOME: home,
     USERPROFILE: home,
     PATH: '',
     Path: '',
     ProgramFiles: '',
     'ProgramFiles(x86)': '',
-    ...extra,
   };
+  for (const key of BASE_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return { ...env, ...extra };
 }
 
 function runCli(args, { env, input, timeoutMs = 20000 } = {}) {
@@ -201,6 +208,46 @@ test('runtime 命令参数覆盖环境变量，并输出中文诊断', async () 
     assert.match(probed.stdout, /word-com/);
     assert.match(probed.stdout, /C:\/flag\/officecli\.exe/);
   } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('minimalEnv 子进程环境只解析测试 home：不继承外部 DSH_HOME、路径覆盖与替换开关', async () => {
+  const home = await tempHome();
+  const external = path.join(home, 'external-dsh-home');
+  const parent = process.env;
+  const snapshot = { ...parent };
+  const leakKeys = ['DSH_HOME', 'OFFICECLI_BIN', 'OFFICECLI_PYTHON', 'OFFICECLI_PDFTOPPM', 'OFFICECLI_SOFFICE', 'OFFICECLI_ALLOW_REPLACE'];
+  try {
+    // 父环境放入外部数据根、路径覆盖与替换开关，子环境不得继承。
+    parent.DSH_HOME = external;
+    parent.OFFICECLI_BIN = 'C:/leak/officecli.exe';
+    parent.OFFICECLI_PYTHON = 'C:/leak/python.exe';
+    parent.OFFICECLI_PDFTOPPM = 'C:/leak/pdftoppm.exe';
+    parent.OFFICECLI_SOFFICE = 'C:/leak/soffice.exe';
+    parent.OFFICECLI_ALLOW_REPLACE = '1';
+
+    const env = minimalEnv(home);
+    assert.deepEqual(await defaultDataHome(env), path.join(home, '.dsh-officecli'), '只解析测试 home');
+    for (const key of leakKeys.filter((k) => k !== 'DSH_HOME')) {
+      assert.equal(env[key], undefined, `不得继承父进程 ${key}`);
+    }
+    assert.notEqual(env.OFFICECLI_ALLOW_REPLACE, '1', '替换默认关闭');
+    assert.equal(env.HOME, home);
+    assert.equal(env.USERPROFILE, home);
+    assert.equal(env.DSH_HOME, undefined);
+
+    // 显式 extra 覆盖仍然生效，且只作用于测试 home。
+    const overridden = minimalEnv(home, { OFFICECLI_BIN: 'C:/explicit/officecli.exe' });
+    assert.equal(overridden.OFFICECLI_BIN, 'C:/explicit/officecli.exe');
+    assert.equal(overridden.DSH_HOME, undefined);
+    assert.deepEqual(await defaultDataHome(overridden), path.join(home, '.dsh-officecli'));
+  } finally {
+    for (const key of leakKeys) {
+      const original = snapshot[key];
+      if (original === undefined) delete parent[key];
+      else parent[key] = original;
+    }
     await rm(home, { recursive: true, force: true });
   }
 });

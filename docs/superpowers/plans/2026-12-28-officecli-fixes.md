@@ -1,0 +1,63 @@
+# 首版审查修复实施计划（Implementation Plan）
+
+> **执行方式：** 使用 subagent-driven-development，DeepSeek 子代理按批实施，主代理复核后提交。每批一个本地提交，提交后暂停，用户手动启动下一批。
+
+**目标：** 修复审查编号 1–15，补齐 T23 的写入验收，不启动二期。
+
+**架构：** 沿用两个入口和共享核心。按原始身份校验文件、公式和进程；不能证明操作安全时拒绝操作并说明原因，不用禁用整个工作流代替修复。
+
+**技术栈：** Node.js ≥22.12、TypeScript、node:test、Python unittest。设计依据：[首版设计](../specs/2026-12-24-dsh-officecli-design.md)、[原计划](2026-12-25-dsh-officecli.md)。
+
+## Global Constraints（全局约束）
+
+- 子代理不得提交；由主代理检查差异、回归结果与 git diff --check，在本地 main 提交，不推送。
+- 只用隔离的临时目录、合成文档和测试替身，不操作用户文档、真实配置、用户进程或真实回收站。真机验收另列，不用模拟冒充。
+- 每批先执行下列反例确认旧版失败，再修复、构建、复跑专项测试及 npm run check；预期新增用例通过，已有测试无回退。每次只实施用户启动的一批。
+
+## Review Focus（重点复核）
+
+1. 原生进程只在标准错误输出告警，不能误判成功。
+2. 审批后校验期间换稿，不能发布未经审批的字节。
+3. Word 漏枚举时恰好有用户进程启动，不得认领。
+4. 插段后的公式不能以新序号反查原索引。
+5. 两实例共用数据根，取消不能删除别人安装的版本。
+
+### Task 1: 隔离测试并保持 CLI 退出状态（14、6）
+
+范围：`test/bin.test.mjs`、`test/cli.test.mjs`、`src/core/cli.ts`；按需补 `test/mutation.test.mjs`。复用 `test/fixtures/cli.mjs`，不改真实运行时查找优先级。
+
+- [x] RED：用受控父环境确认 `minimalEnv(home, extra)` 继承了外部 DSH_HOME；覆盖路径变量、替换开关及显式覆盖。
+- [x] RED：假进程退出 2，JSON 为 `{success:true,data:{changed:true}}`，原版返回 0，`mutate` 未拒绝该写入。用例还覆盖批处理、纯文本、空诊断、已有结构化告警及退出 0 的普通诊断。
+- [x] 使用 `node --test --experimental-test-isolation=none --test-name-pattern` 分开运行新增用例，以实际断言差异为准，不把管道权限错误当成红灯。
+- [x] GREEN：`RawOutput` 传递原生 0/2，已有结构化警告和索引不变；缺少警告时用最多 500 字符的 stderr 或通用警告。测试只保留必要系统变量和显式覆盖，不改变真实运行时配置。
+- [x] 主代理复验：Windows、Node 24.22.1，`npm run check` 构建及 156/156 项测试通过；3 个变更代码文件的 oxlint 为 0 警告、0 错误。本批本地提交后暂停。
+
+### Task 2: 原件替换（3、4）
+
+- [ ] 在 `test/dsh.test.mjs`、`test/replace.test.mjs` 覆盖审批消费后换稿、不可回收盘及回收站旧同名项；断言不发布、保留恢复证据。
+- [ ] 在 `src/dsh/tools.ts`、`src/core/replace.ts`、`src/core/recycle.ts` 及相应上下文中绑定已审批哈希和候选快照，事前确认可回收，事后确认本次回收记录；复验事务各阶段后提交。
+
+### Task 3: 预览隔离与取消（5、9、12）
+
+- [ ] 在 `test/test_word_preview.py`、`test/preview.test.mjs`、`test/renderers.test.mjs` 覆盖漏枚举、跨会话错误、已取消与多页取消；断言不误杀、不泄露、不继续截图。
+- [ ] 在 `scripts/docx_preview.py` 绑定 COM 实例归属；在 `src/core/preview/render.ts`、`src/core/preview/html.ts`、`src/core/cli.ts` 限定共享诊断并传递取消和等待专属进程退出。补跑 Python 单测后提交。
+
+### Task 4: 公式保真（1、2、10）
+
+- [ ] 在 `test/edit.test.mjs` 验证插段后通用和专用删除均保留 Y、等价 XPath 不能删含公式父段、LaTeX 写回不得丢书签。
+- [ ] 在 `src/core/docx/write.ts`、`src/core/edit.ts`、`src/core/policy.ts` 按原始身份定位且仅移动一次，校验实际目标和写后公式，无法保留书签则拒绝覆盖。回读合成文档后提交。
+
+### Task 5: 运行时安装与激活（7、11）
+
+- [ ] `test/runtime.test.mjs`、`test/control.test.mjs`：同根双实例并发取消不破坏成功安装；回退 166 后更新，断言 `resolve('dsh')` 返回 1.0.167 且不重复下载。
+- [ ] 在 `src/core/runtime.ts`、`src/core/control.ts` 对同版跨进程独占，锁内重验，只清自己产物；已安装版本校验后激活。复验并提交。
+
+### Task 6: 文件授权与关闭队列（8、13、15）
+
+- [ ] `test/tasks.test.mjs`、`test/deliver.test.mjs`、`test/dsh.test.mjs`、`test/mcp.test.mjs`：拒绝授权时不读内容、不建目录、不自动恢复；关闭前排队项完成、新项拒绝。
+- [ ] 核实宿主权限接口并在 `src/index.ts`、`src/bin/officecli-plugin.ts` 接入可信边界；`src/core/paths.ts`、`src/core/tasks.ts`、`src/core/deliver.ts`、`src/core/replace.ts` 先授权、核实真实父路径，再操作；关闭等待已接收队列。复验并提交。
+
+### Task 7: 补齐验收（T23）
+
+- [ ] 先对 `test/integration/office.mjs` 增加 PPTX、XLSX 编辑后交付、重开、回读和原件哈希不变的断言，验证缺失写入时失败。
+- [ ] 通过插件真实工具执行合成样本写入，运行 `npm run smoke:office`；在 `docs/acceptance.md` 区分已实测与环境限制。总审查及验证后提交。

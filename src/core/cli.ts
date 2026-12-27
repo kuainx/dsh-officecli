@@ -46,12 +46,24 @@ export interface ExecutorDeps {
 }
 
 interface RawOutput {
+  /** spawnCapture 只放行 0/2，其余退出码与信号均以错误返回。 */
+  code: 0 | 2;
   stdout: string;
   stderr: string;
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024;
+const STDERR_DIAGNOSTIC_LIMIT = 500;
+
+/** 原生退出 2 但没有任何结构化警告时，保证调用方拿到一条有界、可读的诊断。 */
+function nativeWarning(output: RawOutput): CliWarning {
+  const detail = output.stderr.trim().slice(0, STDERR_DIAGNOSTIC_LIMIT);
+  return {
+    code: 'native-exit-2',
+    message: detail || 'OfficeCLI 以退出码 2 结束（带警告），进程未提供诊断输出',
+  };
+}
 
 function warningFrom(value: unknown, index?: number): CliWarning | null {
   if (typeof value === 'string') {
@@ -230,13 +242,9 @@ export class StatelessCliExecutor {
         if (settled) return;
         const stdout = Buffer.concat(outChunks).toString('utf8');
         const stderr = Buffer.concat(errChunks).toString('utf8');
-        if (code === 0) {
-          done(null, { stdout, stderr });
-          return;
-        }
-        if (code === 2) {
-          // 退出码 2：命令已执行且可能落盘，但带警告；由上层提取 warning 并决定是否回滚。
-          done(null, { stdout, stderr });
+        // 0 成功；2 带警告（可能已落盘），由上层提取 warning 并决定是否回滚。
+        if (code === 0 || code === 2) {
+          done(null, { code, stdout, stderr });
           return;
         }
         if (code === null || sig) {
@@ -252,7 +260,9 @@ export class StatelessCliExecutor {
   private parseOutput(output: RawOutput, jsonExpected: boolean): CliResult {
     const text = output.stdout.trim();
     if (!jsonExpected) {
-      return { exitCode: 0, data: text, warnings: [], items: [] };
+      // 纯文本命令仍保留原生 0/2；诊断只进 warnings，不混入 data。
+      const warnings = output.code === 2 ? [nativeWarning(output)] : [];
+      return { exitCode: output.code, data: text, warnings, items: [] };
     }
     let parsed: unknown;
     try {
@@ -261,9 +271,12 @@ export class StatelessCliExecutor {
       throw fail('cli-json', `OfficeCLI 输出不是合法 JSON：${text.slice(0, 300)}`);
     }
     const { data, warnings, items } = extractWarnings(parsed, output.stdout);
-    // 退出码由外部调用者补写；这里仅表示成功/警告由调用者决定。
+    // 原生退出 2 是权威信号：JSON 没带 warnings 时补 stderr 诊断或通用警告，不丢 2。
+    if (output.code === 2 && warnings.length === 0) warnings.push(nativeWarning(output));
     const exitCode =
-      warnings.length > 0 || (parsed && typeof parsed === 'object' && (parsed as { success?: unknown }).success === false)
+      output.code === 2 ||
+      warnings.length > 0 ||
+      (parsed && typeof parsed === 'object' && (parsed as { success?: unknown }).success === false)
         ? 2
         : 0;
     return { exitCode, data, warnings, items };
@@ -278,9 +291,7 @@ export class StatelessCliExecutor {
     const argv = [verb, file, ...args];
     if (wantsJson && !argv.includes('--json')) argv.push('--json');
     const raw = await this.spawnCapture(argv, signal);
-    const result = this.parseOutput(raw, wantsJson);
-    // 如果原生进程退出码为 2 但 JSON 没带 warnings，仍保留 2 并附带 stderr 诊断。
-    return result;
+    return this.parseOutput(raw, wantsJson);
   }
 
   async runBatch(file: string, items: BatchItem[], signal?: AbortSignal): Promise<CliResult> {

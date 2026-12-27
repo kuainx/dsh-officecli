@@ -9,6 +9,9 @@ import { createHash } from 'node:crypto';
 import { createFakeSpawn } from './fixtures/cli.mjs';
 import { StatelessCliExecutor } from '../lib/src/core/cli.js';
 import { resolveDocument, sha256File } from '../lib/src/core/paths.js';
+import { createTasks } from '../lib/src/core/tasks.js';
+import { mutate } from '../lib/src/core/mutation.js';
+import { createFakeTaskContext, writeFakeDoc } from './fixtures/task.mjs';
 
 const binary = { path: 'C:/fake/officecli.exe', version: '1.0.166', asset: 'officecli-win-x64.exe' };
 
@@ -90,6 +93,106 @@ test('警告不重放，失败只报一次：退出 0/1/2、分块 UTF-8、坏 J
     await ex.disposeTask();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('原生退出 2 在无结构化警告时仍保留 2，并附有界 stderr 诊断且不重放', async () => {
+  const dir = await tempDir();
+  try {
+    const plain = JSON.stringify({ success: true, data: { changed: true } });
+    const diag = `诊断第一行：属性未支持\n${'冗长诊断'.repeat(200)}`;
+    const warn = createFakeSpawn(() => ({ code: 2, stdout: [plain], stderr: [diag] }));
+    const ex = new StatelessCliExecutor(binary, dir, { spawn: warn.spawn });
+    const res = await ex.runCommand('C:/work/draft.docx', 'set', ['/body/p[1]', '--noop']);
+    assert.equal(res.exitCode, 2);
+    assert.deepEqual(res.data, { changed: true });
+    assert.ok(res.warnings.length > 0, '无结构化警告时必须补充诊断警告');
+    const text = res.warnings.map((w) => `${w.code}:${w.message}`).join('\n');
+    assert.match(text, /诊断第一行/);
+    assert.ok(res.warnings[0].message.length <= 500, '补充诊断须有界');
+    assert.equal(warn.calls.length, 1, '不得重试或重放');
+
+    // 批量与纯文本命令同样保留 2；纯文本输出不得被诊断污染
+    const batchWarn = createFakeSpawn(() => ({ code: 2, stdout: ['{"success":true,"items":[{"index":0,"ok":true}]}'], stderr: ['批量诊断'] }));
+    const exBatch = new StatelessCliExecutor(binary, dir, { spawn: batchWarn.spawn });
+    const batchRes = await exBatch.runBatch('a.docx', [{ command: 'set', path: '/body' }]);
+    assert.equal(batchRes.exitCode, 2);
+    assert.equal(batchRes.items.length, 1);
+    assert.match(batchRes.warnings.map((w) => w.message).join('\n'), /批量诊断/);
+    assert.equal(batchWarn.calls.length, 1);
+
+    const helpWarn = createFakeSpawn(() => ({ code: 2, stdout: ['用法：officecli get <file>'], stderr: ['帮助期间诊断'] }));
+    const exHelp = new StatelessCliExecutor(binary, dir, { spawn: helpWarn.spawn });
+    const helpRes = await exHelp.runCommand('a.docx', 'help');
+    assert.equal(helpRes.exitCode, 2);
+    assert.equal(helpRes.data, '用法：officecli get <file>');
+    assert.equal(helpRes.warnings[0].message, '帮助期间诊断');
+    assert.equal(helpRes.warnings.length, 1);
+
+    // 无 stderr 也不得降为 0
+    const silent = createFakeSpawn(() => ({ code: 2, stdout: [plain] }));
+    const exSilent = new StatelessCliExecutor(binary, dir, { spawn: silent.spawn });
+    const silentRes = await exSilent.runCommand('a.docx', 'set', ['/body/p[1]']);
+    assert.equal(silentRes.exitCode, 2);
+    assert.ok(silentRes.warnings.length > 0, '无 stderr 时也需给出通用非空警告');
+
+    // 已有结构化警告：不重复补，索引与告警保持不变
+    const structured = createFakeSpawn(() => ({
+      code: 2,
+      stdout: [
+        JSON.stringify({
+          success: true,
+          data: { changed: true },
+          warnings: [{ code: 'UNSUPPORTED', message: '未知属性' }],
+          items: [{ index: 1, warnings: [{ code: 'latex-warning', message: '未识别 LaTeX' }] }],
+        }),
+      ],
+      stderr: ['诊断不应出现在告警里'],
+    }));
+    const exStructured = new StatelessCliExecutor(binary, dir, { spawn: structured.spawn });
+    const structuredRes = await exStructured.runCommand('a.docx', 'set', ['/body/p[1]']);
+    assert.equal(structuredRes.exitCode, 2);
+    assert.deepEqual(structuredRes.warnings.map((w) => [w.code, w.message, w.index]), [
+      ['UNSUPPORTED', '未知属性', undefined],
+      ['latex-warning', '未识别 LaTeX', 1],
+    ]);
+
+    // 退出 0 但 stderr 有诊断：仍为 0，且不凭 stderr 造告警
+    const noisyOk = createFakeSpawn(() => ({ code: 0, stdout: [plain], stderr: ['普通诊断'] }));
+    const exNoisy = new StatelessCliExecutor(binary, dir, { spawn: noisyOk.spawn });
+    assert.equal((await exNoisy.runCommand('a.docx', 'get', ['/body'])).exitCode, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('原生退出 2 接入 mutate 后回滚草稿原字节', async () => {
+  const base = await tempDir('dsh-cli-mutate-');
+  try {
+    const file = await writeFakeDoc(base, '稿.docx', 'v0-content');
+    const fake = createFakeSpawn((call) => {
+      if (call.args[0] === 'validate') {
+        return { code: 0, stdout: [JSON.stringify({ success: true, data: { valid: true } })] };
+      }
+      // 写入：命令已落盘（由 fn 模拟），原生退出 2 但没有任何结构化警告。
+      return { code: 2, stdout: [JSON.stringify({ success: true, data: { changed: true } })] };
+    });
+    const cli = new StatelessCliExecutor(binary, path.join(base, 'cli-tmp'), { spawn: fake.spawn });
+    const tasks = createTasks();
+    const ctx = createFakeTaskContext({ sessionId: 's', cwd: base, home: path.join(base, 'home'), cli });
+    const t = await tasks.open(ctx, file, 'edit');
+    const before = await sha256File(t.workFile);
+    await assert.rejects(
+      mutate(t, async () => {
+        await writeFile(t.workFile, 'v1-written');
+        return await cli.runCommand(t.workFile, 'set', ['/body/p[1]']);
+      }),
+      (e) => e.code === 'mutation-warning',
+    );
+    assert.equal(await sha256File(t.workFile), before);
+    assert.equal(await readFile(t.workFile, 'utf8'), 'v0-content');
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });
 
