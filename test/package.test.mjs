@@ -15,6 +15,7 @@ const REQUIRED_FILES = [
   'cordis.patch.yml',
   'package.json',
   'scripts/docx_preview.py',
+  'scripts/html_screenshot_guard.ps1',
   'assets/empty.docx',
   'lib/src/index.js',
   'lib/src/index.d.ts',
@@ -30,6 +31,7 @@ const EXPECTED_PACK_FILES = [
   'cordis.patch.yml',
   'lib/src',
   'scripts/docx_preview.py',
+  'scripts/html_screenshot_guard.ps1',
 ];
 
 const DSH_SPECIFIER_RE =

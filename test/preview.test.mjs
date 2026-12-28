@@ -356,6 +356,82 @@ test('显式 Word 失败直接报错且不降级到 HTML，并列出可用后端
   });
 });
 
+test('Word 熔断仅保留冷却期，后续 probe、自动降级与显式失败不回放原错误/错误码/路径/文档信息', async () => {
+  await withSetup(async ({ root, task, state, deps }) => {
+    let clock = 1_700_000_000_000;
+    const d = { ...deps, now: () => clock };
+    const probeDeps = probeDepsFor(d);
+    const errorMarker = 'LEAK_ERROR_MARKER_7f3a9c';
+    const codeMarker = 'leak-code-marker-7f3a9c';
+    const docMarker = 'leak-doc-marker-7f3a9c';
+    const pathMarker = `C:\\secret\\${docMarker}.docx`;
+    state.wordFail = () => ({
+      code: 1,
+      stdout:
+        JSON.stringify({
+          ok: false,
+          code: codeMarker,
+          error: `Word 导出失败：${errorMarker}；${pathMarker}`,
+          cleanupRisk: false,
+        }) + '\n',
+    });
+
+    const r1 = await preview(task, { task: task.taskId, pages: '1' }, 'auto', d);
+    assert.equal(r1.backend, 'libreoffice');
+    assert.equal(r1.degradedFrom, 'word-com');
+    assert.match(r1.reason, new RegExp(errorMarker), '当前请求错误应保持可见');
+
+    const statuses = await probe(false, probeDeps);
+    const wordStatus = statuses.find((item) => item.backend === 'word-com');
+    assert.equal(wordStatus.available, false);
+    assert.equal(wordStatus.cooldownRemainingMs, 600000);
+    assert.match(wordStatus.reason, /熔断|冷却/);
+    const statusText = JSON.stringify(statuses);
+    for (const marker of [errorMarker, codeMarker, docMarker, pathMarker]) {
+      assert.equal(statusText.includes(marker), false, `probe 泄露了熔断前信息：${marker}`);
+    }
+
+    const secondRoot = path.join(root, 'second-task');
+    const workFile2 = path.join(secondRoot, 'draft', `${docMarker}.docx`);
+    const internal2 = path.join(secondRoot, '.internal');
+    await mkdir(path.dirname(workFile2), { recursive: true });
+    await mkdir(internal2, { recursive: true });
+    await writeFile(workFile2, 'second-task-draft');
+    const task2 = makeRenderTask({
+      format: 'docx',
+      workFile: workFile2,
+      cli: createFakeCli(),
+      root: secondRoot,
+      internal: internal2,
+    });
+
+    const r2 = await preview(task2, { task: task2.taskId, pages: '1' }, 'auto', d);
+    assert.equal(r2.backend, 'libreoffice');
+    assert.equal(r2.degradedFrom, 'word-com');
+    assert.match(r2.reason, /熔断|冷却/);
+    const r2Text = JSON.stringify(r2);
+    for (const marker of [errorMarker, codeMarker, docMarker, pathMarker]) {
+      assert.equal(r2Text.includes(marker), false, `后续自动降级泄露了熔断前信息：${marker}`);
+    }
+
+    await assert.rejects(
+      preview(task2, { task: task2.taskId, pages: '2', backend: 'word-com' }, 'auto', d),
+      (err) => {
+        assert.equal(err.code, 'preview-backend-unavailable');
+        assert.notEqual(err.code, codeMarker);
+        assert.match(err.message, /熔断|冷却/);
+        assert.match(err.message, /libreoffice/);
+        const text = `${err.code}\n${err.message}\n${err.hint ?? ''}`;
+        for (const marker of [errorMarker, codeMarker, docMarker, pathMarker]) {
+          assert.equal(text.includes(marker), false, `显式失败泄露了熔断前信息：${marker}`);
+        }
+        return true;
+      },
+    );
+    assert.equal(state.wordExports, 1);
+  });
+});
+
 test('后端中途失败不混引擎，下一后端整组重做', async () => {
   await withSetup(async ({ task, state, deps }) => {
     let failedOnce = false;
@@ -686,5 +762,193 @@ test('后端版本变化后不再复用旧缓存', async () => {
     assert.equal(state.rasterCalls, 2);
     assert.notEqual(r2.images[0].path, r1.images[0].path);
     assert.equal((await metaOf(r2.images[0].path)).version, 'script@2');
+  });
+});
+
+test('HTML pages/grid/range 预取消均不执行命令', async () => {
+  await withSetup({ format: 'pptx' }, async ({ task, state, deps, html }) => {
+    const requests = [
+      { pages: '1' },
+      { mode: 'grid', pages: '1-2' },
+      { mode: 'range', range: '/body/p[2]' },
+    ];
+    for (const req of requests) {
+      const controller = new AbortController();
+      controller.abort();
+      await assert.rejects(
+        preview(task, { task: task.taskId, ...req }, 'auto', {
+          ...deps,
+          signal: controller.signal,
+        }),
+        (err) => err.code === 'aborted',
+      );
+    }
+    assert.equal(html.calls.length, 0);
+    assert.equal(html.cli.commands.length, 0);
+    assert.equal(html.cli.flushed, 0);
+    assert.equal(state.htmlShots, 0);
+  });
+});
+
+test('复用缓存时取消也按 aborted 拒绝且不返回成功', async () => {
+  await withSetup({ format: 'pptx' }, async ({ task, state, deps, html }) => {
+    const warm = await preview(task, { task: task.taskId, pages: '1' }, 'auto', deps);
+    assert.equal(warm.backend, 'html');
+    const shots = state.htmlShots;
+    const flushed = html.cli.flushed;
+    const commands = html.cli.commands.length;
+
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(
+      preview(task, { task: task.taskId, pages: '1' }, 'auto', { ...deps, signal: pre.signal }),
+      (err) => err.code === 'aborted',
+    );
+    assert.equal(state.htmlShots, shots);
+    assert.equal(html.cli.flushed, flushed);
+    assert.equal(html.cli.commands.length, commands);
+
+    const mid = new AbortController();
+    const originalFlush = html.cli.flushBeforeExternalRead.bind(html.cli);
+    html.cli.flushBeforeExternalRead = async () => {
+      await originalFlush();
+      mid.abort();
+    };
+    await assert.rejects(
+      preview(task, { task: task.taskId, pages: '1' }, 'auto', { ...deps, signal: mid.signal }),
+      (err) => err.code === 'aborted',
+    );
+    assert.equal(state.htmlShots, shots);
+    assert.equal(html.cli.commands.length, commands);
+  });
+});
+
+test('HTML pages/grid/range 将同一 AbortSignal 传给 runCommand', async () => {
+  await withSetup({ format: 'pptx' }, async ({ task, deps, html }) => {
+    const cases = [
+      { req: { pages: '2' }, expectedCalls: 1 },
+      { req: { mode: 'grid', pages: '3-4' }, expectedCalls: 2 },
+      { req: { mode: 'range', range: '/body/p[2]' }, expectedCalls: 1 },
+    ];
+    for (const entry of cases) {
+      const controller = new AbortController();
+      const before = html.cli.commands.length;
+      const result = await preview(task, { task: task.taskId, ...entry.req }, 'auto', {
+        ...deps,
+        signal: controller.signal,
+      });
+      assert.equal(result.backend, 'html');
+      const calls = html.cli.commands.slice(before);
+      assert.equal(calls.length, entry.expectedCalls);
+      for (const call of calls) {
+        assert.equal(call.signal, controller.signal);
+      }
+    }
+  });
+});
+
+test('取消不继续截图且忽略取消返回成功的命令不发布产物', async () => {
+  await withSetup({ format: 'pptx' }, async ({ task, state, deps, html, internal }) => {
+    const controller = new AbortController();
+    let calls = 0;
+    html.cli.handler = async (call) => {
+      calls += 1;
+      state.htmlShots += 1;
+      const out = flagValue(call.args, '-o');
+      await writePng(out, 60, 40, [255, 0, 0]);
+      if (calls === 1) controller.abort();
+      return { exitCode: 0, data: null, warnings: [], items: [] };
+    };
+    await assert.rejects(
+      preview(task, { task: task.taskId, pages: '1-2' }, 'auto', {
+        ...deps,
+        signal: controller.signal,
+      }),
+      (err) => err.code === 'aborted',
+    );
+    assert.equal(calls, 1);
+    assert.equal(html.cli.commands.length, 1);
+    assert.equal(state.htmlShots, 1);
+    const cacheEntries = await readdir(path.join(internal, 'preview-cache')).catch(() => []);
+    assert.deepEqual(cacheEntries, []);
+  });
+});
+
+test('Word 失败回调内取消：不降级、不熔断并保留取消提示（auto/显式）', async () => {
+  for (const backend of ['auto', 'word-com']) {
+    for (const failureCode of [
+      'aborted',
+      'word-cleanup-risk',
+      'word-timeout',
+      'word-ownership-unverified',
+    ]) {
+      await withSetup(async ({ task, state, deps }) => {
+        const controller = new AbortController();
+        const clock = 1_700_000_000_000;
+        const d = { ...deps, now: () => clock, signal: controller.signal };
+        state.wordFail = () => {
+          controller.abort();
+          return {
+            code: 1,
+            stdout:
+              JSON.stringify({
+                ok: false,
+                code: failureCode,
+                error: 'Word 导出取消，清理状态未知',
+                cleanupRisk: true,
+              }) + '\n',
+          };
+        };
+        await assert.rejects(
+          preview(
+            task,
+            { task: task.taskId, pages: '1', ...(backend === 'auto' ? {} : { backend }) },
+            backend,
+            d,
+          ),
+          (err) => {
+            assert.equal(err.code, failureCode);
+            assert.match(err.message, /取消|清理/);
+            assert.match(err.hint ?? '', /WINWORD\.EXE/);
+            return true;
+          },
+        );
+        assert.equal(state.wordExports, 1, `${backend}/${failureCode}`);
+        assert.equal(state.loExports, 0, `${backend}/${failureCode}`);
+        assert.equal(state.htmlShots, 0, `${backend}/${failureCode}`);
+        const statuses = await probe(false, probeDepsFor(d));
+        const word = statuses.find((item) => item.backend === 'word-com');
+        assert.equal(word.available, true, `${backend}/${failureCode}`);
+        assert.equal(word.cooldownRemainingMs, undefined);
+      });
+    }
+  }
+});
+
+test('预热缓存后在读取版本时取消仍按 aborted 拒绝且不新增命令', async () => {
+  await withSetup({ format: 'pptx' }, async ({ task, state, deps, html }) => {
+    const warm = await preview(task, { task: task.taskId, pages: '1' }, 'auto', deps);
+    assert.equal(warm.backend, 'html');
+    const commands = html.cli.commands.length;
+    const shots = state.htmlShots;
+    const controller = new AbortController();
+    const versions = {};
+    Object.defineProperty(versions, 'html', {
+      enumerable: true,
+      get() {
+        queueMicrotask(() => controller.abort());
+        return `officecli@${task.binary.version}`;
+      },
+    });
+    await assert.rejects(
+      preview(task, { task: task.taskId, pages: '1' }, 'auto', {
+        ...deps,
+        signal: controller.signal,
+        versions,
+      }),
+      (err) => err.code === 'aborted',
+    );
+    assert.equal(html.cli.commands.length, commands);
+    assert.equal(state.htmlShots, shots);
   });
 });

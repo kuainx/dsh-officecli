@@ -223,7 +223,12 @@ test('取消信号转交监护进程并等待其回收结果', async () => {
           received.push(text);
           if (text.includes('cancel')) {
             child.stdout.write(
-              JSON.stringify({ ok: false, code: 'aborted', error: 'Word 导出已取消' }) + '\n',
+              JSON.stringify({
+                ok: false,
+                code: 'aborted',
+                error: 'Word 导出已取消',
+                cleanupRisk: true,
+              }) + '\n',
             );
             child.stdout.end();
             setTimeout(() => child.emit('close', 1, null), 10);
@@ -245,6 +250,7 @@ test('取消信号转交监护进程并等待其回收结果', async () => {
     await assert.rejects(pending, (e) => {
       assert.equal(e.code, 'aborted');
       assert.match(e.message, /取消/);
+      assert.match(e.hint ?? '', /WINWORD\.EXE/);
       return true;
     });
     assert.ok(childRef);

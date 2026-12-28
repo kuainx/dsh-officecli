@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, Optional
 
 DEFAULT_TIMEOUT_MS = 30000
@@ -42,6 +43,8 @@ STILL_ACTIVE = 259
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
 PROCESS_TERMINATE = 0x0001
+OWNERSHIP_WINDOW_WAIT_SECONDS = 2.0
+OWNERSHIP_WINDOW_POLL_SECONDS = 0.05
 
 
 class WordPreviewError(Exception):
@@ -275,6 +278,15 @@ def enum_top_level_window_pids() -> list[tuple[int, int]]:
     return result
 
 
+def window_title(hwnd: int) -> str:
+    import win32gui
+
+    try:
+        return str(win32gui.GetWindowText(hwnd))
+    except Exception:
+        return ""
+
+
 def _match_owned_identity(owned: Any, identity: Any) -> bool:
     if not isinstance(owned, dict) or not isinstance(identity, dict):
         return False
@@ -294,9 +306,10 @@ def _match_owned_identity(owned: Any, identity: Any) -> bool:
     if os.path.normcase(os.path.normpath(actual)) != os.path.normcase(os.path.normpath(expected)):
         return False
     hwnd = owned.get("hwnd")
-    if isinstance(hwnd, int) and hwnd > 0:
-        if identity.get("hwnd_pid") != pid:
-            return False
+    if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
+        return False
+    if identity.get("hwnd_pid") != pid:
+        return False
     return True
 
 
@@ -385,84 +398,140 @@ def terminate_owned_word(
 
 def _owned_may_still_run(owned: Any) -> bool:
     if not isinstance(owned, dict):
-        return False
+        return True
     try:
         identity = _read_process_identity(owned["pid"], owned.get("hwnd"))
     except Exception:
         return True
-    if not isinstance(identity, dict) or identity.get("alive") is not True:
+    if not isinstance(identity, dict):
+        return True
+    alive = identity.get("alive")
+    if alive is False:
         return False
-    return _match_owned_identity(owned, identity)
+    if alive is not True:
+        return True
+    # 进程仍存活。即使窗口已消失或句柄归属变化，只要创建时间与可执行文件仍指向
+    # 本次认领的实例，就不能宣称已清理；只有明确的身份替换才说明原实例已退出。
+    expected_creation = owned.get("creation_time_ms")
+    actual_creation = identity.get("creation_time_ms")
+    if not isinstance(expected_creation, int) or not isinstance(actual_creation, int):
+        return True
+    expected_exe = owned.get("exe_path")
+    actual_exe = identity.get("exe_path")
+    if not isinstance(expected_exe, str) or not isinstance(actual_exe, str):
+        return True
+    if not expected_exe or not actual_exe:
+        return True
+    if expected_creation != actual_creation:
+        return False
+    if os.path.normcase(os.path.normpath(actual_exe)) != os.path.normcase(os.path.normpath(expected_exe)):
+        return False
+    return True
 
 
 def locate_owned_word(word: Any, baseline_pids: set[int], started_at_ms: int) -> dict[str, Any]:
-    new_pids = sorted(pid for pid in snapshot_word_pids() if pid not in baseline_pids)
-    if not new_pids:
+    if word is None:
+        raise WordPreviewError("word-ownership-unverified", "缺少本次 DispatchEx 返回的 Word 对象，拒绝猜测归属", cleanup_risk=True)
+    try:
+        original_caption = word.Caption
+    except Exception as exc:
         raise WordPreviewError(
             "word-ownership-unverified",
-            "未能识别本次新建的 WINWORD.EXE 进程（无新增 PID），已禁用 Word 后端",
+            f"无法读取本次 Word 窗口标题，拒绝猜测归属：{exc}",
             cleanup_risk=True,
         )
-    if len(new_pids) > 1:
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"检测到多个新增 WINWORD.EXE 进程（{new_pids}），无法确认归属，拒绝猜测",
-            cleanup_risk=True,
-        )
-    pid = int(new_pids[0])
-    basic = _read_process_identity(pid, 0)
-    if not isinstance(basic, dict) or basic.get("alive") is not True:
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"无法确认新增 WINWORD.EXE 进程 {pid} 存活与身份",
-            cleanup_risk=True,
-        )
-    creation_ms = basic.get("creation_time_ms")
-    exe_path = basic.get("exe_path")
-    if not isinstance(creation_ms, int) or not isinstance(exe_path, str):
-        raise WordPreviewError("word-ownership-unverified", "新增 Word 进程身份信息不完整", cleanup_risk=True)
-    if creation_ms < int(started_at_ms) - 2000:
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"新增进程 {pid} 创建时间早于本次启动，疑似 PID 复用，拒绝认领",
-            cleanup_risk=True,
-        )
-    if os.path.basename(exe_path).lower() != "winword.exe":
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"新增进程 {pid} 可执行文件不是 WINWORD.EXE：{exe_path}",
-            cleanup_risk=True,
-        )
-    hwnd = 0
-    deadline = time.monotonic() + 2.0
-    while True:
-        for candidate_hwnd, owner_pid in enum_top_level_window_pids():
-            if int(owner_pid) == pid and int(candidate_hwnd) > 0:
-                hwnd = int(candidate_hwnd)
+    marker = f"dsh-officecli-word-{uuid.uuid4().hex}"
+    try:
+        try:
+            word.Caption = marker
+        except Exception as exc:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"无法设置本次 Word 独占窗口标记，拒绝猜测归属：{exc}",
+                cleanup_risk=True,
+            )
+        # 只认本次 DispatchEx 对象设置的随机独占标题标记；不依赖未打开文档时不可靠的
+        # Hwnd/ActiveWindow，也不以“新增 PID”或任意窗口猜测归属。
+        deadline = time.monotonic() + OWNERSHIP_WINDOW_WAIT_SECONDS
+        matches: list[tuple[int, int]] = []
+        while True:
+            matches = []
+            for candidate_hwnd, owner_pid in enum_top_level_window_pids():
+                try:
+                    candidate_hwnd = int(candidate_hwnd)
+                    owner_pid = int(owner_pid)
+                except Exception:
+                    continue
+                if candidate_hwnd <= 0:
+                    continue
+                if marker in window_title(candidate_hwnd):
+                    matches.append((candidate_hwnd, owner_pid))
+            if matches or time.monotonic() >= deadline:
                 break
-        if hwnd or time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
-    if not hwnd:
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"新增 WINWORD.EXE 进程 {pid} 缺少可核对的自有窗口句柄，无法保证静默归属",
-            cleanup_risk=True,
-        )
-    owned = {
-        "pid": pid,
-        "creation_time_ms": creation_ms,
-        "exe_path": exe_path,
-        "hwnd": hwnd,
-    }
-    final_identity = _read_process_identity(pid, hwnd)
-    if not _match_owned_identity(owned, final_identity):
-        raise WordPreviewError(
-            "word-ownership-unverified",
-            f"WINWORD.EXE 进程 {pid} 身份复核失败（PID/创建时间/可执行文件/窗口句柄不一致）",
-            cleanup_risk=True,
-        )
-    return owned
+            time.sleep(OWNERSHIP_WINDOW_POLL_SECONDS)
+        if len(matches) != 1:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"未能将本次 Word 实例唯一绑定到顶层窗口（独占标记匹配 {len(matches)} 个窗口），拒绝猜测归属",
+                cleanup_risk=True,
+            )
+        hwnd, pid = matches[0]
+        if hwnd <= 0 or pid <= 0:
+            raise WordPreviewError("word-ownership-unverified", "独占窗口句柄或所属 PID 无效，拒绝猜测归属", cleanup_risk=True)
+        if pid in baseline_pids:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"独占窗口所属 WINWORD.EXE 进程 {pid} 在本次启动前已存在，拒绝认领",
+                cleanup_risk=True,
+            )
+        identity = _read_process_identity(pid, hwnd)
+        if not isinstance(identity, dict) or identity.get("alive") is not True:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"无法确认独占窗口所属 WINWORD.EXE 进程 {pid} 存活与身份",
+                cleanup_risk=True,
+            )
+        creation_ms = identity.get("creation_time_ms")
+        exe_path = identity.get("exe_path")
+        if not isinstance(creation_ms, int) or not isinstance(exe_path, str) or not exe_path:
+            raise WordPreviewError("word-ownership-unverified", "独占窗口对应的 Word 进程身份信息不完整", cleanup_risk=True)
+        if identity.get("hwnd_pid") != pid:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"独占窗口句柄未映射到进程 {pid}，拒绝认领",
+                cleanup_risk=True,
+            )
+        if creation_ms < int(started_at_ms) - 2000:
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"匹配进程 {pid} 创建时间早于本次启动，疑似 PID 复用，拒绝认领",
+                cleanup_risk=True,
+            )
+        if os.path.basename(exe_path).lower() != "winword.exe":
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"匹配进程 {pid} 可执行文件不是 WINWORD.EXE：{exe_path}",
+                cleanup_risk=True,
+            )
+        owned = {
+            "pid": pid,
+            "creation_time_ms": creation_ms,
+            "exe_path": exe_path,
+            "hwnd": hwnd,
+        }
+        final_identity = _read_process_identity(pid, hwnd)
+        if not _match_owned_identity(owned, final_identity):
+            raise WordPreviewError(
+                "word-ownership-unverified",
+                f"WINWORD.EXE 进程 {pid} 身份复核失败（PID/创建时间/可执行文件/窗口句柄不一致）",
+                cleanup_risk=True,
+            )
+        return owned
+    finally:
+        try:
+            word.Caption = original_caption
+        except Exception:
+            pass
 
 
 def _set_word_silent(word: Any) -> None:

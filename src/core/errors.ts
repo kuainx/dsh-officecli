@@ -21,8 +21,8 @@ export function isAbortError(err: unknown): boolean {
   return e.code === 'aborted' || e.code === 'ABORT_ERR' || e.name === 'AbortError';
 }
 
-export function abortError(message = '操作已取消'): OfficeCliError {
-  const err = fail('aborted', message);
+export function abortError(message = '操作已取消', hint?: string): OfficeCliError {
+  const err = fail('aborted', message, hint);
   err.name = 'AbortError';
   return err;
 }

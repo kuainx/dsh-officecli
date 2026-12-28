@@ -47,6 +47,7 @@ class FakeWord:
         close_error: Exception | None = None,
         quit_error: Exception | None = None,
         on_open_call=None,
+        write_pdf: bool = True,
     ):
         self.history: list[tuple] = []
         self.quit_calls = 0
@@ -60,7 +61,9 @@ class FakeWord:
         self.close_error = close_error
         self.quit_error = quit_error
         self.on_open_call = on_open_call
+        self.write_pdf = write_pdf
         self.Options = FakeOptions(self)
+        self.Caption = "Microsoft Word"
 
     def __setattr__(self, name, value):
         if name in ("Visible", "DisplayAlerts", "AutomationSecurity"):
@@ -101,8 +104,9 @@ class FakeDocument:
         self.word.history.append(("Export", path, export_format))
         if self.word.export_error is not None:
             raise self.word.export_error
-        with open(path, "wb") as fh:
-            fh.write(b"%PDF-1.4\n% fake\n%%EOF\n")
+        if self.word.write_pdf:
+            with open(path, "wb") as fh:
+                fh.write(b"%PDF-1.4\n% fake\n%%EOF\n")
 
     def Close(self, **kwargs):
         self.word.close_calls += 1
@@ -245,8 +249,39 @@ class WorkerFlowTests(unittest.TestCase):
                 dp.export_with_word(self.docx, self.pdf, emit_owned=lambda _o: None)
         self.assertEqual(ctx.exception.code, "word-dispatch-failed")
 
-
 class OwnershipTests(unittest.TestCase):
+    STARTED = 1700000000000
+    COM_PID = 888
+    OTHER_PID = 777
+    COM_HWND = 555
+    OTHER_HWND = 666
+
+    def _identity(self, pid, hwnd, *, alive=True, creation_ms=None, exe_path=None, started_ms=None):
+        if pid not in (self.COM_PID, self.OTHER_PID):
+            return None
+        owner = self.COM_HWND if pid == self.COM_PID else self.OTHER_HWND
+        base_ms = self.STARTED if started_ms is None else started_ms
+        return {
+            "alive": alive,
+            "creation_time_ms": creation_ms if creation_ms is not None else base_ms + (100 if pid == self.COM_PID else 200),
+            "exe_path": exe_path if exe_path is not None else OWNED["exe_path"],
+            "hwnd_pid": pid if hwnd == owner else 0,
+        }
+
+    def _patch_windows(self, word, *, com_has_marker=True, other_has_marker=False):
+        enum_windows = [(self.COM_HWND, self.COM_PID), (self.OTHER_HWND, self.OTHER_PID)]
+
+        def title(hwnd):
+            if hwnd == self.COM_HWND and com_has_marker:
+                return f"{word.Caption} - Word"
+            if hwnd == self.OTHER_HWND and other_has_marker:
+                return f"{word.Caption} - Word"
+            if hwnd == self.OTHER_HWND:
+                return "Document1 - Word"
+            return ""
+
+        return enum_windows, title
+
     def test_unverified_pid_never_killed(self):
         kill = mock.Mock()
         bad_identities = [
@@ -281,27 +316,286 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(dp.terminate_owned_word(OWNED, identity_fn=lambda _o: identity, kill_fn=kill))
         kill.assert_called_once_with(OWNED["pid"])
 
+    def test_terminate_requires_positive_owned_hwnd_ownership(self):
+        kill = mock.Mock()
+        identity = {
+            "alive": True,
+            "creation_time_ms": OWNED["creation_time_ms"],
+            "exe_path": OWNED["exe_path"],
+            "hwnd_pid": 0,
+        }
+        for bad_hwnd in (None, 0, -1):
+            with self.subTest(hwnd=bad_hwnd):
+                owned = {**OWNED, "hwnd": bad_hwnd}
+                self.assertFalse(dp.verify_owned_process(owned, identity_fn=lambda _o: identity))
+                self.assertFalse(
+                    dp.terminate_owned_word(owned, identity_fn=lambda _o: identity, kill_fn=kill)
+                )
+                kill.assert_not_called()
+
     def test_locate_rejects_no_new_pid_and_pid_reuse(self):
         started = 1700000000000
-        with mock.patch.object(dp, "snapshot_word_pids", return_value={100}):
+        word = FakeWord()
+        with mock.patch.object(dp, "snapshot_word_pids", return_value={100}), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=[]
+        ), mock.patch.object(dp, "window_title", return_value="", create=True), mock.patch.object(
+            dp, "OWNERSHIP_WINDOW_WAIT_SECONDS", 0.0, create=True
+        ):
             with self.assertRaises(dp.WordPreviewError) as ctx:
-                dp.locate_owned_word(object(), {100}, started)
+                dp.locate_owned_word(word, {100}, started)
         self.assertEqual(ctx.exception.code, "word-ownership-unverified")
         self.assertTrue(ctx.exception.cleanup_risk)
 
-        new_pid = 555
-        with mock.patch.object(dp, "snapshot_word_pids", return_value={100, new_pid}), mock.patch.object(
-            dp, "_read_process_identity", return_value={
-                "alive": True,
-                "creation_time_ms": started - 5000,
-                "exe_path": OWNED["exe_path"],
-                "hwnd_pid": 0,
-            }
-        ):
+        enum_windows, title = self._patch_windows(word)
+        with mock.patch.object(dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=enum_windows
+        ), mock.patch.object(
+            dp,
+            "_read_process_identity",
+            side_effect=lambda pid, hwnd: self._identity(pid, hwnd, creation_ms=started - 5000),
+        ), mock.patch.object(dp, "window_title", side_effect=title, create=True):
             with self.assertRaises(dp.WordPreviewError) as ctx:
-                dp.locate_owned_word(object(), {100}, started)
+                dp.locate_owned_word(word, {100}, started)
         self.assertEqual(ctx.exception.code, "word-ownership-unverified")
         self.assertIn("PID", ctx.exception.message)
+
+    def test_locate_binds_dispatch_object_window_when_own_pid_missed_by_snapshot(self):
+        word = FakeWord()
+        baseline = {100}
+        enum_windows, title = self._patch_windows(word)
+        seen_captions = []
+
+        def window_title(hwnd):
+            seen_captions.append(word.Caption)
+            return title(hwnd)
+
+        with mock.patch.object(dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=enum_windows
+        ), mock.patch.object(dp, "_read_process_identity", side_effect=self._identity), mock.patch.object(
+            dp, "window_title", side_effect=window_title, create=True
+        ):
+            owned = dp.locate_owned_word(word, baseline, self.STARTED)
+
+        self.assertEqual(owned["pid"], self.COM_PID)
+        self.assertEqual(owned["hwnd"], self.COM_HWND)
+        self.assertEqual(owned["creation_time_ms"], self.STARTED + 100)
+        self.assertEqual(word.Caption, "Microsoft Word")
+        self.assertTrue(seen_captions)
+        markers = set(seen_captions)
+        self.assertNotIn("Microsoft Word", markers)
+        self.assertTrue(all(isinstance(marker, str) and marker for marker in markers))
+
+    def test_locate_rejects_unassociated_or_ambiguous_windows(self):
+        started = self.STARTED
+        cases = [
+            {"name": "no-marker", "com_has_marker": False, "other_has_marker": False, "wait": 0.0},
+            {"name": "two-marker-windows", "com_has_marker": True, "other_has_marker": True, "wait": 2.0},
+        ]
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                word = FakeWord()
+                enum_windows, title = self._patch_windows(
+                    word,
+                    com_has_marker=case["com_has_marker"],
+                    other_has_marker=case["other_has_marker"],
+                )
+                with mock.patch.object(
+                    dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}
+                ), mock.patch.object(dp, "enum_top_level_window_pids", return_value=enum_windows), mock.patch.object(
+                    dp, "_read_process_identity", side_effect=self._identity
+                ), mock.patch.object(
+                    dp, "window_title", side_effect=title, create=True
+                ), mock.patch.object(
+                    dp, "OWNERSHIP_WINDOW_WAIT_SECONDS", case["wait"], create=True
+                ):
+                    with self.assertRaises(dp.WordPreviewError) as ctx:
+                        dp.locate_owned_word(word, {100}, started)
+                self.assertEqual(ctx.exception.code, "word-ownership-unverified")
+                self.assertTrue(ctx.exception.cleanup_risk)
+                self.assertEqual(word.Caption, "Microsoft Word")
+
+    def test_locate_rejects_marker_pid_present_in_baseline(self):
+        word = FakeWord()
+        enum_windows, title = self._patch_windows(word)
+        with mock.patch.object(
+            dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}
+        ), mock.patch.object(dp, "enum_top_level_window_pids", return_value=enum_windows), mock.patch.object(
+            dp, "_read_process_identity", side_effect=self._identity
+        ), mock.patch.object(dp, "window_title", side_effect=title, create=True):
+            with self.assertRaises(dp.WordPreviewError) as ctx:
+                dp.locate_owned_word(word, {100, self.COM_PID}, self.STARTED)
+        self.assertEqual(ctx.exception.code, "word-ownership-unverified")
+        self.assertTrue(ctx.exception.cleanup_risk)
+        self.assertEqual(word.Caption, "Microsoft Word")
+
+    def test_locate_rejects_identity_conflicts(self):
+        started = self.STARTED
+        cases = [
+            {
+                "name": "not-alive",
+                "identity_fn": lambda pid, hwnd: self._identity(pid, hwnd, alive=False),
+            },
+            {
+                "name": "creation-before-start",
+                "identity_fn": lambda pid, hwnd: self._identity(pid, hwnd, creation_ms=started - 5000),
+            },
+            {
+                "name": "not-winword",
+                "identity_fn": lambda pid, hwnd: self._identity(pid, hwnd, exe_path=r"C:\Other\notepad.exe"),
+            },
+            {
+                "name": "hwnd-pid-mismatch",
+                "identity_fn": lambda pid, hwnd: {
+                    **self._identity(pid, hwnd),
+                    "hwnd_pid": self.OTHER_PID,
+                },
+            },
+        ]
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                word = FakeWord()
+                enum_windows, title = self._patch_windows(word)
+                with mock.patch.object(
+                    dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}
+                ), mock.patch.object(dp, "enum_top_level_window_pids", return_value=enum_windows), mock.patch.object(
+                    dp, "_read_process_identity", side_effect=case["identity_fn"]
+                ), mock.patch.object(dp, "window_title", side_effect=title, create=True):
+                    with self.assertRaises(dp.WordPreviewError) as ctx:
+                        dp.locate_owned_word(word, {100}, started)
+                self.assertEqual(ctx.exception.code, "word-ownership-unverified")
+                self.assertTrue(ctx.exception.cleanup_risk)
+                self.assertEqual(word.Caption, "Microsoft Word")
+
+    def test_locate_reverifies_identity_after_matching_window(self):
+        word = FakeWord()
+        enum_windows, title = self._patch_windows(word)
+        calls = []
+
+        def identity(pid, hwnd):
+            calls.append((pid, hwnd))
+            if len(calls) == 1:
+                return self._identity(pid, hwnd)
+            return {**self._identity(pid, hwnd), "creation_time_ms": self.STARTED + 999}
+
+        with mock.patch.object(dp, "snapshot_word_pids", return_value={100, self.OTHER_PID}), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=enum_windows
+        ), mock.patch.object(dp, "_read_process_identity", side_effect=identity), mock.patch.object(
+            dp, "window_title", side_effect=title, create=True
+        ):
+            with self.assertRaises(dp.WordPreviewError) as ctx:
+                dp.locate_owned_word(word, {100}, self.STARTED)
+        self.assertEqual(ctx.exception.code, "word-ownership-unverified")
+        self.assertTrue(ctx.exception.cleanup_risk)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(word.Caption, "Microsoft Word")
+
+    def test_owned_may_still_run_is_conservative(self):
+        cases = [
+            ("identity-none", None, True),
+            ("identity-partial", {"alive": True}, True),
+            ("alive-unknown", {"creation_time_ms": OWNED["creation_time_ms"], "exe_path": OWNED["exe_path"]}, True),
+            (
+                "window-disappeared",
+                {
+                    "alive": True,
+                    "creation_time_ms": OWNED["creation_time_ms"],
+                    "exe_path": OWNED["exe_path"],
+                    "hwnd_pid": 0,
+                },
+                True,
+            ),
+            (
+                "still-running-matching-core",
+                {
+                    "alive": True,
+                    "creation_time_ms": OWNED["creation_time_ms"],
+                    "exe_path": OWNED["exe_path"],
+                    "hwnd_pid": OWNED["pid"] + 1,
+                },
+                True,
+            ),
+            (
+                "confirmed-exited",
+                {
+                    "alive": False,
+                    "creation_time_ms": OWNED["creation_time_ms"],
+                    "exe_path": OWNED["exe_path"],
+                    "hwnd_pid": 0,
+                },
+                False,
+            ),
+            (
+                "pid-reused",
+                {
+                    "alive": True,
+                    "creation_time_ms": OWNED["creation_time_ms"] + 1,
+                    "exe_path": OWNED["exe_path"],
+                    "hwnd_pid": 0,
+                },
+                False,
+            ),
+        ]
+        for name, identity, expected in cases:
+            with self.subTest(case=name):
+                with mock.patch.object(dp, "_read_process_identity", return_value=identity):
+                    self.assertEqual(dp._owned_may_still_run(OWNED), expected)
+
+        with mock.patch.object(dp, "_read_process_identity", side_effect=RuntimeError("access denied")):
+            self.assertTrue(dp._owned_may_still_run(OWNED))
+
+    def test_export_with_word_binds_dispatch_object_under_competing_user_word(self):
+        events: list[dict] = []
+        word = FakeWord(
+            on_open_call=lambda: self.assertTrue(events, "打开文档前必须已回传所有权"),
+            write_pdf=False,
+        )
+        started_ms = int(round(time.time() * 1000))
+        identity = lambda pid, hwnd: self._identity(pid, hwnd, started_ms=started_ms)
+
+        enum_windows, title = self._patch_windows(word)
+        with mock.patch.object(
+            dp, "snapshot_word_pids", side_effect=[{100}, {100, self.OTHER_PID}]
+        ), mock.patch.object(dp, "dispatch_word", return_value=word), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=enum_windows
+        ), mock.patch.object(dp, "_read_process_identity", side_effect=identity), mock.patch.object(
+            dp, "window_title", side_effect=title, create=True
+        ):
+            result = dp.export_with_word("fake-input.docx", "fake-export.pdf", emit_owned=events.append)
+
+        self.assertEqual(result["pid"], self.COM_PID)
+        self.assertEqual(result["hwnd"], self.COM_HWND)
+        self.assertEqual(events, [result])
+        self.assertEqual(word.quit_calls, 1)
+        self.assertEqual(word.Caption, "Microsoft Word")
+
+    def test_export_rejects_unassociated_window_before_open_without_kill(self):
+        events: list[dict] = []
+        word = FakeWord(write_pdf=False)
+        started_ms = int(round(time.time() * 1000))
+        identity = lambda pid, hwnd: self._identity(pid, hwnd, started_ms=started_ms)
+
+        killed = mock.Mock()
+        with mock.patch.object(
+            dp, "snapshot_word_pids", side_effect=[{100}, {100, self.OTHER_PID}]
+        ), mock.patch.object(dp, "dispatch_word", return_value=word), mock.patch.object(
+            dp, "enum_top_level_window_pids", return_value=[(self.OTHER_HWND, self.OTHER_PID)]
+        ), mock.patch.object(dp, "_read_process_identity", side_effect=identity), mock.patch.object(
+            dp, "window_title", return_value="Document1 - Word", create=True
+        ), mock.patch.object(
+            dp, "OWNERSHIP_WINDOW_WAIT_SECONDS", 0.0, create=True
+        ), mock.patch.object(dp, "terminate_owned_word", killed), mock.patch.object(
+            dp, "_terminate_owned_win32", killed
+        ):
+            with self.assertRaises(dp.WordPreviewError) as ctx:
+                dp.export_with_word("fake-input.docx", "fake-export.pdf", emit_owned=events.append)
+
+        self.assertEqual(ctx.exception.code, "word-ownership-unverified")
+        self.assertTrue(ctx.exception.cleanup_risk)
+        self.assertEqual(events, [])
+        self.assertIsNone(word.open_kwargs)
+        self.assertEqual(word.quit_calls, 1)
+        killed.assert_not_called()
+        self.assertEqual(word.Caption, "Microsoft Word")
 
 
 class SupervisorTests(unittest.TestCase):

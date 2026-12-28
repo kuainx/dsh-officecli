@@ -89,6 +89,70 @@ test('页 1 与 3 生成两个 PNG', async () => {
   });
 });
 
+test('HTML 截图预取消不执行命令且不发布产物', async () => {
+  await withRoot(async (root) => {
+    const { cli, calls } = createHtmlCli();
+    const task = makeRenderTask({
+      format: 'docx',
+      workFile: path.join(root, 'doc.docx'),
+      cli,
+      root,
+    });
+    const controller = new AbortController();
+    controller.abort();
+    const out = path.join(root, 'out', 'cancelled.png');
+    const base = {
+      mode: 'pages',
+      pages: [1],
+      pageSpec: '1',
+      range: null,
+      dpi: 120,
+      backend: 'html',
+    };
+    await assert.rejects(htmlShot(task, base, out, controller.signal), (e) => e.code === 'aborted');
+    assert.equal(calls.length, 0);
+    assert.equal(cli.commands.length, 0);
+    await checkedNoDir(out);
+  });
+});
+
+test('HTML 截图命令忽略取消返回成功时仍按 aborted 拒绝且不发布', async () => {
+  await withRoot(async (root) => {
+    const controller = new AbortController();
+    let seenSignal;
+    const { cli, calls } = createHtmlCli(async (call) => {
+      seenSignal = call.signal;
+      const target = flagValue(call.args, '-o');
+      await writePng(target, 60, 40, [255, 0, 0]);
+      controller.abort();
+      return { exitCode: 0, data: null, warnings: [], items: [] };
+    });
+    const task = makeRenderTask({
+      format: 'docx',
+      workFile: path.join(root, 'doc.docx'),
+      cli,
+      root,
+    });
+    const out = path.join(root, 'out', 'late.png');
+    const base = {
+      mode: 'pages',
+      pages: [1],
+      pageSpec: '1',
+      range: null,
+      dpi: 120,
+      backend: 'html',
+    };
+    await assert.rejects(htmlShot(task, base, out, controller.signal), (e) => e.code === 'aborted');
+    assert.equal(calls.length, 1);
+    assert.equal(seenSignal, controller.signal);
+    await checkedNoDir(out);
+    assert.deepEqual(
+      (await readdir(path.dirname(out))).filter((n) => n.includes('.shot-')),
+      [],
+    );
+  });
+});
+
 test('HTML 截图拒绝伪 PNG、缺产物与失败退出码', async () => {
   await withRoot(async (root) => {
     const base = {

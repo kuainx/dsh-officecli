@@ -258,11 +258,12 @@ export async function wordPdf(
             ? result.error
             : `Word 导出失败（退出码 ${code ?? 'null'}）`;
         const cleanupRisk = result.cleanupRisk === true;
+        const hint = hasCleanupRiskHint(cleanupRisk);
         if (codeText === 'aborted') {
-          finishErr(abortError(message));
+          finishErr(abortError(message, hint));
           return;
         }
-        finishErr(fail(codeText, message, hasCleanupRiskHint(cleanupRisk)));
+        finishErr(fail(codeText, message, hint));
         return;
       }
       const detail = (stderr || stdout).slice(0, 300);

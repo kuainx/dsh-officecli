@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fail } from '../errors.js';
+import { abortError, fail } from '../errors.js';
 import type { Task } from '../tasks.js';
 import { readDocxParaIds } from '../docx/index.js';
 import type { PreviewRequest } from './request.js';
@@ -121,7 +121,13 @@ async function resolveHtmlRange(t: Task, range: string): Promise<string> {
   return `${mapped}${match[3] ?? ''}`;
 }
 
-export async function htmlShot(t: Task, req: PreviewRequest, out: string): Promise<void> {
+export async function htmlShot(
+  t: Task,
+  req: PreviewRequest,
+  out: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw abortError('预览渲染已取消');
   if (typeof out !== 'string' || out.trim() === '') {
     throw fail('invalid-argument', 'htmlShot 需要非空输出路径');
   }
@@ -130,6 +136,7 @@ export async function htmlShot(t: Task, req: PreviewRequest, out: string): Promi
     const rawRange = typeof req.range === 'string' ? req.range.trim() : '';
     if (rawRange === '') throw fail('invalid-argument', 'mode:"range" 需要非空 range 路径');
     const range = await resolveHtmlRange(t, rawRange);
+    if (signal?.aborted) throw abortError('预览渲染已取消');
     if (range.startsWith('-')) throw fail('invalid-argument', `非法 range 路径：${rawRange}`);
     shotArgs = ['screenshot', '--render', 'html', '--range', range];
   } else {
@@ -142,6 +149,7 @@ export async function htmlShot(t: Task, req: PreviewRequest, out: string): Promi
     }
     shotArgs = ['screenshot', '--render', 'html', '--page', String(page)];
   }
+  if (signal?.aborted) throw abortError('预览渲染已取消');
 
   const absOut = path.resolve(out);
   const dir = path.dirname(absOut);
@@ -149,12 +157,14 @@ export async function htmlShot(t: Task, req: PreviewRequest, out: string): Promi
   const tmpOut = path.join(dir, `.shot-${process.pid}-${randomBytes(6).toString('hex')}.png`);
   try {
     const args = [...shotArgs, '-o', tmpOut];
-    const res = await t.cli.runCommand(t.workFile, 'view', args);
+    const res = await t.cli.runCommand(t.workFile, 'view', args, signal);
+    if (signal?.aborted) throw abortError('预览渲染已取消');
     if (res.exitCode !== 0) {
       const detail = res.warnings?.[0]?.message ? `：${res.warnings[0].message}` : '';
       throw fail('preview-render-failed', `HTML 截图失败（退出码 ${res.exitCode}）${detail}`);
     }
     await assertPngFile(tmpOut, 'HTML 截图输出');
+    if (signal?.aborted) throw abortError('预览渲染已取消');
     await rm(absOut, { force: true });
     await rename(tmpOut, absOut);
   } finally {

@@ -40,8 +40,9 @@
 
 ### Task 3: 预览隔离与取消（5、9、12）
 
-- [ ] 在 `test/test_word_preview.py`、`test/preview.test.mjs`、`test/renderers.test.mjs` 覆盖漏枚举、跨会话错误、已取消与多页取消；断言不误杀、不泄露、不继续截图。
-- [ ] 在 `scripts/docx_preview.py` 绑定 COM 实例归属；在 `src/core/preview/render.ts`、`src/core/preview/html.ts`、`src/core/cli.ts` 限定共享诊断并传递取消和等待专属进程退出。补跑 Python 单测后提交。
+- [x] 在 `test/test_word_preview.py`、`test/preview.test.mjs`、`test/renderers.test.mjs` 覆盖漏枚举、跨会话错误、已取消与多页取消；断言不误杀、不泄露、不继续截图。
+- [x] 在 `scripts/docx_preview.py` 绑定 COM 实例归属；在 `src/core/preview/render.ts`、`src/core/preview/html.ts`、`src/core/cli.ts` 限定共享诊断并传递取消和等待专属进程退出。补跑 Python 单测后提交。
+- [x] 主代理复验：Windows、Node 24.22.1，`npm run check` 构建及 192/192 通过，Python 单测 26/26，lint 0 错误（25 项存量告警），构建后生产入口自建进程树检查正常/取消/超时均无 `late` 后代。HTML 截图使用 Windows Job Object 与 POSIX 独立进程组，取消同时保留 Word 清理风险提示，POSIX 直接子进程退出后仍确认组清理；真实 POSIX 实机与 Office/浏览器实机未验证。本批本地提交后暂停。
 
 ### Task 4: 公式保真（1、2、10）
 

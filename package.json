@@ -10,6 +10,7 @@
     "client.js",
     "cordis.patch.yml",
     "scripts/docx_preview.py",
+    "scripts/html_screenshot_guard.ps1",
     "assets/empty.docx",
     "README.md"
   ],

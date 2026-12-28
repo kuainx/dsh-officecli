@@ -10,7 +10,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fail } from '../errors.js';
+import { abortError, fail, isAbortError } from '../errors.js';
 import { sha256File } from '../paths.js';
 import type { PreviewMode, Req } from '../requests.js';
 import type { Task } from '../tasks.js';
@@ -123,19 +123,17 @@ export interface PreviewDeps {
 // ------------------------------ 熔断状态 ------------------------------
 
 let wordCircuitUntilMs = 0;
-let wordCircuitReason = '';
+const WORD_CIRCUIT_REASON = '最近一次 Word 预览运行失败，已进入冷却';
 
 function wordCircuitRemaining(nowMs: number): number {
   if (wordCircuitUntilMs === 0) return 0;
   if (wordCircuitUntilMs > nowMs) return wordCircuitUntilMs - nowMs;
   wordCircuitUntilMs = 0;
-  wordCircuitReason = '';
   return 0;
 }
 
-function tripWordCircuit(reason: string, nowMs: number): void {
+function tripWordCircuit(nowMs: number): void {
   wordCircuitUntilMs = nowMs + WORD_COOLDOWN_MS;
-  wordCircuitReason = reason.slice(0, 300);
 }
 
 // ------------------------------ 探测 ------------------------------
@@ -194,6 +192,24 @@ function errorHint(err: unknown): string | undefined {
     if (typeof hint === 'string' && hint !== '') return hint;
   }
   return undefined;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError('预览渲染已取消');
+}
+
+function cancellationError(err: unknown): Error {
+  if (err instanceof Error) {
+    const hint = errorHint(err);
+    if (
+      isAbortError(err) ||
+      errorCode(err) === 'word-cleanup-risk' ||
+      (hint !== undefined && hint.includes('WINWORD.EXE'))
+    ) {
+      return err;
+    }
+  }
+  return abortError('预览渲染已取消');
 }
 
 function truncate(text: string, max: number): string {
@@ -511,7 +527,6 @@ export async function probe(reset = false, deps: ProbeDeps = {}): Promise<Backen
   const clock = deps.now ?? Date.now;
   if (reset === true) {
     wordCircuitUntilMs = 0;
-    wordCircuitReason = '';
   }
   const remaining = wordCircuitRemaining(clock());
   const safe = async (fn: () => Promise<BaseStatus>): Promise<BaseStatus> => {
@@ -534,7 +549,7 @@ export async function probe(reset = false, deps: ProbeDeps = {}): Promise<Backen
       available: false,
       fidelity: 'native',
       detail: wordBase.available ? `${wordBase.detail}；当前熔断冷却中` : wordBase.detail,
-      reason: `word-com 熔断冷却中（剩余 ${remaining}ms）：${wordCircuitReason}`,
+      reason: `word-com 熔断冷却中（剩余 ${remaining}ms）：${WORD_CIRCUIT_REASON}`,
       cooldownRemainingMs: remaining,
     };
   }
@@ -816,6 +831,7 @@ async function ensurePdf(
   cacheDir: string,
   deps: PreviewDeps,
 ): Promise<{ path: string; totalPages: number }> {
+  throwIfAborted(deps.signal);
   const material = [snap.hash, format, backend, version].join('|');
   const paths = artifactPaths(cacheDir, 'pdf', material, 'pdf');
   const expected: CacheExpectation = {
@@ -855,6 +871,7 @@ async function ensurePdf(
         throw fail('invalid-argument', `不支持的 PDF 预览后端：${backend}`);
       }
       const totalPages = await pageCount(staged, renderDeps);
+      throwIfAborted(deps.signal);
       await publishArtifact(staged, paths, expected, { totalPages, width: null, height: null });
       return { path: paths.finalPath, totalPages };
     });
@@ -867,6 +884,7 @@ async function ensurePdfPage(
   cacheDir: string,
   deps: PreviewDeps,
 ): Promise<ArtifactSize> {
+  throwIfAborted(deps.signal);
   const material = [
     base.draftHash,
     base.format,
@@ -899,7 +917,9 @@ async function ensurePdfPage(
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'page.png');
       await raster(base.pdfPath, page, base.dpi, staged, makeRenderDeps(deps));
+      throwIfAborted(deps.signal);
       const size = await assertPngFile(staged, '页面栅格输出');
+      throwIfAborted(deps.signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
         width: size.width,
@@ -917,6 +937,7 @@ async function ensurePdfGrid(
   cacheDir: string,
   deps: PreviewDeps,
 ): Promise<ArtifactSize> {
+  throwIfAborted(deps.signal);
   const material = [
     base.draftHash,
     base.format,
@@ -948,13 +969,17 @@ async function ensurePdfGrid(
     }
     const images: PageImage[] = [];
     for (const page of pages) {
+      throwIfAborted(deps.signal);
       const art = await ensurePdfPage({ ...base, pdfPath }, page, cacheDir, deps);
+      throwIfAborted(deps.signal);
       images.push({ page, path: art.path });
     }
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'grid.png');
       await grid(images, staged);
+      throwIfAborted(deps.signal);
       const size = await assertPngFile(staged, '联系表输出');
+      throwIfAborted(deps.signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
         width: size.width,
@@ -972,7 +997,9 @@ async function ensureHtmlPage(
   format: string,
   version: string,
   cacheDir: string,
+  signal?: AbortSignal,
 ): Promise<ArtifactSize> {
+  throwIfAborted(signal);
   const material = [snap.hash, format, 'html', version, `page:${page}`].join('|');
   const paths = artifactPaths(cacheDir, 'page', material, 'png');
   const expected: CacheExpectation = {
@@ -997,8 +1024,10 @@ async function ensureHtmlPage(
     }
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'page.png');
-      await htmlShot(snap.task, pageRequest(norm, page), staged);
+      await htmlShot(snap.task, pageRequest(norm, page), staged, signal);
+      throwIfAborted(signal);
       const size = await assertPngFile(staged, 'HTML 截图输出');
+      throwIfAborted(signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
         width: size.width,
@@ -1016,7 +1045,9 @@ async function ensureHtmlGrid(
   format: string,
   version: string,
   cacheDir: string,
+  signal?: AbortSignal,
 ): Promise<ArtifactSize> {
+  throwIfAborted(signal);
   const material = [snap.hash, format, 'html', version, `grid:${pages.join(',')}`].join('|');
   const paths = artifactPaths(cacheDir, 'grid', material, 'png');
   const expected: CacheExpectation = {
@@ -1041,13 +1072,18 @@ async function ensureHtmlGrid(
     }
     const images: PageImage[] = [];
     for (const page of pages) {
-      const art = await ensureHtmlPage(snap, norm, page, format, version, cacheDir);
+      throwIfAborted(signal);
+      const art = await ensureHtmlPage(snap, norm, page, format, version, cacheDir, signal);
+      throwIfAborted(signal);
       images.push({ page, path: art.path });
     }
+    throwIfAborted(signal);
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'grid.png');
       await grid(images, staged);
+      throwIfAborted(signal);
       const size = await assertPngFile(staged, '联系表输出');
+      throwIfAborted(signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
         width: size.width,
@@ -1065,7 +1101,9 @@ async function ensureRangeHtml(
   format: string,
   version: string,
   cacheDir: string,
+  signal?: AbortSignal,
 ): Promise<ArtifactSize> {
+  throwIfAborted(signal);
   const material = [snap.hash, format, 'html', version, `range:${range}`].join('|');
   const paths = artifactPaths(cacheDir, 'range', material, 'png');
   const expected: CacheExpectation = {
@@ -1090,8 +1128,10 @@ async function ensureRangeHtml(
     }
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'range.png');
-      await htmlShot(snap.task, norm, staged);
+      await htmlShot(snap.task, norm, staged, signal);
+      throwIfAborted(signal);
       const size = await assertPngFile(staged, 'HTML 范围截图输出');
+      throwIfAborted(signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
         width: size.width,
@@ -1110,12 +1150,14 @@ async function renderWithBackend(
   cacheDir: string,
   deps: PreviewDeps,
 ): Promise<PreviewResult> {
+  throwIfAborted(deps.signal);
   const version = rendererVersion(snap.task, backend, deps);
   if (backend === 'html') {
     if (norm.mode === 'range') {
       const range = typeof norm.range === 'string' ? norm.range.trim() : '';
       if (range === '') throw fail('invalid-argument', 'mode:"range" 需要非空 range 路径');
-      const art = await ensureRangeHtml(snap, norm, range, format, version, cacheDir);
+      const art = await ensureRangeHtml(snap, norm, range, format, version, cacheDir, deps.signal);
+      throwIfAborted(deps.signal);
       return {
         backend: 'html',
         fidelity: 'approximate-html',
@@ -1129,7 +1171,16 @@ async function renderWithBackend(
       };
     }
     if (norm.mode === 'grid') {
-      const gridArt = await ensureHtmlGrid(snap, norm, norm.pages, format, version, cacheDir);
+      const gridArt = await ensureHtmlGrid(
+        snap,
+        norm,
+        norm.pages,
+        format,
+        version,
+        cacheDir,
+        deps.signal,
+      );
+      throwIfAborted(deps.signal);
       return {
         backend: 'html',
         fidelity: 'approximate-html',
@@ -1151,9 +1202,12 @@ async function renderWithBackend(
     }
     const images: PreviewImage[] = [];
     for (const page of norm.pages) {
-      const art = await ensureHtmlPage(snap, norm, page, format, version, cacheDir);
+      throwIfAborted(deps.signal);
+      const art = await ensureHtmlPage(snap, norm, page, format, version, cacheDir, deps.signal);
+      throwIfAborted(deps.signal);
       images.push({ kind: 'page', page, path: art.path, width: art.width, height: art.height });
     }
+    throwIfAborted(deps.signal);
     return {
       backend: 'html',
       fidelity: 'approximate-html',
@@ -1167,6 +1221,7 @@ async function renderWithBackend(
   }
 
   const pdf = await ensurePdf(snap, format, backend, version, cacheDir, deps);
+  throwIfAborted(deps.signal);
   assertPagesWithin(norm.pages, pdf.totalPages);
   const base: Omit<PdfPageBase, 'pdfPath'> = {
     draftHash: snap.hash,
@@ -1176,7 +1231,9 @@ async function renderWithBackend(
     dpi: norm.dpi,
   };
   if (norm.mode === 'grid') {
+    throwIfAborted(deps.signal);
     const gridArt = await ensurePdfGrid(base, norm.pages, pdf.path, cacheDir, deps);
+    throwIfAborted(deps.signal);
     return {
       backend,
       fidelity: FIDELITY[backend],
@@ -1200,9 +1257,12 @@ async function renderWithBackend(
   }
   const images: PreviewImage[] = [];
   for (const page of norm.pages) {
+    throwIfAborted(deps.signal);
     const art = await ensurePdfPage({ ...base, pdfPath: pdf.path }, page, cacheDir, deps);
+    throwIfAborted(deps.signal);
     images.push({ kind: 'page', page, path: art.path, width: art.width, height: art.height });
   }
+  throwIfAborted(deps.signal);
   return {
     backend,
     fidelity: FIDELITY[backend],
@@ -1244,6 +1304,7 @@ export async function preview(
   preference: Backend,
   deps: PreviewDeps = {},
 ): Promise<PreviewResult> {
+  throwIfAborted(deps.signal);
   const norm = normalizePreview(req);
   const format = taskFormat(t);
   const order = candidates(format, norm, preference);
@@ -1253,10 +1314,14 @@ export async function preview(
     : path.join(t.internal, 'preview-cache');
 
   await t.cli.flushBeforeExternalRead();
+  throwIfAborted(deps.signal);
   const snap = await createSnapshot(t, cacheDir);
   try {
+    throwIfAborted(deps.signal);
     if (norm.backend !== 'auto') {
-      return await runExplicit(snap, norm, format, norm.backend, cacheDir, deps, clock);
+      const result = await runExplicit(snap, norm, format, norm.backend, cacheDir, deps, clock);
+      throwIfAborted(deps.signal);
+      return result;
     }
     const prefNote: Failure | null =
       preference !== 'auto' && !order.includes(preference as Renderer)
@@ -1268,18 +1333,20 @@ export async function preview(
     const failures: Failure[] = [];
     if (prefNote) failures.push(prefNote);
     for (const backend of order) {
+      throwIfAborted(deps.signal);
       if (backend === 'word-com') {
         const remaining = wordCircuitRemaining(clock());
         if (remaining > 0) {
           failures.push({
             backend: 'word-com',
-            reason: `熔断冷却中（剩余 ${remaining}ms）：${wordCircuitReason}`,
+            reason: `熔断冷却中（剩余 ${remaining}ms）：${WORD_CIRCUIT_REASON}`,
           });
           continue;
         }
       }
       try {
         const result = await renderWithBackend(snap, norm, format, backend, cacheDir, deps);
+        throwIfAborted(deps.signal);
         if (failures.length === 0) return result;
         const first = failures[0]!;
         return {
@@ -1288,8 +1355,9 @@ export async function preview(
           reason: failures.map((item) => `${item.backend}: ${item.reason}`).join('；'),
         };
       } catch (err) {
+        if (deps.signal?.aborted) throw cancellationError(err);
         if (backend === 'word-com' && isFallbackCandidateError(err)) {
-          tripWordCircuit(errorMessage(err), clock());
+          tripWordCircuit(clock());
         }
         if (!isFallbackCandidateError(err)) throw err;
         failures.push({ backend, reason: errorMessage(err) });
@@ -1314,6 +1382,7 @@ async function runExplicit(
   deps: PreviewDeps,
   clock: () => number,
 ): Promise<PreviewResult> {
+  throwIfAborted(deps.signal);
   const probeDeps = probeDepsFromPreview(snap.task, deps);
   if (backend === 'word-com') {
     const remaining = wordCircuitRemaining(clock());
@@ -1322,7 +1391,7 @@ async function runExplicit(
       const available = availableBackends(statuses);
       throw fail(
         'preview-backend-unavailable',
-        `预览后端 word-com 正在熔断冷却（剩余 ${remaining}ms）：${wordCircuitReason}；当前可用后端：${available.join(', ') || '无'}`,
+        `预览后端 word-com 正在熔断冷却（剩余 ${remaining}ms）：${WORD_CIRCUIT_REASON}；当前可用后端：${available.join(', ') || '无'}`,
         '请等待冷却结束、运行预览检测重置，或改用 backend:"auto" 自动降级',
       );
     }
@@ -1340,10 +1409,13 @@ async function runExplicit(
     }
   }
   try {
-    return await renderWithBackend(snap, norm, format, backend, cacheDir, deps);
+    const result = await renderWithBackend(snap, norm, format, backend, cacheDir, deps);
+    throwIfAborted(deps.signal);
+    return result;
   } catch (err) {
+    if (deps.signal?.aborted) throw cancellationError(err);
     if (backend === 'word-com' && isFallbackCandidateError(err)) {
-      tripWordCircuit(errorMessage(err), clock());
+      tripWordCircuit(clock());
     }
     if (!isFallbackCandidateError(err)) throw err;
     const statuses = await probe(false, probeDeps);
