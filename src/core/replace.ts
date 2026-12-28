@@ -7,7 +7,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
 import { writeLedgerAtomic, type Delivery } from './ledger.js';
@@ -145,6 +145,10 @@ async function hashIfFile(file: string): Promise<string | null> {
   }
 }
 
+function sha256Buffer(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
 function insideDir(child: string, parent: string): boolean {
   return path.dirname(path.resolve(child)) === path.resolve(parent);
 }
@@ -192,33 +196,36 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
   if (typeof ctx.approveReplace !== 'function') {
     throw fail('approval-required', '缺少宿主替换审批通道；外部 MCP 默认禁用 replace，请改用 deliver');
   }
+  const sourcePath = t.source.path;
+  // 审批前固定候选哈希：审批、校验、备份与发布必须针对同一份候选字节，
+  // 不能在校验后重新选择候选（防止审批消费后换稿绕过审批）。
+  const approvedCandidateHash = await sha256File(t.workFile);
   let approved = false;
   try {
-    approved = (await ctx.approveReplace(t)) === true;
+    approved = (await ctx.approveReplace(t, approvedCandidateHash)) === true;
   } catch {
     approved = false;
   }
   if (!approved) throw fail('approval-denied', '用户未批准替换原件，操作已取消');
 
-  const sourcePath = t.source.path;
   await ctx.authorize(sourcePath, 'replace');
   const lock = await acquireLock(ctx, sourcePath);
   let txDir: string | undefined;
-  let journalSucceeded = false;
+  let journalWritten = false;
   try {
     // 重新核验原件身份与基准哈希，防止外部修改被覆盖。
     const fresh = await resolveDocument(sourcePath, path.dirname(sourcePath));
     if (fresh.sha256 !== t.source.sha256) {
       throw fail('source-changed', '打开后源文件被外部修改，拒绝替换以避免覆盖他人改动');
     }
-    const validationWarnings = await validateDraft(t);
-    const candidateHash = await sha256File(t.workFile);
-    const candidateStat = await stat(t.workFile);
+    const candidateHash = approvedCandidateHash;
     const originalHash = fresh.sha256;
     const txId = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
-    txDir = path.join(commitsRoot(ctx), `tx-${txId}`);
     await mkdir(path.join(commitsRoot(ctx), 'locks'), { recursive: true });
-    await mkdir(txDir);
+    const createdTxDir = path.join(commitsRoot(ctx), `tx-${txId}`);
+    await mkdir(createdTxDir);
+    // 仅 mkdir 成功后登记清理归属，失败时不得清理他人同名目录。
+    txDir = createdTxDir;
     const backupPath = path.join(txDir, `backup${path.extname(sourcePath)}`);
     const candidatePath = path.join(txDir, `candidate${path.extname(sourcePath)}`);
     await copyFile(sourcePath, backupPath, fsConstants.COPYFILE_EXCL);
@@ -227,7 +234,13 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     }
     await copyFile(t.workFile, candidatePath, fsConstants.COPYFILE_EXCL);
     if ((await sha256File(candidatePath)) !== candidateHash) {
-      throw fail('backup-failed', '候选草稿备份哈希校验失败，已中止替换');
+      throw fail('candidate-changed', '候选草稿在审批后发生变化，已中止替换');
+    }
+    // 校验候选快照本身，避免校验工作稿却发布另一份字节。
+    const validationWarnings = await validateDraft({ ...t, workFile: candidatePath });
+    // 审批消费后校验期间工作稿若被改写，仍须在回收前拒绝。
+    if ((await hashIfFile(t.workFile)) !== candidateHash) {
+      throw fail('candidate-changed', '审批后候选草稿发生变化，原批准已失效，未执行替换');
     }
     const now = new Date().toISOString();
     const journal: CommitJournal = {
@@ -242,21 +255,35 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
       updatedAt: now,
     };
     await writeJournal(txDir, journal);
+    journalWritten = true;
     await ctx.onReplaceStage?.('prepared', journal);
 
-    // 回收前最后复核原件未被改动。
+    // 回收前最后复核：源、草稿和备份仍是审批时绑定的字节。
     if ((await hashIfFile(sourcePath)) !== originalHash) {
       throw fail('source-changed', '替换准备期间源文件发生变化，已中止');
     }
+    if ((await hashIfFile(t.workFile)) !== candidateHash) {
+      throw fail('candidate-changed', '替换准备期间草稿发生变化，已中止');
+    }
+    if ((await hashIfFile(backupPath)) !== originalHash) {
+      throw fail('backup-failed', '替换准备期间恢复备份发生变化，已中止');
+    }
+    // 回收前把候选快照读入内存并核哈希；发布只写这份已验字节，避免按路径二次读取。
+    let candidateBuffer: Buffer;
+    try {
+      candidateBuffer = await readFile(candidatePath);
+    } catch {
+      throw fail('candidate-changed', '替换准备期间候选快照无法读取，已中止');
+    }
+    if (sha256Buffer(candidateBuffer) !== candidateHash) {
+      throw fail('candidate-changed', '替换准备期间候选快照发生变化，已中止');
+    }
     const recycleFn = ctx.recycle ?? systemRecycle;
     try {
-      await recycleFn(sourcePath);
+      await recycleFn(sourcePath, { expectedHash: originalHash });
     } catch (err) {
-      const stillOriginal = (await hashIfFile(sourcePath)) === originalHash;
-      if (!stillOriginal) {
-        // 结果不确定：保留事务证据待恢复，绝不继续发布。
-        journalSucceeded = true;
-      } else {
+      // 结果不确定时保留事务证据待恢复，绝不继续发布。
+      if ((await hashIfFile(sourcePath)) === originalHash) {
         await cleanupTx(txDir).catch(() => undefined);
         txDir = undefined;
       }
@@ -265,15 +292,18 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     journal.state = 'recycled';
     journal.updatedAt = new Date().toISOString();
     await writeJournal(txDir, journal);
-    journalSucceeded = true;
     await ctx.onReplaceStage?.('recycled', journal);
 
+    // recycled 后仍复核候选快照未被改动；发布写入已验内存字节，不再按路径读取。
+    if ((await hashIfFile(candidatePath)) !== candidateHash) {
+      throw fail('candidate-changed', `回收后候选快照发生变化，拒绝发布；恢复备份：${backupPath}`);
+    }
     // 若回收后原路径意外被他人重建，绝不覆盖。
     if (await statRegular(sourcePath)) {
       throw fail('publish-conflict', `回收后原路径已被其他文件占用，保留备份并中止：${backupPath}`);
     }
     try {
-      await copyFile(candidatePath, sourcePath, fsConstants.COPYFILE_EXCL);
+      await writeFile(sourcePath, candidateBuffer, { flag: 'wx' });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
         throw fail('publish-conflict', `发布候选时目标路径已被占用，保留备份：${backupPath}`);
@@ -290,7 +320,7 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
 
     const delivery: Delivery = {
       path: sourcePath,
-      size: candidateStat.size,
+      size: candidateBuffer.length,
       sha256: candidateHash,
       validationWarnings: [...validationWarnings],
       createdAt: new Date().toISOString(),
@@ -300,16 +330,16 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     ledger.sourceHash = candidateHash;
     await writeLedgerAtomic(ledger);
     t.ledger = ledger;
-    t.source = { ...t.source, sha256: candidateHash, size: candidateStat.size };
+    t.source = { ...t.source, sha256: candidateHash, size: candidateBuffer.length };
     t.draftHash = candidateHash;
     await cleanupTx(txDir);
-    journalSucceeded = true;
+    txDir = undefined;
     return delivery;
   } finally {
     await releaseLock(lock);
-    if (txDir && !journalSucceeded) {
-      // 尚未成功写出事务日志或已确认回收失败时尽量清理；可疑/已写日志的目录保留供恢复。
-      // 已写出 recycled/published 的日志时上面会设置 journalSucceeded=true，不删除证据。
+    if (txDir && !journalWritten) {
+      // 尚未写出事务日志（无恢复依据）的临时目录不保留。
+      await cleanupTx(txDir).catch(() => undefined);
     }
   }
 }

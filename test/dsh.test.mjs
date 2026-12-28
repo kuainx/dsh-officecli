@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as plugin from '../lib/src/index.js';
@@ -517,6 +517,41 @@ test('confirm 本身不是审批', async () => {
     } finally {
       await cleanup(h);
     }
+  }
+});
+
+test('审批消费后校验期间换稿：回收前拒绝且不发布、不残留事务', async () => {
+  const h = await setup();
+  try {
+    const task = await openTask(h, h.agent, h.docx, 'edit');
+    const opened = await h.host.runTool(h.agent, 'officecli_list', {});
+    const row = opened.value.tasks.find((item) => item.taskId === task);
+    const draftPath = path.join(row.workspaceDir, 'draft', 'doc.docx');
+    const originalRun = h.cli.runCommand.bind(h.cli);
+    let changed = false;
+    h.cli.runCommand = async (file, verb, args = []) => {
+      if (verb === 'validate' && !changed) {
+        changed = true;
+        const changedDoc = await buildDocx({
+          body: '<w:p><w:r><w:t>审批消费后被换稿</w:t></w:r></w:p>',
+        });
+        await writeFile(draftPath, changedDoc);
+      }
+      return originalRun(file, verb, args);
+    };
+
+    const replaced = await h.host.runTool(h.agent, 'officecli_replace', { task, confirm: true });
+    assert.equal(changed, true, '应在校验期间改写草稿');
+    assert.equal(replaced.isError, true, replaced.text);
+    assert.equal(replaced.code, 'candidate-changed');
+    assert.equal(h.recycleCalls.length, 0, '换稿后必须在回收前拒绝');
+    assert.equal(Buffer.from(await readFile(h.docx)).equals(h.docxBytes), true);
+    const txDirs = (await readdir(path.join(h.deps.home, 'commits')).catch(() => [])).filter((x) =>
+      x.startsWith('tx-'),
+    );
+    assert.deepEqual(txDirs, [], '未写事务日志前失败不应残留临时目录');
+  } finally {
+    await cleanup(h);
   }
 });
 

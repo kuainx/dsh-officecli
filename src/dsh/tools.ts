@@ -367,13 +367,12 @@ export function registerTools(agent: AgentPort, specs: ToolSpec[]): () => void {
   const makeCallContext = (exec: DshToolRunContext | undefined): CallContext => {
     const callId = typeof exec?.callId === 'string' ? exec.callId : '';
     const execAgent = exec?.agent;
-    const approveReplace = async (task: Task): Promise<boolean> => {
+    const approveReplace = async (task: Task, candidateHash: string): Promise<boolean> => {
       if (callId === '') return false;
+      if (typeof candidateHash !== 'string' || candidateHash === '') return false;
       let sourceHash: string;
-      let candidateHash: string;
       try {
         sourceHash = await sha256File(task.source.path);
-        candidateHash = await sha256File(task.workFile);
       } catch {
         return false;
       }

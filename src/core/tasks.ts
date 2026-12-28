@@ -58,12 +58,12 @@ export interface Context {
   runtime: Runtime;
   signal?: AbortSignal;
   authorize(path: string, action: 'read' | 'write' | 'replace'): Promise<void>;
-  approveReplace?: (task: Task) => Promise<boolean>;
+  approveReplace?: (task: Task, candidateHash: string) => Promise<boolean>;
   allowReplace?: boolean;
   makeExecutor?: (binary: Binary, tempDir: string) => TaskCli;
   now?: () => Date;
   platform?: NodeJS.Platform;
-  recycle?: (path: string) => Promise<void>;
+  recycle?: (path: string, options?: { expectedHash?: string }) => Promise<void>;
   onReplaceStage?: (stage: 'prepared' | 'recycled' | 'published', tx: unknown) => void | Promise<void>;
   lockActive?: (lockPath: string) => boolean;
 }
