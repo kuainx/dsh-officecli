@@ -60,6 +60,74 @@ async function setup(overrides = {}) {
   return { base, file, home, cli, tasks, ctx, t, recycleCalls };
 }
 
+async function createRecoveryTx(base, home, options = {}) {
+  const {
+    txId = 'tx-fixture',
+    state = 'recycled',
+    sourceExists = state === 'prepared',
+    lock,
+  } = options;
+  const sourcePath = path.join(base, 'work', '文档.docx');
+  await mkdir(path.dirname(sourcePath), { recursive: true });
+  const txDir = path.join(home, 'commits', txId);
+  await mkdir(txDir, { recursive: true });
+  const backupPath = path.join(txDir, 'backup.docx');
+  const candidatePath = path.join(txDir, 'candidate.docx');
+  await writeFile(backupPath, 'original-v1');
+  await writeFile(candidatePath, 'candidate-v2');
+  if (sourceExists) await writeFile(sourcePath, 'original-v1');
+  const journal = {
+    txId,
+    sourcePath,
+    sourceHash: await sha256File(backupPath),
+    candidateHash: await sha256File(candidatePath),
+    backupPath,
+    candidatePath,
+    state,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await writeFile(path.join(txDir, 'journal.json'), JSON.stringify(journal));
+  const lockPath = commitLockPath(home, sourcePath);
+  if (lock !== undefined) {
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    await writeFile(lockPath, typeof lock === 'string' ? lock : JSON.stringify(lock));
+  }
+  return { sourcePath, txDir, backupPath, candidatePath, journal, lockPath };
+}
+
+function recoveryContext(base, home, overrides = {}) {
+  return createFakeTaskContext({
+    sessionId: 'recover',
+    cwd: base,
+    home,
+    platform: 'win32',
+    approveReplace: async () => true,
+    recycle: async () => {
+      throw new Error('恢复不应再调用回收站');
+    },
+    ...overrides,
+  });
+}
+
+async function spawnDeadPid() {
+  const child = childProcess.spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  const pid = child.pid;
+  await new Promise((resolve, reject) => {
+    child.once('exit', resolve);
+    child.once('error', reject);
+  });
+  return pid;
+}
+
+function captureWarnings() {
+  const messages = [];
+  const warn = mock.method(console, 'warn', (...args) => {
+    messages.push(args.map(String).join(' '));
+  });
+  return { messages, restore: () => warn.mock.restore() };
+}
+
 test('审批/确认/哈希/锁/平台门禁全部先于回收，成功替换并更新账本', async () => {
   const { base, file, home, ctx, t, recycleCalls } = await setup();
   try {
@@ -805,71 +873,809 @@ test('生产回收调用传入已复核原件哈希，确证的本地回收成�
   }
 });
 
-test('恢复最后一次授权回调内重定向源父目录：不得经目录联接把备份写到链接外', async () => {
-  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-authorise-link-'));
-  const outside = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-outside-'));
-  try {
-    const sourceDir = path.join(base, 'work');
-    await mkdir(sourceDir, { recursive: true });
-    const sourcePath = path.join(sourceDir, 'doc.docx');
-    const home = path.join(base, 'home');
-    const txDir = path.join(home, 'commits', 'tx-authorise-link');
-    await mkdir(txDir, { recursive: true });
-    const backupPath = path.join(txDir, 'backup.docx');
-    const candidatePath = path.join(txDir, 'candidate.docx');
-    const original = 'original-v1';
-    await writeFile(backupPath, original);
-    await writeFile(candidatePath, 'candidate-v2');
-    await writeFile(
-      path.join(txDir, 'journal.json'),
-      JSON.stringify({
-        txId: 'authorise-link',
-        sourcePath,
-        sourceHash: await sha256File(backupPath),
-        candidateHash: await sha256File(candidatePath),
-        backupPath,
-        candidatePath,
-        state: 'recycled',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }),
-    );
+test('恢复授权回调或读取备份期间重定向源父目录：不得经目录联接把备份写到链接外', async () => {
+  for (const stage of ['authorize', 'backup-read']) {
+    const base = await mkdtemp(path.join(os.tmpdir(), `dsh-recover-link-${stage}-`));
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-outside-'));
+    try {
+      const home = path.join(base, 'home');
+      const tx = await createRecoveryTx(base, home, { txId: 'tx-link', state: 'recycled' });
+      const sourceDir = path.dirname(tx.sourcePath);
+      let authoriseCalls = 0;
+      let redirected = false;
+      const redirect = async () => {
+        if (redirected) return;
+        redirected = true;
+        await rename(sourceDir, path.join(base, 'work-moved'));
+        await symlink(outside, sourceDir, process.platform === 'win32' ? 'junction' : 'dir');
+      };
+      const ctx = recoveryContext(base, home, {
+        sessionId: `r-link-${stage}`,
+        authorize: async (p, action) => {
+          if (action !== 'replace') return;
+          authoriseCalls += 1;
+          if (stage === 'authorize' && authoriseCalls === 2) await redirect();
+        },
+      });
 
+      const originalReadFile = fsPromises.readFile;
+      let readMock;
+      if (stage === 'backup-read') {
+        readMock = mock.method(fsPromises, 'readFile', async (target, ...rest) => {
+          const data = await originalReadFile(target, ...rest);
+          if (path.resolve(String(target)) === path.resolve(tx.backupPath)) await redirect();
+          return data;
+        });
+        syncBuiltinESMExports();
+      }
+      try {
+        const reports = await recoverCommits(ctx);
+        assert.equal(redirected, true, `${stage} 应完成源父目录重定向`);
+        assert.equal(authoriseCalls, 2, '恢复应在取锁前与写入前各授权一次');
+        assert.ok(
+          reports.some((r) => r.includes('冲突') && r.includes('重定向')),
+          `${stage} 应报告冲突并保留证据：${JSON.stringify(reports)}`,
+        );
+        await assert.rejects(
+          access(path.join(outside, path.basename(tx.sourcePath))),
+          '不得将备份写入链接外',
+        );
+        assert.equal(fs.existsSync(tx.sourcePath), false, '不得在重定向后的源路径写出文件');
+        assert.equal(await readFile(tx.backupPath, 'utf8'), 'original-v1', '应保留可信备份');
+        assert.ok(await access(tx.txDir).then(() => true), '应保留事务证据');
+        assert.ok(await access(path.join(base, 'work-moved')).then(() => true), '原父目录应保留');
+      } finally {
+        readMock?.mock.restore();
+        syncBuiltinESMExports();
+      }
+    } finally {
+      await rm(base, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  }
+});
+
+test('恢复授权期间备份变更：不得写出未核验字节且保留恢复证据', async () => {
+  for (const state of ['prepared', 'recycled', 'published']) {
+    const base = await mkdtemp(path.join(os.tmpdir(), `dsh-recover-backup-${state}-`));
+    try {
+      const home = path.join(base, 'home');
+      const tx = await createRecoveryTx(base, home, {
+        txId: `tx-${state}`,
+        state,
+        sourceExists: false,
+      });
+      let authoriseCalls = 0;
+      const ctx = recoveryContext(base, home, {
+        authorize: async (p, action) => {
+          if (action !== 'replace') return;
+          authoriseCalls += 1;
+          if (authoriseCalls === 2) await writeFile(tx.backupPath, 'changed');
+        },
+      });
+      const reports = await recoverCommits(ctx);
+      assert.equal(authoriseCalls, 2, `${state} 应在写入前第二次授权`);
+      assert.equal(fs.existsSync(tx.sourcePath), false, `${state} 不得写出未核验字节`);
+      assert.ok(
+        reports.some((r) => r.includes('冲突')),
+        `${state} 应报告冲突：${JSON.stringify(reports)}`,
+      );
+      assert.ok(await access(tx.txDir).then(() => true), `${state} 应保留事务日志与证据`);
+      assert.ok(
+        await access(path.join(tx.txDir, 'journal.json')).then(() => true),
+        `${state} 应保留 journal.json`,
+      );
+      assert.equal(await readFile(tx.backupPath, 'utf8'), 'changed', `${state} 应保留备份证据`);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('恢复前目标被抢先占用：不得改写后来者字节且保留恢复证据', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-occupied-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, { txId: 'tx-occupied', state: 'recycled' });
     let authoriseCalls = 0;
-    let redirected = false;
-    const ctx = createFakeTaskContext({
-      sessionId: 'r-authorise-link',
-      cwd: base,
-      home,
-      platform: 'win32',
+    const ctx = recoveryContext(base, home, {
       authorize: async (p, action) => {
         if (action !== 'replace') return;
         authoriseCalls += 1;
-        if (authoriseCalls !== 2) return;
-        await rename(sourceDir, path.join(base, 'work-moved'));
-        await symlink(outside, sourceDir, process.platform === 'win32' ? 'junction' : 'dir');
-        redirected = true;
-      },
-      approveReplace: async () => true,
-      recycle: async () => {
-        throw new Error('恢复不应再调用回收站');
+        if (authoriseCalls === 2) await writeFile(tx.sourcePath, 'intruder');
       },
     });
-
     const reports = await recoverCommits(ctx);
-    assert.equal(redirected, true, '第二次授权回调应执行源父目录重定向');
-    assert.equal(authoriseCalls, 2, '恢复应在取锁前与写入前各授权一次');
+    assert.equal(authoriseCalls, 2);
+    assert.equal(await readFile(tx.sourcePath, 'utf8'), 'intruder', '不得覆盖抢先占用的文件');
     assert.ok(
-      reports.some((r) => r.includes('冲突') && r.includes('重定向')),
-      `重定向应报告冲突并保留证据：${JSON.stringify(reports)}`,
+      reports.some((r) => r.includes('冲突')),
+      `应报告冲突：${JSON.stringify(reports)}`,
     );
-    await assert.rejects(access(path.join(outside, 'doc.docx')), '不得将备份写入链接外');
-    assert.equal(await readFile(backupPath, 'utf8'), original, '应保留可信备份');
-    assert.ok(await access(txDir).then(() => true), '应保留事务证据');
-    assert.ok(await access(path.join(base, 'work-moved')).then(() => true), '原父目录应保留');
+    assert.ok(await access(tx.txDir).then(() => true), '应保留事务证据');
   } finally {
     await rm(base, { recursive: true, force: true });
-    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('恢复绑定已校验的备份缓冲：校验后切换备份路径不得改变写出字节', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-buffer-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, { txId: 'tx-buffer', state: 'recycled' });
+    const sourceResolved = path.resolve(tx.sourcePath);
+    const originalCopyFile = fsPromises.copyFile;
+    const originalWriteFile = fsPromises.writeFile;
+    let swapped = false;
+    const swapOnce = async () => {
+      if (swapped) return;
+      swapped = true;
+      await writeFile(tx.backupPath, 'changed-after-validation');
+    };
+    const copyMock = mock.method(fsPromises, 'copyFile', async (src, dest, ...rest) => {
+      if (path.resolve(String(dest)) === sourceResolved) await swapOnce();
+      return originalCopyFile(src, dest, ...rest);
+    });
+    const writeMock = mock.method(fsPromises, 'writeFile', async (target, data, options) => {
+      if (path.resolve(String(target)) === sourceResolved && options && options.flag === 'wx') {
+        await swapOnce();
+      }
+      return originalWriteFile(target, data, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const reports = await recoverCommits(recoveryContext(base, home));
+      assert.equal(swapped, true, '应在恢复写入前切换备份路径');
+      assert.equal(await readFile(tx.sourcePath, 'utf8'), 'original-v1', '只能写出已校验字节');
+      assert.ok(
+        reports.some((r) => r.includes('已从可信备份还原')),
+        `应报告还原成功：${JSON.stringify(reports)}`,
+      );
+      assert.equal(fs.existsSync(tx.txDir), false, '正常恢复后应收尾');
+    } finally {
+      copyMock.mock.restore();
+      writeMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('恢复冲突矩阵：拒权、哈希不符、占用、写入失败均保留证据', async () => {
+  const cases = ['denied', 'mismatch', 'occupied', 'write-failed', 'partial-write'];
+  for (const mode of cases) {
+    const base = await mkdtemp(path.join(os.tmpdir(), `dsh-recover-${mode}-`));
+    try {
+      const home = path.join(base, 'home');
+      const tx = await createRecoveryTx(base, home, { txId: `tx-${mode}`, state: 'recycled' });
+      if (mode === 'mismatch') await writeFile(tx.backupPath, 'tampered');
+      if (mode === 'occupied') await writeFile(tx.sourcePath, 'intruder');
+      let authoriseCalls = 0;
+      const ctx = recoveryContext(base, home, {
+        authorize: async (p, action) => {
+          if (action !== 'replace') return;
+          authoriseCalls += 1;
+          if (mode === 'denied' && authoriseCalls === 2) {
+            throw Object.assign(new Error('替换授权被拒绝'), { code: 'permission-denied' });
+          }
+        },
+      });
+      const sourceResolved = path.resolve(tx.sourcePath);
+      const originalWriteFile = fsPromises.writeFile;
+      const originalCopyFile = fsPromises.copyFile;
+      let writeMock;
+      let copyMock;
+      let sourceWrites = 0;
+      if (mode === 'write-failed' || mode === 'partial-write') {
+        writeMock = mock.method(fsPromises, 'writeFile', async (target, data, options) => {
+          const isSource = path.resolve(String(target)) === sourceResolved;
+          if (isSource) sourceWrites += 1;
+          if (isSource && options && options.flag === 'wx') {
+            if (mode === 'partial-write') {
+              await originalWriteFile(target, data.subarray(0, 3), options);
+            }
+            throw Object.assign(new Error('模拟写入失败'), { code: 'EIO' });
+          }
+          return originalWriteFile(target, data, options);
+        });
+        if (mode === 'write-failed') {
+          copyMock = mock.method(fsPromises, 'copyFile', async (src, dest, ...rest) => {
+            if (path.resolve(String(dest)) === sourceResolved) {
+              throw Object.assign(new Error('模拟写入失败'), { code: 'EIO' });
+            }
+            return originalCopyFile(src, dest, ...rest);
+          });
+        }
+        syncBuiltinESMExports();
+      }
+      try {
+        const reports = await recoverCommits(ctx);
+        assert.ok(
+          reports.some((r) => r.includes('冲突')),
+          `${mode} 应报告冲突：${JSON.stringify(reports)}`,
+        );
+        assert.ok(await access(tx.txDir).then(() => true), `${mode} 应保留事务证据`);
+        assert.ok(
+          await access(path.join(tx.txDir, 'journal.json')).then(() => true),
+          `${mode} 应保留日志`,
+        );
+        if (mode === 'occupied') {
+          assert.equal(await readFile(tx.sourcePath, 'utf8'), 'intruder', '不得覆盖占用者');
+        } else if (mode === 'partial-write') {
+          assert.equal(await readFile(tx.sourcePath, 'utf8'), 'ori', '部分写入应真实落盘三字节');
+          const later = await recoverCommits(recoveryContext(base, home));
+          assert.ok(
+            later.some((r) => r.includes('冲突')),
+            `partial-write 后续恢复应报告冲突：${JSON.stringify(later)}`,
+          );
+          assert.equal(
+            await readFile(tx.sourcePath, 'utf8'),
+            'ori',
+            '后续恢复不得覆盖或删除部分写入文件',
+          );
+          assert.equal(await readFile(tx.backupPath, 'utf8'), 'original-v1', '完整原件备份应保留');
+          assert.equal(sourceWrites, 1, '两次恢复合计只应尝试写入源文件一次');
+          assert.ok(
+            await access(path.join(tx.txDir, 'journal.json')).then(() => true),
+            '重试后仍应保留日志',
+          );
+        } else {
+          assert.equal(fs.existsSync(tx.sourcePath), false, `${mode} 不得写出原件`);
+        }
+      } finally {
+        if (writeMock) {
+          writeMock.mock.restore();
+          copyMock?.mock.restore();
+          syncBuiltinESMExports();
+        }
+      }
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('锁已创建但尚未写入身份：第二个恢复者不得当作坏锁接管', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-window-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, { txId: 'tx-window', state: 'recycled' });
+    const lockResolved = path.resolve(tx.lockPath);
+    const opened = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    const originalOpen = fsPromises.open;
+    let paused = false;
+    const openMock = mock.method(fsPromises, 'open', async (target, flags, ...rest) => {
+      if (!paused && path.resolve(String(target)) === lockResolved && flags === 'wx') {
+        paused = true;
+        const fh = await originalOpen(target, flags, ...rest);
+        opened.resolve();
+        await gate.promise;
+        return fh;
+      }
+      return originalOpen(target, flags, ...rest);
+    });
+    syncBuiltinESMExports();
+    let first;
+    try {
+      first = recoverCommits(recoveryContext(base, home, { sessionId: 'first' }));
+      await Promise.race([opened.promise, first]);
+      assert.equal(paused, true, '首个持有者应暂停在锁身份写入前');
+      assert.equal(fs.existsSync(tx.lockPath), true, '首个持有者已创建锁文件');
+      const secondReports = await recoverCommits(
+        recoveryContext(base, home, { sessionId: 'second' }),
+      );
+      assert.equal(fs.existsSync(tx.lockPath), true, '未写完身份的锁不得被删除');
+      assert.equal(fs.existsSync(tx.sourcePath), false, '第二个恢复者不得恢复源文件');
+      assert.ok(
+        secondReports.some((r) => r.includes('锁占用')),
+        `第二个恢复者应报告锁占用：${JSON.stringify(secondReports)}`,
+      );
+      gate.resolve();
+      const firstReports = await first;
+      assert.equal(await readFile(tx.sourcePath, 'utf8'), 'original-v1');
+      assert.ok(firstReports.some((r) => r.includes('已从可信备份还原')));
+      assert.equal(fs.existsSync(tx.lockPath), false, '首个持有者完成后不应残留锁');
+      assert.equal(fs.existsSync(`${tx.lockPath}.guard`), false, '不应残留守卫');
+    } finally {
+      gate.resolve();
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+      await first?.catch(() => undefined);
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('锁身份不完整或进程状态未知：按占用处理并保留人工核查路径', async () => {
+  const deadPid = await spawnDeadPid();
+  assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+  const cases = [
+    ['截断 JSON', '{"pid":'],
+    ['缺失 token', JSON.stringify({ pid: deadPid, createdAt: new Date().toISOString() })],
+    ['非法 PID', JSON.stringify({ pid: -1, token: 't', createdAt: new Date().toISOString() })],
+    [
+      '存活 PID',
+      JSON.stringify({ pid: process.pid, token: 't', createdAt: new Date().toISOString() }),
+    ],
+  ];
+  for (const [name, lock] of cases) {
+    const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-invalid-'));
+    try {
+      const home = path.join(base, 'home');
+      const tx = await createRecoveryTx(base, home, {
+        txId: 'tx-invalid',
+        state: 'recycled',
+        lock,
+      });
+      const reports = await recoverCommits(recoveryContext(base, home));
+      assert.equal(fs.existsSync(tx.sourcePath), false, `${name} 不得恢复源文件`);
+      assert.ok(await access(tx.txDir).then(() => true), `${name} 应保留事务证据`);
+      assert.equal(await readFile(tx.lockPath, 'utf8'), lock, `${name} 不得删除未知归属的锁`);
+      assert.ok(
+        reports.some((r) => r.includes('锁占用') && r.includes(tx.lockPath)),
+        `${name} 应报告锁占用与人工核查路径：${JSON.stringify(reports)}`,
+      );
+      assert.equal(fs.existsSync(`${tx.lockPath}.guard`), false, `${name} 不应残留守卫`);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-eperm-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, {
+      txId: 'tx-eperm',
+      state: 'recycled',
+      lock: JSON.stringify({ pid: 424242, token: 't', createdAt: new Date().toISOString() }),
+    });
+    const originalKill = process.kill;
+    const killMock = mock.method(process, 'kill', (pid, signal) => {
+      if (pid === 424242) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      return originalKill.call(process, pid, signal);
+    });
+    try {
+      const reports = await recoverCommits(recoveryContext(base, home));
+      assert.equal(fs.existsSync(tx.sourcePath), false, '权限未知时不得恢复源文件');
+      assert.equal(fs.existsSync(tx.lockPath), true, '权限未知时不得删除锁');
+      assert.ok(
+        reports.some((r) => r.includes('锁占用') && r.includes(tx.lockPath)),
+        `权限未知应报告锁占用与人工核查路径：${JSON.stringify(reports)}`,
+      );
+    } finally {
+      killMock.mock.restore();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('陈旧锁仅在完整身份且 PID 确证退出后接管，正常恢复无残留', async () => {
+  const deadPid = await spawnDeadPid();
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-stale-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, {
+      txId: 'tx-stale',
+      state: 'recycled',
+      lock: JSON.stringify({
+        pid: deadPid,
+        token: 'old-token',
+        createdAt: new Date().toISOString(),
+      }),
+    });
+    const reports = await recoverCommits(recoveryContext(base, home));
+    assert.equal(await readFile(tx.sourcePath, 'utf8'), 'original-v1');
+    assert.ok(
+      reports.some((r) => r.includes('已从可信备份还原')),
+      `应报告还原成功：${JSON.stringify(reports)}`,
+    );
+    assert.equal(fs.existsSync(tx.txDir), false);
+    assert.equal(fs.existsSync(tx.lockPath), false);
+    assert.equal(fs.existsSync(`${tx.lockPath}.guard`), false);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('两个竞争者争用同一陈旧锁：并发峰值至多一个所有者', async () => {
+  const deadPid = await spawnDeadPid();
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-race-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, {
+      txId: 'tx-race',
+      state: 'recycled',
+      lock: JSON.stringify({
+        pid: deadPid,
+        token: 'stale-token',
+        createdAt: new Date().toISOString(),
+      }),
+    });
+    const lockResolved = path.resolve(tx.lockPath);
+    const unlinkPaused = Promise.withResolvers();
+    const releaseUnlink = Promise.withResolvers();
+    const bInside = Promise.withResolvers();
+    const releaseB = Promise.withResolvers();
+    let unlinkCalls = 0;
+    const originalUnlink = fsPromises.unlink;
+    const unlinkMock = mock.method(fsPromises, 'unlink', async (target) => {
+      if (path.resolve(String(target)) === lockResolved) {
+        unlinkCalls += 1;
+        if (unlinkCalls === 1) {
+          unlinkPaused.resolve();
+          await releaseUnlink.promise;
+        }
+      }
+      return originalUnlink(target);
+    });
+    syncBuiltinESMExports();
+    let active = 0;
+    let maxActive = 0;
+    const enter = async (label) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (label === 'b') {
+          bInside.resolve();
+          await releaseB.promise;
+        }
+      } finally {
+        active -= 1;
+      }
+    };
+    const makeCtx = (label) => {
+      let calls = 0;
+      return recoveryContext(base, home, {
+        sessionId: label,
+        authorize: async (p, action) => {
+          if (action !== 'replace') return;
+          calls += 1;
+          if (calls === 2) await enter(label);
+        },
+      });
+    };
+    let first;
+    let second = Promise.resolve([]);
+    try {
+      first = recoverCommits(makeCtx('a'));
+      await Promise.race([unlinkPaused.promise, first]);
+      assert.equal(unlinkCalls, 1, '首请求应在删除陈旧锁前暂停');
+      second = recoverCommits(makeCtx('b'));
+      await Promise.race([bInside.promise, second]);
+      releaseUnlink.resolve();
+      const firstReports = await first;
+      assert.equal(maxActive, 1, '并发峰值应至多一个所有者');
+      const secondReports = await second;
+      assert.ok(
+        firstReports.some((r) => r.includes('已从可信备份还原')),
+        `应先完成一个恢复：${JSON.stringify(firstReports)}`,
+      );
+      assert.ok(
+        secondReports.some((r) => r.includes('锁占用') && r.includes(tx.lockPath)),
+        `另一个竞争者应报告锁占用与核查路径：${JSON.stringify(secondReports)}`,
+      );
+      assert.equal(await readFile(tx.sourcePath, 'utf8'), 'original-v1');
+      assert.equal(fs.existsSync(tx.txDir), false);
+      assert.equal(fs.existsSync(tx.lockPath), false);
+      assert.equal(fs.existsSync(`${tx.lockPath}.guard`), false);
+    } finally {
+      releaseUnlink.resolve();
+      releaseB.resolve();
+      await second.catch(() => undefined);
+      unlinkMock.mock.restore();
+      syncBuiltinESMExports();
+      await first?.catch(() => undefined);
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('释放遇到短暂守卫竞争会重试，正常完成不留锁', async () => {
+  const { base, file, home, ctx, t } = await setup();
+  const lockPath = commitLockPath(home, file);
+  const guardResolved = path.resolve(`${lockPath}.guard`);
+  const originalOpen = fsPromises.open;
+  let guardOpens = 0;
+  const openMock = mock.method(fsPromises, 'open', async (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === guardResolved && flags === 'wx') {
+      guardOpens += 1;
+      if (guardOpens === 2 || guardOpens === 3) {
+        throw Object.assign(new Error('守卫忙'), { code: 'EEXIST' });
+      }
+    }
+    return originalOpen(target, flags, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const delivered = await replace(ctx, t, true);
+    assert.equal(delivered.path, file);
+    assert.ok(guardOpens >= 4, `释放应重试取得守卫（实际 ${guardOpens} 次）`);
+    assert.equal(await readFile(file, 'utf8'), 'candidate-v2');
+    assert.equal(fs.existsSync(lockPath), false, '正常完成不得遗留锁');
+    assert.equal(fs.existsSync(`${lockPath}.guard`), false, '正常完成不得遗留守卫');
+  } finally {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('释放无法取得守卫时不误删无法确认归属的锁', async () => {
+  const { base, file, home, ctx, t } = await setup();
+  const lockPath = commitLockPath(home, file);
+  const guardPath = `${lockPath}.guard`;
+  ctx.onReplaceStage = async (stage) => {
+    if (stage === 'prepared') await writeFile(guardPath, 'foreign-guard');
+  };
+  const warnings = captureWarnings();
+  try {
+    const delivered = await replace(ctx, t, true);
+    assert.equal(delivered.path, file);
+    assert.equal(await readFile(file, 'utf8'), 'candidate-v2');
+    assert.equal(fs.existsSync(lockPath), true, '无法取得守卫时不得删除可能属于他人的锁');
+    assert.equal(await readFile(guardPath, 'utf8'), 'foreign-guard', '不得抢占或删除守卫');
+    const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(typeof lock.token, 'string');
+    assert.notEqual(lock.token, 'foreign-guard');
+    assert.ok(
+      warnings.messages.some(
+        (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(lockPath),
+      ),
+      `无法取得守卫时应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+    );
+  } finally {
+    warnings.restore();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('旧 token 释放不删除后来者写入的新锁', async () => {
+  const { base, file, home, ctx, t } = await setup();
+  const lockPath = commitLockPath(home, file);
+  let newLockText;
+  ctx.onReplaceStage = async (stage) => {
+    if (stage !== 'prepared') return;
+    newLockText = JSON.stringify({
+      pid: process.pid,
+      token: 'new-owner',
+      createdAt: new Date().toISOString(),
+    });
+    await writeFile(lockPath, newLockText);
+  };
+  const warnings = captureWarnings();
+  try {
+    await replace(ctx, t, true);
+    assert.equal(await readFile(lockPath, 'utf8'), newLockText, '旧 token 释放不得删除新锁');
+    assert.ok(
+      warnings.messages.some(
+        (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(lockPath),
+      ),
+      `锁被后来者改写时应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+    );
+  } finally {
+    warnings.restore();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('释放时锁被改为 null：替换成功不被掩盖，保留锁并报告人工核查路径', async () => {
+  const { base, file, home, ctx, t } = await setup();
+  const lockPath = commitLockPath(home, file);
+  ctx.onReplaceStage = async (stage) => {
+    if (stage === 'prepared') await writeFile(lockPath, 'null');
+  };
+  const warnings = captureWarnings();
+  try {
+    const delivered = await replace(ctx, t, true);
+    assert.equal(delivered.path, file);
+    assert.equal(await readFile(file, 'utf8'), 'candidate-v2', '替换成功不得被释放异常掩盖');
+    assert.equal(await readFile(lockPath, 'utf8'), 'null', '身份损坏的锁不得被删除');
+    assert.ok(
+      warnings.messages.some(
+        (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(lockPath),
+      ),
+      `应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+    );
+  } finally {
+    warnings.restore();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('恢复成功时锁被改为 null：恢复不被释放异常打断并报告人工核查路径', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-null-lock-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, { txId: 'tx-null-lock', state: 'recycled' });
+    let authoriseCalls = 0;
+    const ctx = recoveryContext(base, home, {
+      authorize: async (p, action) => {
+        if (action !== 'replace') return;
+        authoriseCalls += 1;
+        if (authoriseCalls === 2) await writeFile(tx.lockPath, 'null');
+      },
+    });
+    const warnings = captureWarnings();
+    try {
+      const reports = await recoverCommits(ctx);
+      assert.ok(
+        reports.some((r) => r.includes('已从可信备份还原')),
+        `恢复应报告成功：${JSON.stringify(reports)}`,
+      );
+      assert.equal(await readFile(tx.sourcePath, 'utf8'), 'original-v1');
+      assert.equal(fs.existsSync(tx.txDir), false, '恢复成功应收尾事务日志');
+      assert.equal(await readFile(tx.lockPath, 'utf8'), 'null', '身份损坏的锁不得被删除');
+      assert.ok(
+        warnings.messages.some(
+          (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(tx.lockPath),
+        ),
+        `应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+      );
+    } finally {
+      warnings.restore();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('仅 token 相同的残缺锁：释放不删除并报告人工核查路径', async () => {
+  const { base, file, home, ctx, t } = await setup();
+  const lockPath = commitLockPath(home, file);
+  let partialLock;
+  ctx.onReplaceStage = async (stage) => {
+    if (stage !== 'prepared') return;
+    const { token } = JSON.parse(await readFile(lockPath, 'utf8'));
+    partialLock = JSON.stringify({ token });
+    await writeFile(lockPath, partialLock);
+  };
+  const warnings = captureWarnings();
+  try {
+    await replace(ctx, t, true);
+    assert.equal(
+      await readFile(lockPath, 'utf8'),
+      partialLock,
+      '残缺身份即使 token 相同也不得删除',
+    );
+    assert.ok(
+      warnings.messages.some(
+        (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(lockPath),
+      ),
+      `应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+    );
+  } finally {
+    warnings.restore();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('释放异常不掩盖成功并报告人工核查路径', async () => {
+  for (const mode of ['guard-open', 'lock-unlink', 'guard-unlink']) {
+    const { base, file, home, ctx, t } = await setup();
+    const lockPath = commitLockPath(home, file);
+    const guardPath = `${lockPath}.guard`;
+    const resolvedLock = path.resolve(lockPath);
+    const resolvedGuard = path.resolve(guardPath);
+    let releasePhase = false;
+    ctx.onReplaceStage = async (stage) => {
+      if (stage === 'published') releasePhase = true;
+    };
+    const originalOpen = fsPromises.open;
+    const originalUnlink = fsPromises.unlink;
+    const openMock = mock.method(fsPromises, 'open', async (target, flags, ...rest) => {
+      if (
+        mode === 'guard-open' &&
+        releasePhase &&
+        path.resolve(String(target)) === resolvedGuard &&
+        flags === 'wx'
+      ) {
+        throw Object.assign(new Error('守卫不可写'), { code: 'EACCES' });
+      }
+      return originalOpen(target, flags, ...rest);
+    });
+    const unlinkMock = mock.method(fsPromises, 'unlink', async (target) => {
+      const resolved = path.resolve(String(target));
+      if (mode === 'lock-unlink' && resolved === resolvedLock) {
+        throw Object.assign(new Error('锁不可删'), { code: 'EACCES' });
+      }
+      if (mode === 'guard-unlink' && releasePhase && resolved === resolvedGuard) {
+        throw Object.assign(new Error('守卫不可删'), { code: 'EACCES' });
+      }
+      return originalUnlink(target);
+    });
+    syncBuiltinESMExports();
+    const warnings = captureWarnings();
+    try {
+      const delivered = await replace(ctx, t, true);
+      assert.equal(delivered.path, file, `${mode} 替换成功不得被释放异常掩盖`);
+      assert.equal(await readFile(file, 'utf8'), 'candidate-v2');
+      assert.equal(
+        fs.existsSync(lockPath),
+        mode !== 'guard-unlink',
+        `${mode} 锁归属 ${JSON.stringify(warnings.messages)}`,
+      );
+      assert.equal(
+        fs.existsSync(guardPath),
+        mode === 'guard-unlink',
+        `${mode} 守卫归属 ${JSON.stringify(warnings.messages)}`,
+      );
+      const relevantPath = mode === 'guard-unlink' ? guardPath : lockPath;
+      assert.ok(
+        warnings.messages.some(
+          (w) => w.includes('[officecli]') && w.includes('人工核查') && w.includes(relevantPath),
+        ),
+        `${mode} 应报告人工核查路径：${JSON.stringify(warnings.messages)}`,
+      );
+    } finally {
+      warnings.restore();
+      openMock.mock.restore();
+      unlinkMock.mock.restore();
+      syncBuiltinESMExports();
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('新建锁写入半截后 EIO：保留日志备份，后续不盲删半文件', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-lock-eio-'));
+  try {
+    const home = path.join(base, 'home');
+    const tx = await createRecoveryTx(base, home, { txId: 'tx-eio', state: 'recycled' });
+    const lockResolved = path.resolve(tx.lockPath);
+    const originalOpen = fsPromises.open;
+    let injected = false;
+    const openMock = mock.method(fsPromises, 'open', async (target, flags, ...rest) => {
+      if (!injected && path.resolve(String(target)) === lockResolved && flags === 'wx') {
+        injected = true;
+        const real = await originalOpen(target, flags, ...rest);
+        return {
+          writeFile: async () => {
+            await real.writeFile('{"pid":', 'utf8');
+            throw Object.assign(new Error('EIO'), { code: 'EIO' });
+          },
+          sync: () => real.sync(),
+          close: () => real.close(),
+        };
+      }
+      return originalOpen(target, flags, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      const reports = await recoverCommits(recoveryContext(base, home));
+      assert.equal(await readFile(tx.lockPath, 'utf8'), '{"pid":', '半截锁应保留');
+      assert.equal(fs.existsSync(tx.sourcePath), false, '写入锁失败时不得恢复源文件');
+      assert.ok(await access(tx.txDir).then(() => true), '应保留事务日志');
+      assert.ok(
+        await access(path.join(tx.txDir, 'journal.json')).then(() => true),
+        '应保留 journal.json',
+      );
+      assert.equal(await readFile(tx.backupPath, 'utf8'), 'original-v1', '应保留原件备份');
+      assert.equal(fs.existsSync(`${tx.lockPath}.guard`), false, '失败后不得残留守卫');
+      assert.ok(
+        reports.some(
+          (r) => r.includes('锁占用') && r.includes('人工核查') && r.includes(tx.lockPath),
+        ),
+        `应报告锁占用与人工核查路径：${JSON.stringify(reports)}`,
+      );
+      const later = await recoverCommits(recoveryContext(base, home));
+      assert.ok(
+        later.some((r) => r.includes('锁占用') && r.includes(tx.lockPath)),
+        `后续恢复不得接管半截锁：${JSON.stringify(later)}`,
+      );
+      assert.equal(await readFile(tx.lockPath, 'utf8'), '{"pid":', '后续不得盲删半截锁');
+      assert.equal(fs.existsSync(tx.sourcePath), false, '后续不得恢复源文件');
+      assert.ok(await access(tx.backupPath).then(() => true), '后续应保留备份');
+    } finally {
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });
 
