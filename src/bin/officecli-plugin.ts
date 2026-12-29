@@ -13,8 +13,8 @@ import { control, type ControlAction } from '../core/control.js';
 import type { PreviewToolPaths } from '../core/preview/pdf.js';
 import type { PreviewDeps, ProbeDeps } from '../core/preview/render.js';
 import { createRuntime, defaultDataHome, type Runtime } from '../core/runtime.js';
-import { createTasks, type Context } from '../core/tasks.js';
-import { serve } from '../mcp/server.js';
+import { createTasks } from '../core/tasks.js';
+import { serve, type ServeContext } from '../mcp/server.js';
 
 export const USAGE = `用法：
   dsh-officecli mcp [--allow-replace] [路径选项]
@@ -232,13 +232,12 @@ async function runMcp(cli: ParsedCli, env: NodeJS.ProcessEnv): Promise<number> {
   const runtime = withExplicitBinary(base, cli.paths.officecliPath);
   const tasks = createTasks();
   const sessionId = `mcp-${randomBytes(8).toString('hex')}`;
-  const ctx: Context = {
+  const ctx: ServeContext = {
     sessionId,
     cwd: process.cwd(),
     entry: 'mcp',
     home,
     runtime,
-    authorize: async () => {},
     approveReplace: async () => cli.allowReplace,
     allowReplace: cli.allowReplace,
     platform: process.platform,

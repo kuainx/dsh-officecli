@@ -7,7 +7,16 @@ import path from 'node:path';
 import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
 import { fail } from './errors.js';
 import { readLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
-import { resolveDocument, samePath, sha256File, type DocFormat, type Source } from './paths.js';
+import {
+  assertRealPath,
+  assertTaskPaths,
+  normalizeDocumentPath,
+  resolveDocument,
+  samePath,
+  sha256File,
+  type DocFormat,
+  type Source,
+} from './paths.js';
 import type { Binary, Runtime } from './runtime.js';
 
 export const WORKSPACE_PREFIX = 'dsh-';
@@ -86,7 +95,12 @@ export interface CloseOptions {
 export interface Tasks {
   open(ctx: Context, filePath: string, mode?: 'read' | 'edit'): Promise<Task>;
   list(sessionId: string): TaskView[];
-  use<T>(ctx: Context, id: string, write: boolean, fn: (task: Task) => Promise<T>): Promise<T>;
+  use<T>(
+    ctx: Context,
+    id: string,
+    write: boolean | 'cache',
+    fn: (task: Task) => Promise<T>,
+  ): Promise<T>;
   getTask(sessionId: string, id: string): Task | undefined;
   close(ctx: Context, id: string, options?: CloseOptions): Promise<CloseResult>;
   closeSession(ctx: Context): Promise<CloseResult[]>;
@@ -184,9 +198,10 @@ export function createTasks(): Tasks {
 
   async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
     const mode = validateMode(modeInput);
-    const doc = await resolveDocument(filePath, ctx.cwd);
-    await ctx.authorize(doc.path, 'read');
-    if (mode === 'edit') await ctx.authorize(doc.path, 'write');
+    const absPath = normalizeDocumentPath(filePath, ctx.cwd);
+    await ctx.authorize(absPath, 'read');
+    if (mode === 'edit') await ctx.authorize(absPath, 'write');
+    const doc = await resolveDocument(absPath, ctx.cwd);
     const binary = await ctx.runtime.resolve(ctx.entry, undefined);
     const map = sessionMap(ctx.sessionId);
     const taskId = newId(map);
@@ -261,6 +276,8 @@ export function createTasks(): Tasks {
       for (let attempt = 0; attempt < 8; attempt += 1) {
         const name = workspaceDirName(doc.name, taskId, at);
         const candidate = path.join(doc.dir, name);
+        await ctx.authorize(candidate, 'write');
+        await assertRealPath(doc.dir, '源文件父目录');
         try {
           await mkdir(candidate);
           workspace = candidate;
@@ -353,17 +370,22 @@ export function createTasks(): Tasks {
   async function use<T>(
     ctx: Context,
     id: string,
-    write: boolean,
+    write: boolean | 'cache',
     fn: (task: Task) => Promise<T>,
   ): Promise<T> {
     const task = findTask(ctx, id);
     if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
-    if (write && task.mode !== 'edit') {
+    if (write === true && task.mode !== 'edit') {
       throw fail('tool-denied', '只读任务不允许写操作；请以 edit 模式重新打开文档');
     }
     const prev = queues.get(task) ?? Promise.resolve();
     const run = prev.then(async () => {
-      if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
+      // 关闭前已入队的操作必须完成；关闭开始后的新请求已在入口拒绝。
+      if (task.closed) throw fail('task-closed', `任务 ${id} 已关闭`);
+      if (task.mode === 'edit' && task.workspaceDir) {
+        await ctx.authorize(task.workspaceDir, write ? 'write' : 'read');
+        await assertTaskPaths(task.workspaceDir, task.workFile);
+      }
       return fn(task);
     });
     queues.set(

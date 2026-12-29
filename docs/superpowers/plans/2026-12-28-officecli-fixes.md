@@ -58,8 +58,9 @@
 
 ### Task 6: 文件授权与关闭队列（8、13、15）
 
-- [ ] `test/tasks.test.mjs`、`test/deliver.test.mjs`、`test/dsh.test.mjs`、`test/mcp.test.mjs`：拒绝授权时不读内容、不建目录、不自动恢复；关闭前排队项完成、新项拒绝。
-- [ ] 核实宿主权限接口并在 `src/index.ts`、`src/bin/officecli-plugin.ts` 接入可信边界；`src/core/paths.ts`、`src/core/tasks.ts`、`src/core/deliver.ts`、`src/core/replace.ts` 先授权、核实真实父路径，再操作；关闭等待已接收队列。复验并提交。
+- [x] `test/tasks.test.mjs`、`test/deliver.test.mjs`、`test/dsh.test.mjs`、`test/mcp.test.mjs`：拒绝授权时不读内容、不建目录、不自动恢复；关闭前排队项完成、新项拒绝。
+- [x] 核实宿主权限接口并在 `src/index.ts`、`src/bin/officecli-plugin.ts` 接入可信边界；`src/core/paths.ts`、`src/core/tasks.ts`、`src/core/deliver.ts`、`src/core/replace.ts` 先授权、核实真实父路径，再操作；关闭等待已接收队列。复验并提交。
+- 复验：专项 64/64，独立 MCP 合成事务 3/3，沙箱内 225/231，获批在沙箱外重跑 `npm run check` 231/231。DSH 无会话授权时不自动恢复；独立 MCP 仅在明确启用替换且原件位于启动工作目录内时恢复。
 
 ### Task 7: 补齐验收（T23）
 

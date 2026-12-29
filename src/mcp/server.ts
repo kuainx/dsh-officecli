@@ -6,6 +6,7 @@
  * - 每个连接是一个独立会话：启动先恢复未完成替换事务，结束或 EOF 时关闭会话任务。
  * - 预览图片按页顺序返回 RFC 4648 base64 `image/png` 内容块。
  */
+import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -17,7 +18,8 @@ import {
   type CallToolResult,
   type ListToolsResult,
 } from '@modelcontextprotocol/sdk/types.js';
-import { OfficeCliError } from '../core/errors.js';
+import { OfficeCliError, fail } from '../core/errors.js';
+import { isWithinRoot } from '../core/paths.js';
 import { recoverCommits } from '../core/replace.js';
 import type { Context, Tasks } from '../core/tasks.js';
 import { createTools, type ToolDeps } from '../core/tools.js';
@@ -29,6 +31,11 @@ export interface ServeOptions extends ToolDeps {
   stdin?: Readable;
   stdout?: Writable;
 }
+
+export type ServeContext = Omit<Context, 'authorize' | 'allowReplace'> & {
+  authorize?: Context['authorize'];
+  allowReplace?: boolean;
+};
 
 function toolErrorText(err: unknown): string {
   if (err instanceof OfficeCliError) {
@@ -42,7 +49,11 @@ function maybeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export async function serve(ctx: Context, tasks: Tasks, options: ServeOptions = {}): Promise<void> {
+export async function serve(
+  ctx: ServeContext,
+  tasks: Tasks,
+  options: ServeOptions = {},
+): Promise<void> {
   const { stdin, stdout, ...toolDeps } = options;
   const input = stdin ?? process.stdin;
   const output = stdout ?? process.stdout;
@@ -50,13 +61,28 @@ export async function serve(ctx: Context, tasks: Tasks, options: ServeOptions = 
   const byName: ReadonlyMap<string, (typeof specs)[number]> = new Map(
     specs.map((spec) => [spec.name, spec]),
   );
+  const cwd = path.resolve(ctx.cwd);
+  const sourceAuthorize = ctx.authorize;
+  const safeCtx: Context = {
+    ...ctx,
+    cwd,
+    allowReplace: ctx.allowReplace === true,
+    authorize: async (filePath, action) => {
+      if (!isWithinRoot(filePath, cwd)) {
+        throw fail('permission-denied', `没有权限访问工作根外文件：${filePath}`);
+      }
+      await sourceAuthorize?.(filePath, action);
+    },
+  };
 
   // 启动即恢复上次未完成的原件替换事务；恢复报告只写 stderr，不污染协议 stdout。
-  try {
-    const reports = await recoverCommits(ctx);
-    for (const report of reports) process.stderr.write(`[officecli] ${report}\n`);
-  } catch (err) {
-    process.stderr.write(`[officecli] 启动恢复检查失败：${maybeError(err)}\n`);
+  if (safeCtx.allowReplace === true) {
+    try {
+      const reports = await recoverCommits(safeCtx);
+      for (const report of reports) process.stderr.write(`[officecli] ${report}\n`);
+    } catch (err) {
+      process.stderr.write(`[officecli] 启动恢复检查失败：${maybeError(err)}\n`);
+    }
   }
 
   const server = new Server(
@@ -105,7 +131,7 @@ export async function serve(ctx: Context, tasks: Tasks, options: ServeOptions = 
       }
       const args = request.params.arguments ?? {};
       try {
-        const result = await spec.execute(ctx, args);
+        const result = await spec.execute(safeCtx, args);
         const content: CallToolResult['content'] = [
           { type: 'text', text: JSON.stringify(result.data) },
         ];
@@ -139,6 +165,6 @@ export async function serve(ctx: Context, tasks: Tasks, options: ServeOptions = 
     } catch {
       // 关闭传输失败不阻止会话清理。
     }
-    await tasks.closeSession(ctx);
+    await tasks.closeSession(safeCtx);
   }
 }

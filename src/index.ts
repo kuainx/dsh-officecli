@@ -13,9 +13,10 @@ import z from '@deepseek-ai/schemastery';
 import { dshHome, getService, plainConfig } from '@hyzyn/dsh-kit';
 import type { PreviewToolPaths } from './core/preview/pdf.js';
 import type { PreviewDeps, ProbeDeps } from './core/preview/render.js';
+import { fail } from './core/errors.js';
 import { recoverCommits } from './core/replace.js';
 import { createRuntime, type Runtime } from './core/runtime.js';
-import { sha256File } from './core/paths.js';
+import { assertRealPath, isWithinRoot, sha256File } from './core/paths.js';
 import { createTasks, type Context as CallContext, type Tasks } from './core/tasks.js';
 import { createTools, type ToolSpec } from './core/tools.js';
 import { registerControl, type ControlOptions } from './dsh/control.js';
@@ -225,10 +226,21 @@ function sessionIdOf(agentValue: unknown): string | undefined {
   return typeof agentValue.id === 'string' && agentValue.id !== '' ? agentValue.id : undefined;
 }
 
-function cwdOf(agentValue: unknown): string {
+function cwdOf(agentValue: unknown, host?: HostContext): string {
   if (isRecord(agentValue)) {
     const session = agentValue.session;
     if (isRecord(session)) {
+      const workingDirectory =
+        hostService(agentCtxOf(agentValue), 'workingDirectory') ??
+        (host !== undefined ? hostService(host, 'workingDirectory') : undefined);
+      if (isRecord(workingDirectory) && typeof workingDirectory.get === 'function') {
+        try {
+          const current = (workingDirectory.get as (session: unknown) => unknown)(session);
+          if (typeof current === 'string' && current.trim() !== '') return current;
+        } catch {
+          // 回退会话头目录
+        }
+      }
       const header = session.header;
       if (isRecord(header) && typeof header.cwd === 'string' && header.cwd !== '')
         return header.cwd;
@@ -241,6 +253,64 @@ function agentCtxOf(agentValue: unknown): unknown {
   if (!isRecord(agentValue)) return undefined;
   const scoped = agentValue.ctx;
   return isObjectLike(scoped) ? scoped : undefined;
+}
+
+function agentAuthorizeOf(host: HostContext, agentValue: unknown): CallContext['authorize'] {
+  return async (filePath, action) => {
+    function deny(reason: string): never {
+      const label = action === 'read' ? '读取' : action === 'replace' ? '替换' : '写入';
+      throw fail('permission-denied', `${reason}，拒绝${label}文件：${filePath}`);
+    }
+    const sandboxPolicy =
+      hostService(agentCtxOf(agentValue), 'sandboxPolicy') ?? hostService(host, 'sandboxPolicy');
+    if (!isRecord(sandboxPolicy) || typeof sandboxPolicy.resolve !== 'function') {
+      deny('没有可用的沙箱策略');
+    }
+    const session =
+      isRecord(agentValue) && isRecord(agentValue.session) ? agentValue.session : undefined;
+    if (session === undefined) {
+      deny('会话缺少标识');
+    }
+    let policy: unknown;
+    try {
+      policy = await (sandboxPolicy.resolve as (request: { session: unknown }) => unknown)({
+        session,
+      });
+    } catch (err) {
+      deny(`无法解析沙箱策略${err instanceof Error ? `：${err.message}` : ''}`);
+    }
+    if (!isRecord(policy)) deny('沙箱策略无效');
+    const mode = policy.mode;
+    if (mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'danger-full-access') {
+      deny(`未知的沙箱模式“${String(mode)}”`);
+    }
+    if (action === 'read') return;
+    if (mode === 'danger-full-access') return;
+    if (mode === 'read-only') deny('当前为 read-only 模式');
+    if (
+      policy.additionalWritableRoots !== undefined &&
+      !Array.isArray(policy.additionalWritableRoots)
+    )
+      deny('additionalWritableRoots 不合法');
+    const rawRoots = [
+      ...(typeof policy.workspaceRoot === 'string' ? [policy.workspaceRoot] : []),
+      ...(Array.isArray(policy.additionalWritableRoots) ? policy.additionalWritableRoots : []),
+    ];
+    const roots: string[] = [];
+    for (const root of rawRoots) {
+      if (
+        typeof root !== 'string' ||
+        root.trim() === '' ||
+        !path.isAbsolute(root) ||
+        root.includes('\0')
+      )
+        deny('工作根目录不合法');
+      roots.push(root);
+    }
+    if (roots.length === 0) deny('workspace-write 模式缺少工作根目录');
+    if (!roots.some((root) => isWithinRoot(filePath, root)))
+      deny('文件不在 workspace-write 可写根内');
+  };
 }
 
 function providerModelOf(agentValue: unknown): { provider?: string; model?: string } {
@@ -319,15 +389,13 @@ export function apply(
   const specs: ToolSpec[] = createTools(tasks, { preview });
   const approvals: ReplaceApprovals = createReplaceApprovals();
 
-  const baseAuthorize: CallContext['authorize'] = overrides.authorize ?? (async () => undefined);
-
-  const makeBaseContext = (sessionId: string, cwd: string): CallContext => ({
+  const makeBaseContext = (sessionId: string, cwd: string, agentValue?: unknown): CallContext => ({
     sessionId,
     cwd,
     entry: 'dsh',
     home,
     runtime,
-    authorize: baseAuthorize,
+    authorize: overrides.authorize ?? agentAuthorizeOf(host, agentValue),
     ...(platform !== undefined ? { platform } : {}),
     ...(overrides.now !== undefined ? { now: overrides.now } : {}),
     ...(overrides.makeExecutor !== undefined ? { makeExecutor: overrides.makeExecutor } : {}),
@@ -336,15 +404,19 @@ export function apply(
     ...(overrides.onReplaceStage !== undefined ? { onReplaceStage: overrides.onReplaceStage } : {}),
   });
 
-  // 启动恢复：扫描上次中断的替换事务日志，按 prepared/recycled/published 三阶段确定性收尾。
-  const recovery = recoverCommits(makeBaseContext('officecli-startup', process.cwd()));
-  void recovery
-    .then((reports) => {
-      for (const report of reports) log(`替换事务恢复：${report}`);
-    })
-    .catch((error: unknown) => {
-      log('启动恢复未完成替换事务检查', error);
-    });
+  // 启动恢复：会话启动前没有宿主沙箱授权，不得用 process.cwd 冒充授权；仅显式可信注入时才恢复。
+  if (overrides.authorize !== undefined) {
+    const recovery = recoverCommits(makeBaseContext('officecli-startup', process.cwd()));
+    void recovery
+      .then((reports) => {
+        for (const report of reports) log(`替换事务恢复：${report}`);
+      })
+      .catch((error: unknown) => {
+        log('启动恢复未完成替换事务检查', error);
+      });
+  } else {
+    log('尚无会话与写入授权，跳过启动替换事务恢复');
+  }
 
   async function interceptPreExecute(
     execValue: unknown,
@@ -364,6 +436,14 @@ export function apply(
     const task = tasks.getTask(sessionId, taskId);
     if (task === undefined || task.closed || task.closing || task.mode !== 'edit') {
       return await next();
+    }
+    const authorizer = overrides.authorize ?? agentAuthorizeOf(host, execAgent);
+    try {
+      await authorizer(task.source.path, 'replace');
+      await assertRealPath(task.source.path, '源文件');
+      await assertRealPath(task.workFile, '工作目录草稿');
+    } catch (error) {
+      return { kind: 'deny', reason: error instanceof Error ? error.message : String(error) };
     }
     let sourceHash: string;
     let candidateHash: string;
@@ -400,8 +480,8 @@ export function apply(
   const attached = new Map<object, { sessionId: string; disposeTools: () => void }>();
   const sessionUsers = new Map<string, number>();
 
-  async function closeSession(sessionId: string): Promise<void> {
-    const closeCtx = makeBaseContext(sessionId, process.cwd());
+  async function closeSession(sessionId: string, agentValue?: unknown): Promise<void> {
+    const closeCtx = makeBaseContext(sessionId, cwdOf(agentValue, host), agentValue);
     try {
       await tasks.closeSession(closeCtx);
     } catch (error) {
@@ -429,7 +509,7 @@ export function apply(
       };
       const port: AgentPort = {
         sessionId,
-        cwd: () => cwdOf(agentLike),
+        cwd: () => cwdOf(agentLike, host),
         register(definition) {
           const dispose = toolRegistry.register(definition);
           return typeof dispose === 'function' ? (dispose as () => void) : () => undefined;
@@ -462,7 +542,7 @@ export function apply(
         approvals,
         home,
         runtime,
-        authorize: baseAuthorize,
+        authorize: overrides.authorize ?? agentAuthorizeOf(host, agentLike),
         ...(platform !== undefined ? { platform } : {}),
         ...(overrides.now !== undefined ? { now: overrides.now } : {}),
         ...(overrides.makeExecutor !== undefined ? { makeExecutor: overrides.makeExecutor } : {}),
@@ -500,7 +580,7 @@ export function apply(
     }
     sessionUsers.delete(record.sessionId);
     approvals.clearSession(record.sessionId);
-    await closeSession(record.sessionId);
+    await closeSession(record.sessionId, agentValue);
   }
 
   const disposers: (() => void)[] = [];
@@ -540,7 +620,7 @@ export function apply(
     log('初始化 OfficeCLI 控制面失败', error);
   }
 
-  const shutdown = (): Promise<void> => {
+  const shutdown = async (): Promise<void> => {
     for (const dispose of disposers.splice(0)) {
       try {
         dispose();
@@ -548,20 +628,14 @@ export function apply(
         log('释放 OfficeCLI 监听器失败', error);
       }
     }
-    const records = [...attached.values()];
-    attached.clear();
-    for (const record of records) {
-      try {
-        record.disposeTools();
-      } catch (error) {
-        log('卸载时注销 OfficeCLI 工具失败', error);
-      }
-    }
-    const sessions = [...sessionUsers.keys()];
-    sessionUsers.clear();
+    await Promise.all(
+      [...attached.keys()].map((agentValue) =>
+        detachAgent(agentValue).catch((error: unknown) => {
+          log('卸载时释放 OfficeCLI 会话失败', error);
+        }),
+      ),
+    );
     approvals.clear();
-    if (sessions.length === 0) return Promise.resolve();
-    return Promise.all(sessions.map((sessionId) => closeSession(sessionId))).then(() => undefined);
   };
   host.effect?.(() => shutdown, 'officecli.lifecycle');
 }

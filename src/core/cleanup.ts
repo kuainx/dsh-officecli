@@ -6,7 +6,7 @@
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { readLedger, LEDGER_NAME, type Ledger } from './ledger.js';
-import { sha256File } from './paths.js';
+import { assertTaskPaths, sha256File } from './paths.js';
 import type { CloseOptions, CloseResult, Context, Task } from './tasks.js';
 
 const READ_TEMP_RE = /^dsh-officecli-read-[0-9a-f]{8}(?:-\d+)?$/;
@@ -283,6 +283,28 @@ export async function closeTask(
   if (!workspace)
     return { taskId: t.taskId, retained: true, reason: '编辑任务缺少工作目录', workspaceDir: null };
 
+  try {
+    await ctx.authorize(workspace, 'write');
+  } catch (err) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: `工作目录写授权拒绝，保留不清理：${err instanceof Error ? err.message : String(err)}`,
+      workspaceDir: workspace,
+    };
+  }
+
+  try {
+    await assertTaskPaths(workspace, t.workFile);
+  } catch (err) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: `工作目录真实路径或草稿复核失败，保留不清理：${err instanceof Error ? err.message : String(err)}`,
+      workspaceDir: workspace,
+    };
+  }
+
   let settings = { cleanupMode: 'auto' as 'off' | 'auto' | 'on' };
   try {
     settings = (await ctx.runtime.status()).settings;
@@ -325,6 +347,16 @@ export async function closeTask(
       taskId: t.taskId,
       retained: true,
       reason: '清理前复核发现工作目录被替换为链接/非目录',
+      workspaceDir: workspace,
+    };
+  }
+  try {
+    await assertTaskPaths(workspace, t.workFile);
+  } catch (err) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: `清理前工作目录真实路径或草稿复核失败，保留不清理：${err instanceof Error ? err.message : String(err)}`,
       workspaceDir: workspace,
     };
   }

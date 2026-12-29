@@ -2,7 +2,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as plugin from '../lib/src/index.js';
@@ -98,8 +108,17 @@ async function setup(overrides = {}) {
       recycleCalls.push(p);
       await rm(p, { force: true });
     },
-    authorize: async () => {},
   };
+  const sandboxPolicy =
+    overrides.sandboxPolicy === undefined
+      ? {
+          resolve: ({ session }) => ({
+            mode: 'workspace-write',
+            workspaceRoot: session.header.cwd,
+          }),
+        }
+      : overrides.sandboxPolicy;
+  if (sandboxPolicy !== null) host.services.sandboxPolicy = sandboxPolicy;
   apply(host.ctx, overrides.config, deps);
   const agent = await host.createAgent({
     sessionId: overrides.sessionId ?? 'sess-1',
@@ -616,6 +635,155 @@ test('插件卸载释放监听器、工具注册与会话任务', async () => {
     assert.equal(h.agent.tools.definitions.size, 0);
     assert.equal(h.tasks.list('sess-1').length, 0);
   } finally {
+    await cleanup(h);
+  }
+});
+
+test('沙箱策略缺失时拒绝写入，不产生编辑任务', async () => {
+  const h = await setup({ sandboxPolicy: null });
+  try {
+    const opened = await h.host.runTool(h.agent, 'officecli_open', { path: h.pptx, mode: 'edit' });
+    assert.equal(opened.isError, true, opened.text);
+    assert.equal(h.tasks.list('sess-1').length, 0);
+    assert.equal(await readFile(h.pptx, 'utf8'), 'pptx-source-bytes');
+  } finally {
+    await cleanup(h);
+  }
+});
+
+test('read-only 策略拒绝编辑但允许读取', async () => {
+  const h = await setup({
+    sandboxPolicy: {
+      resolve: () => ({ mode: 'read-only' }),
+    },
+  });
+  try {
+    const edited = await h.host.runTool(h.agent, 'officecli_open', { path: h.pptx, mode: 'edit' });
+    assert.equal(edited.isError, true, edited.text);
+    assert.equal(h.tasks.list('sess-1').length, 0);
+    const read = await openTask(h, h.agent, h.pptx, 'read');
+    assert.ok(read.length > 0);
+  } finally {
+    await cleanup(h);
+  }
+});
+
+test('workspace-write 策略拒绝根外编辑、允许根内编辑', async () => {
+  const h = await setup();
+  try {
+    const outsideDir = path.join(h.root, 'elsewhere');
+    const outside = path.join(outsideDir, 'outside.pptx');
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(outside, 'pptx-source-bytes');
+    const denied = await h.host.runTool(h.agent, 'officecli_open', { path: outside, mode: 'edit' });
+    assert.equal(denied.isError, true, denied.text);
+    assert.equal(h.tasks.list('sess-1').length, 0);
+    const inside = await openTask(h, h.agent, h.pptx, 'edit');
+    assert.ok(inside.length > 0);
+    assert.equal(h.tasks.list('sess-1').length, 1);
+  } finally {
+    await cleanup(h);
+  }
+});
+
+test('沙箱策略实时生效：切换后下一次调用按新策略判定', async () => {
+  let mode = 'read-only';
+  const h = await setup({
+    sandboxPolicy: {
+      resolve: ({ session }) => ({ mode, workspaceRoot: session.header.cwd }),
+    },
+  });
+  try {
+    const denied = await h.host.runTool(h.agent, 'officecli_open', { path: h.pptx, mode: 'edit' });
+    assert.equal(denied.isError, true, denied.text);
+    mode = 'workspace-write';
+    const allowed = await openTask(h, h.agent, h.pptx, 'edit');
+    assert.ok(allowed.length > 0);
+    mode = 'read-only';
+    const deniedAgain = await h.host.runTool(h.agent, 'officecli_open', {
+      path: h.pptx,
+      mode: 'edit',
+    });
+    assert.equal(deniedAgain.isError, true, deniedAgain.text);
+    const deniedCheckpoint = await h.host.runTool(h.agent, 'officecli_checkpoint', {
+      task: allowed,
+    });
+    assert.equal(deniedCheckpoint.isError, true, deniedCheckpoint.text);
+  } finally {
+    await cleanup(h);
+  }
+});
+
+test('替换预审批：授权后复核源文件与草稿真实路径，重定向时拒绝且不弹审批', async () => {
+  const h = await setup();
+  let junction;
+  try {
+    const task = await openTask(h, h.agent, h.pptx, 'edit');
+    const opened = await h.host.runTool(h.agent, 'officecli_list', {});
+    const row = opened.value.tasks.find((item) => item.taskId === task);
+    const draftDir = path.join(row.workspaceDir, 'draft');
+    const movedDraft = path.join(row.workspaceDir, 'draft-moved');
+    const outDraft = path.join(h.root, 'outside-draft');
+    await mkdir(outDraft, { recursive: true });
+    await writeFile(path.join(outDraft, 'slides.pptx'), 'outside-draft-bytes');
+
+    let linked = true;
+    try {
+      await rename(draftDir, movedDraft);
+      await symlink(outDraft, draftDir, process.platform === 'win32' ? 'junction' : 'dir');
+      junction = draftDir;
+    } catch {
+      linked = false;
+    }
+    if (!linked) return;
+
+    const beforeRequests = h.host.approval.state.requests.length;
+    const denied = await h.host.runTool(h.agent, 'officecli_replace', { task, confirm: true });
+    assert.equal(denied.isError, true, denied.text);
+    assert.match(denied.text, /重定向|链接|联接|真实路径/);
+    assert.equal(
+      h.host.approval.state.requests.length,
+      beforeRequests,
+      '草稿路径重定向时不得弹审批',
+    );
+    assert.equal(h.recycleCalls.length, 0, '不得回收原件');
+    assert.equal(await readFile(h.pptx, 'utf8'), 'pptx-source-bytes');
+  } finally {
+    if (junction) await rmdir(junction).catch(() => undefined);
+    await cleanup(h);
+  }
+});
+
+test('替换预审批：源文件祖先换目录联接时拒绝且不弹审批', async () => {
+  const h = await setup();
+  let junction;
+  try {
+    const task = await openTask(h, h.agent, h.pptx, 'edit');
+    const outside = path.join(h.root, 'outside-src');
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, 'slides.pptx'), 'outside-source-bytes');
+    let linked = true;
+    try {
+      await rename(h.cwd, `${h.cwd}-moved`);
+      await symlink(outside, h.cwd, process.platform === 'win32' ? 'junction' : 'dir');
+      junction = h.cwd;
+    } catch {
+      linked = false;
+    }
+    if (!linked) return;
+
+    const beforeRequests = h.host.approval.state.requests.length;
+    const denied = await h.host.runTool(h.agent, 'officecli_replace', { task, confirm: true });
+    assert.equal(denied.isError, true, denied.text);
+    assert.match(denied.text, /重定向|链接|联接|真实路径/);
+    assert.equal(
+      h.host.approval.state.requests.length,
+      beforeRequests,
+      '源文件路径重定向时不得弹审批',
+    );
+    assert.equal(h.recycleCalls.length, 0, '不得回收原件');
+  } finally {
+    if (junction) await rmdir(junction).catch(() => undefined);
     await cleanup(h);
   }
 });

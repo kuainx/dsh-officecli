@@ -1,10 +1,24 @@
 // T05：会话任务隔离、只读临时副本、强制同级工作目录与串行访问测试。
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import fs from 'node:fs';
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createTasks, workspaceDirName } from '../lib/src/core/tasks.js';
+import { resolveDocument } from '../lib/src/core/paths.js';
 import { createFakeTaskContext, writeFakeDoc } from './fixtures/task.mjs';
 
 async function tempDir(prefix = 'dsh-tasks-test-') {
@@ -123,6 +137,168 @@ test('串行队列：同任务互斥、不同任务不阻塞；长中文与冲�
   }
 });
 
+test('权限拒绝先于路径探查与源读取：不得读源内容，编辑拒绝不创建工作目录', async () => {
+  const base = await tempDir();
+  try {
+    const file = await writeFakeDoc(base, '拒绝源.docx', 'secret-source');
+    const home = path.join(base, 'home');
+    const tasks = createTasks();
+    const missing = path.join(base, '不存在.docx');
+    const deny = (actions) =>
+      createFakeTaskContext({
+        sessionId: `denied-${actions.join('-')}`,
+        cwd: base,
+        home,
+        authorize: async (_p, action) => {
+          if (actions.includes(action))
+            throw Object.assign(new Error(`无 ${action} 权限`), { code: 'permission-denied' });
+        },
+      });
+
+    // 不存在路径也必须先拒绝权限，而不是先报 not-found
+    const denyAll = deny(['read', 'write']);
+    await assert.rejects(
+      tasks.open(denyAll, missing, 'read'),
+      (e) => e.code === 'permission-denied',
+      '只读拒绝必须优先于路径探查',
+    );
+    await assert.rejects(
+      tasks.open(denyAll, missing, 'edit'),
+      (e) => e.code === 'permission-denied',
+      '编辑写拒绝必须优先于路径探查',
+    );
+    assert.deepEqual(await readdir(base), ['拒绝源.docx'], '拒绝时不得留下工作目录');
+
+    // 已存在源文件：读拒绝与编辑写拒绝都不得读取源内容
+    const originalReadStream = fs.createReadStream;
+    let sourceReads = 0;
+    const readMock = mock.method(fs, 'createReadStream', (...args) => {
+      sourceReads += 1;
+      return originalReadStream(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const denyRead = deny(['read']);
+      await assert.rejects(
+        tasks.open(denyRead, file, 'read'),
+        (e) => e.code === 'permission-denied',
+      );
+      const denyWrite = deny(['write']);
+      await assert.rejects(
+        tasks.open(denyWrite, file, 'edit'),
+        (e) => e.code === 'permission-denied',
+      );
+      assert.equal(sourceReads, 0, '拒绝时不得读取源文件内容');
+      await resolveDocument(file, base);
+      assert.ok(sourceReads > 0, 'createReadStream 监视必须能捕获源内容读取');
+    } finally {
+      readMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await readdir(base), ['拒绝源.docx'], '编辑写拒绝不得创建工作目录');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('工作目录候选路径写授权拒绝：不得创建目录且保留权限错误', async () => {
+  const base = await tempDir();
+  try {
+    const file = await writeFakeDoc(base, '候选授权.docx', 'candidate-auth');
+    const tasks = createTasks();
+    const home = path.join(base, 'home');
+    const authorized = [];
+    const ctx = createFakeTaskContext({
+      sessionId: 'denied-workspace',
+      cwd: base,
+      home,
+      now: () => new Date('2026-12-26T10:20:30'),
+      authorize: async (p, action) => {
+        authorized.push({ path: p, action });
+        const isCandidate =
+          path.dirname(p) === base && path.basename(p).startsWith('dsh-候选授权.docx-');
+        if (action === 'write' && isCandidate)
+          throw Object.assign(new Error('无工作目录写权限'), { code: 'permission-denied' });
+      },
+    });
+
+    await assert.rejects(
+      tasks.open(ctx, file, 'edit'),
+      (e) => e.code === 'permission-denied' && /工作目录写权限/.test(e.message),
+      '候选目录写拒绝必须原样抛出，不得转成通用错误',
+    );
+    assert.equal(tasks.list('denied-workspace').length, 0);
+    assert.deepEqual(await readdir(base), ['候选授权.docx'], '拒绝后不得创建工作目录');
+    assert.ok(
+      authorized.some(
+        (c) =>
+          c.action === 'write' &&
+          path.dirname(c.path) === base &&
+          path.basename(c.path).startsWith('dsh-候选授权.docx-'),
+      ),
+      '应在创建前对实际工作目录候选路径请求写授权',
+    );
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('关闭前排队项完成，开始关闭后新项拒绝且队尾后清理', async () => {
+  const base = await tempDir();
+  try {
+    const file = await writeFakeDoc(base, '关闭队列.docx', 'close-queue');
+    const tasks = createTasks();
+    const ctx = createFakeTaskContext({ sessionId: 'sess-close-queue', cwd: base });
+    const task = await tasks.open(ctx, file, 'edit');
+    const order = [];
+    let releaseFirst = () => {};
+    let markStarted = () => {};
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const firstStarted = new Promise((resolve) => {
+      markStarted = resolve;
+    });
+
+    const p1 = tasks.use(ctx, task.taskId, false, async () => {
+      order.push('q1-start');
+      markStarted();
+      await firstGate;
+      const draft = await readFile(task.workFile, 'utf8');
+      assert.equal(draft, 'close-queue', '排队任务执行时草稿仍应存在');
+      order.push('q1-end');
+      return 1;
+    });
+    await firstStarted;
+    const p2 = tasks.use(ctx, task.taskId, false, async () => {
+      order.push('q2-start');
+      const draft = await readFile(task.workFile, 'utf8');
+      assert.equal(draft, 'close-queue', '队尾任务清理前仍应可读草稿');
+      order.push('q2-end');
+      return 2;
+    });
+
+    const closePromise = tasks.close(ctx, task.taskId, { discard: true });
+    await assert.rejects(
+      tasks.use(ctx, task.taskId, false, async () => {
+        order.push('late');
+        return 3;
+      }),
+      (e) => e.code === 'task-closed',
+      '开始关闭后新入队请求必须拒绝',
+    );
+    releaseFirst();
+
+    const [r1, r2, closeResult] = await Promise.all([p1, p2, closePromise]);
+    assert.deepEqual([r1, r2], [1, 2], '关闭前已接收的排队项都应完成');
+    assert.deepEqual(order, ['q1-start', 'q1-end', 'q2-start', 'q2-end']);
+    assert.equal(closeResult.retained, false, 'cleanupMode=auto 且 discard 时应清理工作目录');
+    await assert.rejects(access(task.workspaceDir), '工作目录应在队尾任务结束后才被清理');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 test('workspaceDirName 清理非法字符并限制 200 字节', () => {
   const at = new Date('2026-12-26T10:20:30');
   const name = workspaceDirName('a<b>:c"d/e\\f|g?h* .docx', 'deadbeef', at);
@@ -132,4 +308,133 @@ test('workspaceDirName 清理非法字符并限制 200 字节', () => {
   const long = workspaceDirName(`${'报告'.repeat(100)}.docx`, '0123abcd', at);
   assert.ok(Buffer.byteLength(long, 'utf8') <= 200);
   assert.ok(long.endsWith('.docx-261226-102030-0123abcd'));
+});
+
+test('关闭清理前重新请求工作目录写授权：拒绝则保留工作目录但仍关闭任务', async () => {
+  const base = await tempDir();
+  try {
+    const file = await writeFakeDoc(base, '关闭授权.docx', 'close-auth');
+    const tasks = createTasks();
+    const home = path.join(base, 'home');
+    let allowWrite = true;
+    const ctx = createFakeTaskContext({
+      sessionId: 'sess-close-auth',
+      cwd: base,
+      home,
+      authorize: async (_p, action) => {
+        if (!allowWrite && action === 'write')
+          throw Object.assign(new Error('关闭时无写权限'), { code: 'permission-denied' });
+      },
+    });
+
+    const task = await tasks.open(ctx, file, 'edit');
+    assert.ok(task.workspaceDir);
+    allowWrite = false;
+
+    const closeResult = await tasks.close(ctx, task.taskId, { discard: true });
+    assert.equal(closeResult.retained, true, '工作目录写授权拒绝时必须保留不清理');
+    assert.ok(
+      typeof closeResult.reason === 'string' && /权限|授权/.test(closeResult.reason),
+      '保留原因应说明写授权被拒绝',
+    );
+    assert.equal(tasks.list('sess-close-auth').length, 0, '任务本身仍应关闭移除');
+    await access(task.workspaceDir);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('编辑任务 use 复核草稿与真实路径；祖先换目录联接时禁止操作且关闭保留不误删', async () => {
+  const base = await tempDir();
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'dsh-tasks-outside-'));
+  let junction;
+  try {
+    const src = path.join(base, 'src');
+    await mkdir(src);
+    const file = await writeFakeDoc(src, '联接稿.docx', 'link-source');
+    const tasks = createTasks();
+    const ctx = createFakeTaskContext({
+      sessionId: 'sess-link',
+      cwd: base,
+      home: path.join(base, 'home'),
+    });
+    const task = await tasks.open(ctx, file, 'edit');
+    assert.ok(task.workspaceDir);
+
+    // 草稿被替换为目录：不是常规文件时必须拒绝且不执行回调。
+    await rm(task.workFile, { force: true });
+    await mkdir(task.workFile);
+    let called = 0;
+    await assert.rejects(
+      tasks.use(ctx, task.taskId, false, async () => {
+        called += 1;
+        return 'x';
+      }),
+      (e) => e.code === 'path-redirected',
+      '草稿不是常规文件时 use 必须拒绝',
+    );
+    await assert.rejects(
+      tasks.use(ctx, task.taskId, true, async () => {
+        called += 1;
+        return 'y';
+      }),
+      (e) => e.code === 'path-redirected',
+      '写操作同样不得绕过草稿复核',
+    );
+    assert.equal(called, 0, '复核失败不得执行回调');
+
+    // 恢复草稿为常规文件，再模拟祖先目录被换为目录联接。
+    await rm(task.workFile, { recursive: true, force: true });
+    await writeFile(task.workFile, 'link-source');
+    const wsName = path.basename(task.workspaceDir);
+    const outsideWs = path.join(outside, wsName);
+    await mkdir(path.join(outsideWs, 'draft'), { recursive: true });
+    await mkdir(path.join(outsideWs, 'checkpoints'), { recursive: true });
+    await mkdir(path.join(outsideWs, '.internal'), { recursive: true });
+    await writeFile(path.join(outsideWs, 'draft', '联接稿.docx'), 'outside-draft');
+    const ledgerText = await readFile(path.join(task.workspaceDir, '.officecli-task.json'), 'utf8');
+    await writeFile(path.join(outsideWs, '.officecli-task.json'), ledgerText);
+
+    let linked = true;
+    try {
+      await rename(src, path.join(base, 'src-moved'));
+      await symlink(outside, src, process.platform === 'win32' ? 'junction' : 'dir');
+      junction = src;
+    } catch {
+      linked = false;
+    }
+    if (!linked) return;
+
+    await assert.rejects(
+      tasks.use(ctx, task.taskId, false, async () => {
+        called += 1;
+        return 'read';
+      }),
+      (e) => e.code === 'path-redirected',
+      '祖先换为目录联接后只读操作也必须禁止',
+    );
+    await assert.rejects(
+      tasks.use(ctx, task.taskId, true, async () => {
+        called += 1;
+        return 'write';
+      }),
+      (e) => e.code === 'path-redirected',
+      '祖先换为目录联接后写操作也必须禁止',
+    );
+    assert.equal(called, 0, '重定向后不得执行回调');
+
+    const closed = await tasks.close(ctx, task.taskId, { discard: true });
+    assert.equal(closed.retained, true, '真实路径复核失败时关闭必须保留');
+    assert.match(closed.reason, /重定向|链接|联接|真实路径/);
+    assert.ok(await access(outsideWs).then(() => true), '不得误删经联接指向的目标目录');
+    assert.ok(
+      await access(path.join(base, 'src-moved', wsName)).then(() => true),
+      '原工作目录应保留',
+    );
+    assert.equal(tasks.list('sess-link').length, 0, '任务本身仍应关闭移除');
+  } finally {
+    if (junction) await rmdir(junction).catch(() => undefined);
+    await rm(outside, { recursive: true, force: true });
+    await rm(base, { recursive: true, force: true });
+  }
 });

@@ -485,6 +485,11 @@ export async function planExec(ctx: Context, t: Task, req: Req<'exec'>): Promise
   return [{ kind: isWrite ? 'cli-write' : 'cli-read', verb, args }];
 }
 
+/** 该 exec 请求是否要求工作目录写授权（最终白名单仍由 planExec 校验）。 */
+export function execNeedsWrite(req: Req<'exec'>): boolean {
+  return req.batchItems !== undefined || WRITE_VERBS.has(req.verb);
+}
+
 function genericToBatch(op: GenericDomOperation): BatchItem {
   const item: BatchItem = { command: op.op };
   if (op.path !== undefined) item.path = op.path;

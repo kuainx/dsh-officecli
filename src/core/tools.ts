@@ -11,6 +11,7 @@ import { checkpoint } from './checkpoint.js';
 import { fail } from './errors.js';
 import { deliver } from './deliver.js';
 import { edit, exec } from './edit.js';
+import { execNeedsWrite } from './policy.js';
 import { sha256File } from './paths.js';
 import {
   parseRequest,
@@ -235,7 +236,7 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
 
     preview: async (ctx, args) => {
       const req = parseRequest('preview', args);
-      return await tasks.use(ctx, req.task, false, async (task) => {
+      return await tasks.use(ctx, req.task, 'cache', async (task) => {
         let preference: PreviewBackend = 'auto';
         try {
           const status = await ctx.runtime.status();
@@ -259,7 +260,9 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
     exec: async (ctx, args) => {
       const req = parseRequest('exec', args);
       // 权限判定（模式、动词白名单、路径/标志）在 planExec 内先于任何 CLI 执行完成。
-      const result = await tasks.use(ctx, req.task, false, (task) => exec(ctx, task, req));
+      const result = await tasks.use(ctx, req.task, execNeedsWrite(req), (task) =>
+        exec(ctx, task, req),
+      );
       return { data: asJson(result) };
     },
 

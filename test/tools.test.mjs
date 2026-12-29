@@ -603,3 +603,89 @@ test('replace 必须由宿主放行并经审批，confirm 本身不是审批', a
     await cleanup(ok);
   }
 });
+
+test('收紧至只读后：普通 read 与纯读 exec 仍可用，写 exec/批处理与编辑任务预览被拒绝，只读临时任务不受破坏', async () => {
+  const h = await setup();
+  try {
+    const { byName, ctx } = h;
+    const editDocTask = (await byName.officecli_open.execute(ctx, { path: h.docx, mode: 'edit' }))
+      .data.taskId;
+    const editPptTask = (await byName.officecli_open.execute(ctx, { path: h.pptx, mode: 'edit' }))
+      .data.taskId;
+    const readTask = (await byName.officecli_open.execute(ctx, { path: h.docx, mode: 'read' })).data
+      .taskId;
+
+    const readOnlyCtx = {
+      ...ctx,
+      authorize: async (_p, action) => {
+        if (action === 'write' || action === 'replace')
+          throw Object.assign(new Error('当前为 read-only 模式'), { code: 'permission-denied' });
+      },
+    };
+
+    // 普通 read 与纯读 exec 在编辑任务上仍可用。
+    const outline = await byName.officecli_read.execute(readOnlyCtx, {
+      task: editDocTask,
+      scope: 'outline',
+    });
+    assert.equal(outline.data.scope, 'outline');
+    const pureExec = await byName.officecli_exec.execute(readOnlyCtx, {
+      task: editPptTask,
+      verb: 'get',
+      args: ['/slide[1]'],
+    });
+    assert.equal(pureExec.data.exitCode, 0);
+
+    const commandsBefore = h.state.commands.length;
+    const batchesBefore = h.state.batches.length;
+    await assert.rejects(
+      () =>
+        byName.officecli_exec.execute(readOnlyCtx, {
+          task: editPptTask,
+          verb: 'add',
+          args: ['/body/p[1]'],
+        }),
+      (e) => e.code === 'permission-denied',
+      '只读收紧后写 exec 必须拒绝',
+    );
+    await assert.rejects(
+      () =>
+        byName.officecli_exec.execute(readOnlyCtx, {
+          task: editPptTask,
+          verb: 'batch',
+          batchItems: [{ command: 'add', parent: '/body', type: 'p' }],
+        }),
+      (e) => e.code === 'permission-denied',
+      '只读收紧后批处理写入必须拒绝',
+    );
+    await assert.rejects(
+      () =>
+        byName.officecli_preview.execute(readOnlyCtx, {
+          task: editPptTask,
+          backend: 'html',
+          pages: '1',
+        }),
+      (e) => e.code === 'permission-denied',
+      '编辑任务写预览缓存不得漏过只读收紧',
+    );
+    assert.equal(h.state.commands.length, commandsBefore, '被拒绝的写操作不得触达 CLI');
+    assert.equal(h.state.batches.length, batchesBefore, '被拒绝的批处理不得触达 CLI');
+
+    // 只读临时任务在收紧后仍可读、可纯读 exec、可正常关闭清理。
+    const readOutline = await byName.officecli_read.execute(readOnlyCtx, {
+      task: readTask,
+      scope: 'outline',
+    });
+    assert.equal(readOutline.data.scope, 'outline');
+    const readExec = await byName.officecli_exec.execute(readOnlyCtx, {
+      task: readTask,
+      verb: 'get',
+      args: ['/body'],
+    });
+    assert.equal(readExec.data.exitCode, 0);
+    const closed = await byName.officecli_close.execute(readOnlyCtx, { task: readTask });
+    assert.equal(closed.data.retained, false, '只读临时任务应正常清理');
+  } finally {
+    await cleanup(h);
+  }
+});

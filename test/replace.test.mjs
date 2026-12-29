@@ -1,7 +1,17 @@
 // T08b：Windows 回收站替换事务、失败矩阵与三阶段崩溃恢复。
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, mkdir, readdir, access } from 'node:fs/promises';
+import {
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+  mkdir,
+  readdir,
+  access,
+  rename,
+  symlink,
+} from 'node:fs/promises';
 import fs from 'node:fs';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -795,6 +805,74 @@ test('生产回收调用传入已复核原件哈希，确证的本地回收成�
   }
 });
 
+test('恢复最后一次授权回调内重定向源父目录：不得经目录联接把备份写到链接外', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-authorise-link-'));
+  const outside = await mkdtemp(path.join(os.tmpdir(), 'dsh-recover-outside-'));
+  try {
+    const sourceDir = path.join(base, 'work');
+    await mkdir(sourceDir, { recursive: true });
+    const sourcePath = path.join(sourceDir, 'doc.docx');
+    const home = path.join(base, 'home');
+    const txDir = path.join(home, 'commits', 'tx-authorise-link');
+    await mkdir(txDir, { recursive: true });
+    const backupPath = path.join(txDir, 'backup.docx');
+    const candidatePath = path.join(txDir, 'candidate.docx');
+    const original = 'original-v1';
+    await writeFile(backupPath, original);
+    await writeFile(candidatePath, 'candidate-v2');
+    await writeFile(
+      path.join(txDir, 'journal.json'),
+      JSON.stringify({
+        txId: 'authorise-link',
+        sourcePath,
+        sourceHash: await sha256File(backupPath),
+        candidateHash: await sha256File(candidatePath),
+        backupPath,
+        candidatePath,
+        state: 'recycled',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+
+    let authoriseCalls = 0;
+    let redirected = false;
+    const ctx = createFakeTaskContext({
+      sessionId: 'r-authorise-link',
+      cwd: base,
+      home,
+      platform: 'win32',
+      authorize: async (p, action) => {
+        if (action !== 'replace') return;
+        authoriseCalls += 1;
+        if (authoriseCalls !== 2) return;
+        await rename(sourceDir, path.join(base, 'work-moved'));
+        await symlink(outside, sourceDir, process.platform === 'win32' ? 'junction' : 'dir');
+        redirected = true;
+      },
+      approveReplace: async () => true,
+      recycle: async () => {
+        throw new Error('恢复不应再调用回收站');
+      },
+    });
+
+    const reports = await recoverCommits(ctx);
+    assert.equal(redirected, true, '第二次授权回调应执行源父目录重定向');
+    assert.equal(authoriseCalls, 2, '恢复应在取锁前与写入前各授权一次');
+    assert.ok(
+      reports.some((r) => r.includes('冲突') && r.includes('重定向')),
+      `重定向应报告冲突并保留证据：${JSON.stringify(reports)}`,
+    );
+    await assert.rejects(access(path.join(outside, 'doc.docx')), '不得将备份写入链接外');
+    assert.equal(await readFile(backupPath, 'utf8'), original, '应保留可信备份');
+    assert.ok(await access(txDir).then(() => true), '应保留事务证据');
+    assert.ok(await access(path.join(base, 'work-moved')).then(() => true), '原父目录应保留');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
 function productionVolumeJson(file, overrides = {}) {
   const root = path.parse(file).root;
   return JSON.stringify({
@@ -1200,3 +1278,106 @@ test(
     }
   },
 );
+
+test('恢复时替换授权被拒：报告拒绝并保留事务，不取锁不读源', async () => {
+  const { base, file, home, ctx, t } = await setup({
+    recycle: async (p) => {
+      await rm(p);
+    },
+    onReplaceStage: async (s) => {
+      if (s === 'prepared') throw new Error('crash-prepared');
+    },
+  });
+  try {
+    await assert.rejects(replace(ctx, t, true), /crash-prepared/);
+
+    const sourceResolved = path.resolve(file);
+    const authoriseCalls = [];
+    const recoveryCtx = createFakeTaskContext({
+      sessionId: 'r-denied',
+      cwd: base,
+      home,
+      platform: 'win32',
+      authorize: async (p, action) => {
+        authoriseCalls.push({ path: p, action });
+        if (action === 'replace')
+          throw Object.assign(new Error('替换授权被拒绝'), { code: 'permission-denied' });
+      },
+      approveReplace: async () => true,
+      recycle: async () => {
+        throw new Error('恢复不应再调用回收站');
+      },
+    });
+    const sourceLstatCalls = [];
+    const lockOpenCalls = [];
+    const originalLstat = fsPromises.lstat;
+    const originalOpen = fsPromises.open;
+    const lstatMock = mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+      if (path.resolve(String(target)) === sourceResolved) sourceLstatCalls.push(String(target));
+      return originalLstat(target, ...rest);
+    });
+    const openMock = mock.method(fsPromises, 'open', async (target, ...rest) => {
+      if (/[\\/]commits[\\/]locks[\\/].*\.lock$/.test(String(target)))
+        lockOpenCalls.push(String(target));
+      return originalOpen(target, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      const reports = await recoverCommits(recoveryCtx);
+      assert.ok(
+        authoriseCalls.some((c) => c.action === 'replace'),
+        '恢复应先请求替换授权',
+      );
+      assert.ok(
+        reports.some((r) => r.includes('拒绝') || r.includes('授权')),
+        `授权被拒应报告拒绝：${JSON.stringify(reports)}`,
+      );
+      assert.equal(
+        reports.some((r) => r.includes('已取消')),
+        false,
+        '授权被拒不得自动清理或取消事务',
+      );
+      assert.deepEqual(sourceLstatCalls, [], '授权被拒不得读取源文件');
+      assert.deepEqual(lockOpenCalls, [], '授权被拒不得获取锁');
+      const txDirs = (await readdir(path.join(home, 'commits'))).filter((x) => x.startsWith('tx-'));
+      assert.equal(txDirs.length, 1, '授权被拒应保留事务证据');
+      const txDir = path.join(home, 'commits', txDirs[0]);
+      assert.equal(await readFile(path.join(txDir, 'backup.docx'), 'utf8'), 'original-v1');
+      const journal = JSON.parse(await readFile(path.join(txDir, 'journal.json'), 'utf8'));
+      assert.equal(journal.state, 'prepared');
+      assert.equal(await readFile(file, 'utf8'), 'original-v1');
+    } finally {
+      lstatMock.mock.restore();
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('直接替换先做替换授权：授权被拒不得调用审批回调（回调会读源）', async () => {
+  const { base, file, home, ctx, t, recycleCalls } = await setup({
+    authorize: async (p, action) => {
+      if (action === 'replace')
+        throw Object.assign(new Error('替换授权被拒绝'), { code: 'permission-denied' });
+    },
+  });
+  try {
+    let approveCalls = 0;
+    ctx.approveReplace = async () => {
+      approveCalls += 1;
+      return true;
+    };
+    await assert.rejects(replace(ctx, t, true), (e) => e.code === 'permission-denied');
+    assert.equal(approveCalls, 0, '替换授权被拒不得调用审批回调');
+    assert.equal(recycleCalls.length, 0);
+    assert.equal(await readFile(file, 'utf8'), 'original-v1');
+    const txDirs = (await readdir(path.join(home, 'commits')).catch(() => [])).filter((x) =>
+      x.startsWith('tx-'),
+    );
+    assert.deepEqual(txDirs, []);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});

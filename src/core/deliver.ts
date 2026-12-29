@@ -5,18 +5,11 @@ import path from 'node:path';
 import { fail } from './errors.js';
 import { writeLedgerAtomic, type Delivery } from './ledger.js';
 import { validateDraft } from './mutation.js';
-import { sha256File } from './paths.js';
+import { isWithinRoot, samePath, sha256File } from './paths.js';
 import { refreshLedger, type Context, type Task } from './tasks.js';
 import type { Req } from './requests.js';
 
 const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-
-function sameOrInside(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  if (rel === '') return true;
-  if (path.isAbsolute(rel) || rel.startsWith('..')) return false;
-  return true;
-}
 
 function validateFileName(name: string, format: string): void {
   if (typeof name !== 'string' || name.length === 0 || name.length > 200) {
@@ -59,26 +52,12 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
       throw fail('invalid-deliver-dir', 'dir 必须是非空字符串且不含 NUL');
     }
     targetDir = path.resolve(sourceDir, req.dir);
-    if (!sameOrInside(targetDir, sourceDir)) {
+    if (!isWithinRoot(targetDir, sourceDir)) {
       throw fail('deliver-outside', `只允许交付到源文件所在目录或其子目录：${req.dir}`);
     }
     const rel = path.relative(sourceDir, targetDir);
-    if (rel.split(/[\\/]+/).some((seg) => seg.startsWith('dsh-'))) {
+    if (rel.split(/[\\/]+/).some((seg) => /^dsh-/i.test(seg))) {
       throw fail('deliver-into-workspace', '禁止把交付文件写入任务工作目录（dsh-*）内');
-    }
-    await mkdir(targetDir, { recursive: true });
-  }
-
-  const realSourceDir = await realpath(sourceDir);
-  const realTargetDir = await realpath(targetDir);
-  if (!sameOrInside(realTargetDir, realSourceDir)) {
-    throw fail('deliver-outside', `目标目录经真实路径解析后越界：${targetDir}`);
-  }
-  // 工作目录本身绝不能作为交付目标（即使请求 dir 指向它）。
-  if (t.workspaceDir) {
-    const realWs = await realpath(t.workspaceDir).catch(() => t.workspaceDir as string);
-    if (sameOrInside(realTargetDir, realWs)) {
-      throw fail('deliver-into-workspace', '禁止把交付文件写入任务工作目录内');
     }
   }
 
@@ -90,6 +69,34 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
   for (let n = 1; n <= 99; n += 1) {
     const candidate = path.join(targetDir, n === 1 ? fileName : `${stem} (${n})${ext}`);
     await ctx.authorize(candidate, 'write');
+    if (n === 1) {
+      const dirs: string[] = [];
+      let dir = sourceDir;
+      for (const seg of path.relative(sourceDir, targetDir).split(path.sep).filter(Boolean)) {
+        dir = path.join(dir, seg);
+        dirs.push(dir);
+      }
+      for (const d of dirs) await ctx.authorize(d, 'write');
+      const realSourceDir = await realpath(sourceDir);
+      if (!samePath(realSourceDir, sourceDir)) {
+        throw fail('deliver-outside', `源目录真实路径与预期不符：${sourceDir}`);
+      }
+      for (const d of dirs) {
+        try {
+          await mkdir(d);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+        }
+        const realDir = await realpath(d);
+        if (!samePath(realDir, d)) {
+          throw fail('deliver-outside', `目录真实路径与预期不符：${d}`);
+        }
+      }
+    }
+    const realTargetDir = await realpath(targetDir);
+    if (!samePath(realTargetDir, targetDir)) {
+      throw fail('deliver-outside', `目标目录经真实路径解析后越界：${targetDir}`);
+    }
     try {
       await copyFile(t.workFile, candidate, fsConstants.COPYFILE_EXCL);
     } catch (err) {

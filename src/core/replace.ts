@@ -14,6 +14,7 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   unlink,
@@ -23,7 +24,7 @@ import path from 'node:path';
 import { fail } from './errors.js';
 import { writeLedgerAtomic, type Delivery } from './ledger.js';
 import { validateDraft } from './mutation.js';
-import { resolveDocument, sha256File } from './paths.js';
+import { resolveDocument, samePath, sha256File } from './paths.js';
 import { recycle as systemRecycle } from './recycle.js';
 import { refreshLedger, type Context, type Task } from './tasks.js';
 
@@ -221,6 +222,8 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     );
   }
   const sourcePath = t.source.path;
+  // 替换路径授权先于审批哈希与宿主审批回调，避免未授权时读取文档或弹审批。
+  await ctx.authorize(sourcePath, 'replace');
   // 审批前固定候选哈希：审批、校验、备份与发布必须针对同一份候选字节，
   // 不能在校验后重新选择候选（防止审批消费后换稿绕过审批）。
   const approvedCandidateHash = await sha256File(t.workFile);
@@ -232,7 +235,6 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
   }
   if (!approved) throw fail('approval-denied', '用户未批准替换原件，操作已取消');
 
-  await ctx.authorize(sourcePath, 'replace');
   const lock = await acquireLock(ctx, sourcePath);
   let txDir: string | undefined;
   let journalWritten = false;
@@ -399,6 +401,32 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
       reports.push(`可疑事务日志已保留：${txDir}（${problem ?? '格式无效'}）`);
       continue;
     }
+    // 授权先于取锁、内容读取与真实路径复核：授权回调内重定向父目录也会被随后的 realpath 拦住。
+    // 源文件可能已被回收而缺失，改核其父目录真实路径以拒绝符号链接/目录联接重定向。
+    const checkSource = async (
+      deniedDetail: string,
+    ): Promise<{ detail: string; isConflict: boolean } | null> => {
+      try {
+        await ctx.authorize(journal.sourcePath, 'replace');
+      } catch {
+        return { detail: deniedDetail, isConflict: false };
+      }
+      const sourceDir = path.dirname(journal.sourcePath);
+      try {
+        if (!samePath(await realpath(sourceDir), sourceDir))
+          return { detail: '源父目录经链接重定向', isConflict: true };
+      } catch {
+        return { detail: '无法确认源父目录真实路径', isConflict: false };
+      }
+      return null;
+    };
+    const sourceProblem = await checkSource('替换授权被拒绝');
+    if (sourceProblem) {
+      reports.push(
+        `事务 ${journal.txId} ${sourceProblem.isConflict ? '存在冲突已保留证据' : '未恢复'}（${sourceProblem.detail}）；备份：${journal.backupPath}`,
+      );
+      continue;
+    }
     let lock: LockHandle;
     try {
       lock = await acquireLock(ctx, journal.sourcePath);
@@ -429,10 +457,10 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
           conflict('备份缺失或被篡改，无法还原原件');
           return false;
         }
-        try {
-          await ctx.authorize(journal.sourcePath, 'replace');
-        } catch {
-          conflict('恢复授权被拒绝');
+        // 写入前仍先授权再复核源父目录真实路径：授权回调内重定向会被 realpath 拦住。
+        const restoreProblem = await checkSource('恢复授权被拒绝');
+        if (restoreProblem) {
+          conflict(restoreProblem.detail);
           return false;
         }
         const ok = await restoreBackupExclusive(

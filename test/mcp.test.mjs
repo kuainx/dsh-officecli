@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { serve } from '../lib/src/mcp/server.js';
@@ -99,7 +100,11 @@ async function setup(overrides = {}) {
     runtime: createFakeRuntime(),
     cli: makeCli(shots),
     platform: 'win32',
+    allowReplace: overrides.allowReplace,
   });
+  if (overrides.beforeServe) {
+    await overrides.beforeServe({ root, cwd, home: path.join(root, 'home'), tasks, ctx });
+  }
   const serving = serve(ctx, tasks, {
     preview: {
       env: {},
@@ -272,6 +277,83 @@ test('每连接独立会话，EOF 关闭时清理会话', async () => {
     input2.end();
     await serving2;
     assert.deepEqual(h.tasks.list('mcp-session-B'), []);
+  } finally {
+    await cleanup(h);
+  }
+});
+
+test('启动恢复默认禁用，仅 allowReplace=true 且原件在工作根内才恢复', async () => {
+  const checks = [];
+  for (const [allowReplace, inside] of [
+    [undefined, true],
+    [true, false],
+    [true, true],
+  ]) {
+    const h = await setup({
+      allowReplace,
+      beforeServe: async ({ cwd, home }) => {
+        const sourcePath = path.join(inside ? cwd : home, 'doc.docx');
+        const txDir = path.join(home, 'commits', 'tx-abc');
+        await mkdir(txDir, { recursive: true });
+        const backupPath = path.join(txDir, 'backup.docx');
+        const candidatePath = path.join(txDir, 'candidate.docx');
+        await writeFile(backupPath, 'old');
+        await writeFile(candidatePath, 'new');
+        const hash = (value) => createHash('sha256').update(value).digest('hex');
+        await writeFile(
+          path.join(txDir, 'journal.json'),
+          JSON.stringify({
+            txId: 'abc',
+            sourcePath,
+            backupPath,
+            candidatePath,
+            sourceHash: hash('old'),
+            candidateHash: hash('new'),
+            state: 'recycled',
+          }),
+        );
+      },
+    });
+    try {
+      await h.client.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      });
+      h.client.notify('notifications/initialized');
+      const sourcePath = path.join(inside ? h.cwd : h.ctx.home, 'doc.docx');
+      const backupPath = path.join(h.ctx.home, 'commits', 'tx-abc', 'backup.docx');
+      const saved = await readFile(sourcePath, 'utf8').catch((err) => err.code);
+      const backup = await readFile(backupPath, 'utf8').catch((err) => err.code);
+      checks.push([saved, backup]);
+    } finally {
+      await cleanup(h);
+    }
+  }
+  assert.deepEqual(checks, [
+    ['ENOENT', 'old'],
+    ['ENOENT', 'old'],
+    ['old', 'ENOENT'],
+  ]);
+});
+
+test('协议 open 拒绝工作根外的现存合成文档', async () => {
+  const h = await setup();
+  try {
+    const outside = path.join(h.root, 'outside.pptx');
+    await writeFile(outside, 'outside-bytes');
+    await h.client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    h.client.notify('notifications/initialized');
+    const opened = await h.client.request('tools/call', {
+      name: 'officecli_open',
+      arguments: { path: outside, mode: 'read' },
+    });
+    assert.equal(opened.result.isError, true);
+    assert.match(opened.result.content[0].text, /permission-denied/);
   } finally {
     await cleanup(h);
   }
