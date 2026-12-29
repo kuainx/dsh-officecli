@@ -10,7 +10,7 @@
 | 项目 | 实测值 / 说明 |
 | --- | --- |
 | 操作系统 | Windows，`win32/x64`，Git Bash |
-| Node / npm | `v22.23.4`（满足 `>=22.12.0`）；npm 随 Node 安装 |
+| Node / npm | 基线 `v22.23.4`（满足 `>=22.12.0`）；npm 随 Node 安装；T23 补充复测（§5.1）使用 Node `v24.22.1` |
 | Python | `Python 3.13.14`，含 `pywin32`（`win32com`） |
 | Microsoft Word | 本机 Word COM 可用；验收基线 `WINWORD.EXE` 进程列表为空，未触碰用户自行启动的 Word |
 | Poppler | `pdftoppm` 来自 TeX Live（`D:\texlive\2025\bin\windows\pdftoppm.exe`） |
@@ -27,7 +27,7 @@
 | 发布清单、构建、全部测试 | 通过 | `npm run check`：135 tests / 135 pass / 0 fail；`test/package.test.mjs` 2 项通过 |
 | 洁净检出 `npm ci` + `npm run check` + `npm pack` | 通过 | 隔离副本 `.scratch/t23/clean-final`；tarball 178,219 B，75 个文件，`assets/empty.docx` 与 `scripts/docx_preview.py` 在包内，无 `test/`、`docs/` |
 | 消费目录 `npm install --omit=peer` + `npm run smoke:stdio` | 通过 | 新增 101 包，无 `@deepseek-ai/*` / `@hyzyn/*`；stdin/stdout 握手、10 工具、两页 PNG、默认拒绝替换、退出码 0 |
-| 真实文档 `npm run smoke:office`（1.0.166 与 1.0.167） | 通过 | 合成 DOCX/PPTX/XLSX；24 条公式（21 无损 / 3 有损）、编辑回读、validate 0、缓存 4 文件、锁释放；双版本本批未观察到差异 |
+| 真实文档 `npm run smoke:office`（1.0.166 与 1.0.167） | 通过 | 合成 DOCX/PPTX/XLSX；24 条公式（21 无损 / 3 有损）、DOCX 公式编辑回读、PPTX/XLSX 编辑→交付→重开回读新值、validate 0、缓存、原件哈希不变、工作目录清理；双版本交付字节数有差异（§5.1） |
 | `python -m unittest discover -s test -p test_word_preview.py` | 通过 | 17 tests OK（0.936s），真实 Word COM 导出链路 |
 | Word COM 预览（pages 1,3-4 / grid / 显式后端） | 通过 | 4 页合成 DOCX；`word-com/native`，3 张 993×1404 页图；缓存复读 674ms；grid 1 张 676×980 |
 | HTML 预览（pages / grid） | 通过 | `html/approximate-html`，3 张 794×1123 页图；`totalPages=null` 附带原因；grid 676×982 |
@@ -72,6 +72,8 @@
 
 命令：`OFFICECLI_BIN=<1.0.166> OFFICECLI_ALT_BIN=<1.0.167> npm run smoke:office`（两版本分别完整执行并输出差异）。合成资产：DOCX（标题/段落样式/自定义样式/表格/批注/PNG 图片/22 条 LaTeX 公式 + 2 条原生复杂 OMML 公式）、PPTX（2 页、表格）、XLSX（单元格/公式/批注/图片）。
 
+以下表格保留 2026-12-26 首次真机记录（Word COM 可用、Node `v22.23.4`）；T23 补充后的 PPTX/XLSX 写入链复测见 §5.1。
+
 | 项目 | 1.0.166（基线） | 1.0.167（目标最新版） |
 | --- | --- | --- |
 | 环境 | `win32/x64`，Node `v22.23.4` | 同左 |
@@ -90,6 +92,23 @@
 
 - 块级公式用 `set_equation {latex}` 写回后，读回可能变为有损（试验样本观察到 `diff:/m:oMathParaPr/m:jc`，`omml` 仍可读）；行内公式 LaTeX 改写可保持无损。工具层默认按往返判定如实报告，不宣称无损。
 - 有损公式的 LaTeX 覆盖默认被拒（`lossy-overwrite`，提示可显式 `allowLossyOverwrite:true` 或改用 `omml`）；OMML 覆盖可成功。
+
+### 5.1 T23 补充复测：PPTX/XLSX 编辑→交付→重开回读（2026-12-29）
+
+- 命令：`OFFICECLI_BIN=<1.0.166> OFFICECLI_ALT_BIN=<1.0.167> OFFICECLI_PYTHON=<仓库>/.scratch/no-python.exe npm run smoke:office`（沙箱外执行，退出码 0）。
+- 环境：Windows x64，Node `v24.22.1`；为禁用 Word COM，显式将 `OFFICECLI_PYTHON` 指向不存在的 `.scratch/no-python.exe`；预览经 HTML 回退。
+- 共通：DOCX/PPTX/XLSX 校验错误 0；公式 24 条（21 无损 / 3 有损）；HTML 预览 794×1123 / 40,898 B / 缓存 2 文件；保留的只读 PPTX/XLSX 与 DOCX 覆盖全部通过。
+
+| 项目 | 1.0.166（基线） | 1.0.167（目标最新版） |
+| --- | --- | --- |
+| PPTX 写入链 | `officecli_edit` 写 `/slide[1]/shape[@id=2]` 为 `编辑后标题：冒烟` → 交付 `smoke-edited.pptx` 10,999 B，`sha256=de6be07d40d8…`，校验警告 0 → 关闭后重开交付件回读一致；原件哈希不变，工作目录已清理 | 交付 11,006 B，`sha256=05c7915eafcf…`，校验警告 0；其余同左 |
+| XLSX 写入链 | `officecli_edit` 写 `/Sheet1/B2` 为 `冒烟单元格B2` → 交付 `smoke-edited.xlsx` 7,201 B，`sha256=afb46d1d0311…`，校验警告 0 → 关闭后重开交付件回读一致；原件哈希不变，工作目录已清理 | 交付 7,204 B，`sha256=51327dd50622…`，校验警告 0；其余同左 |
+
+环境限制与附带修复：
+
+- 本轮显式禁用 Word COM，故不覆盖 Word COM 原生导出；`word-com` 记录保留于 §6.1/§6.2，未在本轮复验，不宣称本轮验证了 Word COM。
+- HTML 预览下截图子进程曾共享临时目录，导致 DOCX 关闭残留 `.internal/<GUID>.tmp`；本批修复 `src/core/cli.ts`：仅对 HTML 截图命令在 executor 临时目录下创建独占子目录并只传入本次 `TEMP/TMP`，命令结束（含失败/取消）后只清理该子目录，清理失败不覆盖原错误。单测 `npm run test:one -- test/cli.test.mjs` 16/16 通过，复测 DOCX 关闭清理通过。
+- 非 Windows 主机仍未验证。
 
 ## 6. 真实渲染与原件替换验收
 
@@ -210,7 +229,7 @@
 | --- | --- | --- |
 | §1–3 目标、隔离与分发 | T01、T19–T23 | 单包双入口：`package.test.mjs` + 洁净消费目录 `smoke:stdio` 通过；核心无宿主依赖；隔离副本/工作目录由单测与本记录 §4–6 佐证（§1–3：**通过**，真实 DSH 宿主见 §8） |
 | §4 安装与执行 | T01–T04、T22–T23 | 缺清单/坏哈希/魔数等单测通过；纯 HTTP 安装 1.0.166/1.0.167、回退、检查更新实测通过（§7）；打开文档不触发下载由 CLI 固定环境与测试覆盖；退出码 2 不重放由单元测试覆盖（真机离线打开见 §8 待测） |
-| §5 文件生命周期 | T05–T09、T21 | 只读临时副本清理、编辑工作目录与检查点/交付、原件哈希不变在 `smoke:office` 实测（§5）；`replace` 拒绝/回收/中断恢复真机实测（§6.3）；DSH 审批拒绝/允许实测通过（§8.1），回收站入站与替换后复读待补 |
+| §5 文件生命周期 | T05–T09、T21 | 只读临时副本清理、编辑工作目录与检查点/交付、原件哈希不变在 `smoke:office` 实测（§5）；PPTX/XLSX 编辑→交付→重开回读与原件哈希不变实测（§5.1）；`replace` 拒绝/回收/中断恢复真机实测（§6.3）；DSH 审批拒绝/允许实测通过（§8.1），回收站入站与替换后复读待补 |
 | §6.1–6.5 公式 | T10–T14、T23 | 24 条真实公式（22 LaTeX + 2 原生复杂 OMML）：21 无损、3 有损且原因正确；修改回读与防覆盖实测（§5）；双版本一致；块级 LaTeX 写回可能转有损已如实记录 |
 | §7 预览 | T15–T18、T20–T21 | Word COM 与 HTML 的 `pages`/`grid`、缓存命中、显式后端不冒充真实测（§6.2）；`range` 因上游不稳定未验证通过；LibreOffice 本机未安装未验证（§2、§6.2） |
 | §8–9 工具和卡片 | T06、T13–T15、T19–T23 | 10 项工具契约与 MCP 输出真实测（§4）；真实 DSH `desktop` profile 下工具级三轮实测通过（10 工具、读取/公式/编辑交付/视觉与纯文本投递，§8.1）；卡片渲染与 `/officecli` 命令的真实宿主交互仍待实测（单测通过） |
@@ -226,6 +245,7 @@
 6. **历史遗留（非 T23 引入）**：`npm run fmt:check` 仍有 20 个历史文件格式差异、`npm run lint` 有 27 个 warning（0 error）；`test/fixtures/word-math.docx` 含 2 个 `validate` schema 错误；`readDocxParaIds` 仅扫描主文档；devDependencies 声明的 SemVer 与当前安装版本存在漂移；`normalizeSource` 抛普通 `Error` 时 `control()` 归为 `control-failed`（HTTP 500）；`probe` 对 HTML 后端仅检查 `--version`；极早超时下 `docx_preview.py` 的 `cleanupRisk` 可能残留本次自建的唯一 WINWORD 进程；`pdftoppm` 来自 TeX Live 环境。
 7. **沙箱环境限制**：系统 `%TEMP%` 的 officecli 临时文件 ACL 拒绝需以 `TEMP/TMP` 覆盖绕过；批量删除超过 50 项的临时目录会被沙箱拦截，导致部分 HTML/`range` 失败任务遗留 ignored 临时目录（`.scratch/`、`test/.tmp/`），并非核心删除逻辑缺陷，但未在无该保护的宿主中回归验证。
 8. 本轮未执行任何 `git push` 或软件发布动作；三份设计/计划文档已随早期提交入库。
+9. **T23 补充复测的环境限制**：2026-12-29 的 `smoke:office` 复测显式禁用 Word COM（`OFFICECLI_PYTHON` 指向不存在文件），预览走 HTML 回退；Word COM 导出沿用 §6.1/§6.2 先前记录，本轮未复验；非 Windows 主机仍未验证。
 
 ## 11. 复核命令
 

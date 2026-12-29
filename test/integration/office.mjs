@@ -444,6 +444,115 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     return await spec.execute(ctx, args);
   }
 
+  // 原生格式（PPTX/XLSX）工具级验收：编辑→交付→关闭→重开交付件回读→清理，核对原件与交付哈希。
+  async function verifyNativeEdit(options) {
+    const { format, label, sourcePath, sourceHash, fileName, editPath, editProps, expectedText } =
+      options;
+    const opened = await call('officecli_open', { path: sourcePath, mode: 'edit' });
+    const editTask = opened.data.taskId;
+    check(opened.data.format === format, `${label} 编辑 open format 异常：${opened.data.format}`);
+    check(opened.data.mode === 'edit', `${label} 编辑 open mode 异常：${opened.data.mode}`);
+    check(opened.data.sourceSha256 === sourceHash, `${label} 编辑 open sourceSha256 不一致`);
+    const workspace = opened.data.workspaceDir;
+    check(
+      typeof workspace === 'string' && path.basename(workspace).startsWith('dsh-'),
+      `${label} 编辑任务未创建受管工作目录：${String(workspace)}`,
+    );
+    check(path.dirname(workspace) === workDir, `${label} 编辑工作目录未位于源文件同级`);
+
+    const edited = await call('officecli_edit', {
+      task: editTask,
+      operations: [{ op: 'set', path: editPath, props: editProps }],
+    });
+    check(edited.data.exitCode === 0, `${label} 编辑返回退出码 ${String(edited.data.exitCode)}`);
+
+    const delivered = (await call('officecli_deliver', { task: editTask, fileName })).data;
+    check(typeof delivered.path === 'string', `${label} 交付未返回路径`);
+    check(
+      path.dirname(delivered.path) === workDir,
+      `${label} 交付路径不在源目录：${delivered.path}`,
+    );
+    check(
+      delivered.size === (await stat(delivered.path)).size,
+      `${label} 交付大小与实际文件不一致`,
+    );
+    const deliveredHash = await sha256File(delivered.path);
+    check(delivered.sha256 === deliveredHash, `${label} 交付哈希与实际文件不一致`);
+    check(deliveredHash !== sourceHash, `${label} 编辑后交付文件哈希与原件相同，修改未生效`);
+    check(
+      Array.isArray(delivered.validationWarnings) && delivered.validationWarnings.length === 0,
+      `${label} 交付 validationWarnings 非空：${JSON.stringify(delivered.validationWarnings)}`,
+    );
+    check((await sha256File(sourcePath)) === sourceHash, `${label} 交付后原始源文件哈希发生变化`);
+    check(
+      !(await exists(path.join(workspace, '.internal', 'write-lock.json'))),
+      `${label} 交付后残留 write-lock.json`,
+    );
+    check(!(await exists(commitLockPath(ctx.home, sourcePath))), `${label} 交付后残留替换事务锁`);
+
+    const closed = await call('officecli_close', { task: editTask });
+    check(
+      closed.data.retained === false,
+      `${label} 编辑关闭未清理工作目录：${JSON.stringify(closed.data)}`,
+    );
+    check(!(await exists(workspace)), `${label} 编辑关闭后工作目录仍存在`);
+    check(
+      (await sha256File(sourcePath)) === sourceHash,
+      `${label} 编辑关闭后原始源文件哈希发生变化`,
+    );
+    check(
+      !(await exists(commitLockPath(ctx.home, sourcePath))),
+      `${label} 编辑关闭后残留替换事务锁`,
+    );
+
+    const readOpen = await call('officecli_open', { path: delivered.path, mode: 'read' });
+    const readTask = readOpen.data.taskId;
+    check(
+      readOpen.data.format === format,
+      `${label} 交付件重开 format 异常：${readOpen.data.format}`,
+    );
+    check(readOpen.data.mode === 'read', `${label} 交付件重开 mode 异常：${readOpen.data.mode}`);
+    check(
+      readOpen.data.sourceSha256 === delivered.sha256,
+      `${label} 交付件重开 sourceSha256 与交付哈希不一致`,
+    );
+    check(readOpen.data.workspaceDir === null, `${label} 交付件只读重开不应创建工作目录`);
+    const readback = await call('officecli_read', {
+      task: readTask,
+      scope: 'node',
+      path: editPath,
+    });
+    const result = readback.data.node?.results?.[0];
+    check(
+      result?.text === expectedText,
+      `${label} 交付件回读未包含写入的新值：实际 ${JSON.stringify(result?.text)}`,
+    );
+    const reclosed = await call('officecli_close', { task: readTask });
+    check(
+      reclosed.data.retained === false,
+      `${label} 交付件只读关闭异常：${JSON.stringify(reclosed.data)}`,
+    );
+    check((await sha256File(delivered.path)) === delivered.sha256, `${label} 交付件读取后哈希变化`);
+    check(
+      (await sha256File(sourcePath)) === sourceHash,
+      `${label} 重开回读后原始源文件哈希发生变化`,
+    );
+
+    return {
+      path: editPath,
+      delivered: {
+        fileName: path.basename(delivered.path),
+        bytes: delivered.size,
+        sha256: delivered.sha256,
+        validationWarnings: delivered.validationWarnings.length,
+        readback: result?.text,
+      },
+      sourceUnchanged: true,
+      locksReleased: true,
+      workspaceCleaned: true,
+    };
+  }
+
   const summary = {
     label,
     binPath: binary.path,
@@ -866,12 +975,26 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     );
     check((await sha256File(pptxPath)) === pptxHash, 'PPTX 源文件哈希发生变化');
 
+    // 编辑 → 交付 → 关闭 → 重开交付件回读 → 清理（原件哈希不变）。
+    const pptxEditedTitle = '编辑后标题：冒烟';
+    const pptxEdit = await verifyNativeEdit({
+      format: 'pptx',
+      label: 'PPTX',
+      sourcePath: pptxPath,
+      sourceHash: pptxHash,
+      fileName: 'smoke-edited.pptx',
+      editPath: '/slide[1]/shape[@id=2]',
+      editProps: { text: pptxEditedTitle },
+      expectedText: pptxEditedTitle,
+    });
+
     summary.pptx = {
       builtValidateErrors: pptxBuilt.validateErrors,
       slides: pptxOutline.data.outline.totalSlides,
       contentBlocks: pptxContent.data.blocks.length,
       validateErrors: pptxValidateErrors,
       sourceUnchanged: true,
+      edited: pptxEdit,
     };
 
     /* ------------------------------ XLSX ------------------------------ */
@@ -927,6 +1050,19 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     );
     check((await sha256File(xlsxPath)) === xlsxHash, 'XLSX 源文件哈希发生变化');
 
+    // 编辑 → 交付 → 关闭 → 重开交付件回读 → 清理（原件哈希不变）。
+    const xlsxEditedValue = '冒烟单元格B2';
+    const xlsxEdit = await verifyNativeEdit({
+      format: 'xlsx',
+      label: 'XLSX',
+      sourcePath: xlsxPath,
+      sourceHash: xlsxHash,
+      fileName: 'smoke-edited.xlsx',
+      editPath: '/Sheet1/B2',
+      editProps: { value: xlsxEditedValue },
+      expectedText: xlsxEditedValue,
+    });
+
     summary.xlsx = {
       builtValidateErrors: xlsxBuilt.validateErrors,
       cells: cellCount,
@@ -934,6 +1070,7 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
       pictures: 1,
       validateErrors: xlsxValidateErrors,
       sourceUnchanged: true,
+      edited: xlsxEdit,
     };
 
     return summary;
@@ -968,7 +1105,13 @@ function printSummary(result) {
     `PPTX: 幻灯片 ${pptx.slides}；content 块 ${pptx.contentBlocks}；validate 错误 ${pptx.validateErrors}；只读关闭已清理，原件哈希未变`,
   );
   out(
+    `  PPTX 编辑回读: ${pptx.edited.path} → "${pptx.edited.delivered.readback}"；交付 ${pptx.edited.delivered.fileName} ${pptx.edited.delivered.bytes}B sha256=${pptx.edited.delivered.sha256.slice(0, 12)}…（校验警告 ${pptx.edited.delivered.validationWarnings}）；关闭已清理，原件哈希未变`,
+  );
+  out(
     `XLSX: 单元格 ${xlsx.cells}；批注 ${xlsx.comments}；图片 ${xlsx.pictures}；validate 错误 ${xlsx.validateErrors}；只读关闭已清理，原件哈希未变`,
+  );
+  out(
+    `  XLSX 编辑回读: ${xlsx.edited.path} → "${xlsx.edited.delivered.readback}"；交付 ${xlsx.edited.delivered.fileName} ${xlsx.edited.delivered.bytes}B sha256=${xlsx.edited.delivered.sha256.slice(0, 12)}…（校验警告 ${xlsx.edited.delivered.validationWarnings}）；关闭已清理，原件哈希未变`,
   );
 }
 

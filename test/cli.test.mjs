@@ -326,6 +326,55 @@ test('仅 view screenshot --render html 走专属进程树隔离并完整携带�
   }
 });
 
+test('HTML 截图派生临时文件隔离到独占子目录，结束后清理且保留其他原有文件', async () => {
+  const dir = await tempDir();
+  try {
+    const keepPath = path.join(dir, 'keep.txt');
+    await writeFile(keepPath, '原有文件保持', 'utf8');
+    let shotTemp = '';
+    let derivedPath = '';
+    const fake = createFakeSpawn(async (call) => {
+      shotTemp = call.options.env.TEMP;
+      derivedPath = path.join(shotTemp, '.internal', 'html-shot.tmp');
+      await mkdir(path.dirname(derivedPath), { recursive: true });
+      await writeFile(derivedPath, '截图派生文件', 'utf8');
+      return { code: 0, stdout: ['{"success":true}'] };
+    });
+    const ex = new StatelessCliExecutor(binary, dir, { spawn: fake.spawn });
+    const result = await ex.runCommand('a.docx', 'view', ['screenshot', '--render', 'html']);
+    assert.equal(result.exitCode, 0);
+    assert.equal(fake.calls[0].options.env.TMP, shotTemp, 'TEMP 与 TMP 必须指向同一隔离目录');
+    assert.equal(
+      path.dirname(shotTemp),
+      path.resolve(dir),
+      'HTML 截图 TEMP 必须是 tempDir 下的独占子目录',
+    );
+    assert.equal(existsSync(derivedPath), false, '命令结束后必须清理截图派生临时文件');
+    assert.equal(existsSync(shotTemp), false, '命令结束后必须清理隔离目录');
+    assert.equal(await readFile(keepPath, 'utf8'), '原有文件保持');
+
+    let failTemp = '';
+    const failFake = createFakeSpawn(async (call) => {
+      failTemp = call.options.env.TEMP;
+      await writeFile(path.join(failTemp, 'derived.tmp'), 'x', 'utf8');
+      return { code: 1, stderr: ['boom\n'] };
+    });
+    const exFail = new StatelessCliExecutor(binary, dir, { spawn: failFake.spawn });
+    await assert.rejects(
+      exFail.runCommand('a.docx', 'view', ['screenshot', '--render', 'html']),
+      (err) => {
+        assert.equal(err.code, 'cli-exit');
+        return true;
+      },
+    );
+    assert.equal(existsSync(failTemp), false, '失败结束后也必须清理隔离目录');
+    assert.equal(existsSync(keepPath), true, '其他原有文件必须保留');
+    assert.equal(await readFile(keepPath, 'utf8'), '原有文件保持');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('Windows Job 边界建立失败时拒绝并解释', { skip: process.platform !== 'win32' }, async () => {
   const dir = await tempDir();
   try {

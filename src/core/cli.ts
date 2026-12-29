@@ -12,7 +12,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   HTML_ISOLATION_FAILURE_CODE,
@@ -210,8 +210,8 @@ export class StatelessCliExecutor {
     mkdirSync(this.tempDir, { recursive: true });
   }
 
-  private env(): NodeJS.ProcessEnv {
-    const temp = process.platform === 'win32' ? path.win32.normalize(this.tempDir) : this.tempDir;
+  private env(tempRoot = this.tempDir): NodeJS.ProcessEnv {
+    const temp = process.platform === 'win32' ? path.win32.normalize(tempRoot) : tempRoot;
     return {
       ...process.env,
       OFFICECLI_NO_AUTO_RESIDENT: '1',
@@ -222,12 +222,23 @@ export class StatelessCliExecutor {
     };
   }
 
-  private spawnCapture(
+  private async spawnCapture(
     argv: string[],
     signal: AbortSignal | undefined,
     isolate: boolean,
   ): Promise<RawOutput> {
-    return new Promise((resolve, reject) => {
+    let shotTemp: string | undefined;
+    if (isolate && !signal?.aborted) {
+      try {
+        shotTemp = await mkdtemp(path.join(this.tempDir, 'html-shot-'));
+      } catch (err) {
+        throw fail(
+          'cli-isolation-failed',
+          `无法创建 HTML 截图隔离临时目录：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    const run = new Promise<RawOutput>((resolve, reject) => {
       if (signal?.aborted) {
         reject(abortError('OfficeCLI 命令已取消'));
         return;
@@ -235,7 +246,7 @@ export class StatelessCliExecutor {
       const options: SpawnOptions = {
         shell: false,
         windowsHide: true,
-        env: this.env(),
+        env: this.env(shotTemp),
         stdio: ['ignore', 'pipe', 'pipe'],
       };
       let settled = false;
@@ -458,6 +469,11 @@ export class StatelessCliExecutor {
         }, this.timeoutMs);
       }
     });
+    try {
+      return await run;
+    } finally {
+      if (shotTemp) await rm(shotTemp, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   private parseOutput(output: RawOutput, jsonExpected: boolean): CliResult {

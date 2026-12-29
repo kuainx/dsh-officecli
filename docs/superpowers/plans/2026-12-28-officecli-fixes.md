@@ -64,5 +64,6 @@
 
 ### Task 7: 补齐验收（T23）
 
-- [ ] 先对 `test/integration/office.mjs` 增加 PPTX、XLSX 编辑后交付、重开、回读和原件哈希不变的断言，验证缺失写入时失败。
-- [ ] 通过插件真实工具执行合成样本写入，运行 `npm run smoke:office`；在 `docs/acceptance.md` 区分已实测与环境限制。总审查及验证后提交。
+- [x] `test/integration/office.mjs` 增加 PPTX、XLSX 编辑后交付、重开、回读和原件哈希不变的断言。1.0.166 分段实测两种格式漏写均因交付哈希未变化而失败。
+- [x] 通过插件真实工具执行合成样本写入，`npm run smoke:office` 在 1.0.166 和 1.0.167 均通过；实测数据及环境限制见 `docs/acceptance.md` §5.1。
+- 复验时发现 HTML 截图临时文件导致 DOCX 工作目录被保留。仅为本次截图创建并清理独占临时目录，保留未知文件保护。Windows、Node 24.22.1：沙箱内 226/232，获批外跑 232/232；Python 替身 26/26，严格 lint、格式检查及本地构建入口的 MCP 冒烟通过。本轮未复验真实 Word COM、回收站或非 Windows 平台。
