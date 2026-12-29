@@ -1,12 +1,30 @@
 // T09：关闭、保留与三道清理安全闸门测试。
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
+import fs from 'node:fs';
+import {
+  access,
+  cp,
+  link,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  symlink,
+  writeFile,
+  mkdir,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { createTasks } from '../lib/src/core/tasks.js';
+import { createTasks, refreshLedger } from '../lib/src/core/tasks.js';
 import { deliver } from '../lib/src/core/deliver.js';
 import { checkpoint } from '../lib/src/core/checkpoint.js';
+import { readLedger } from '../lib/src/core/ledger.js';
 import { createFakeTaskContext, writeFakeDoc, createFakeRuntime } from './fixtures/task.mjs';
 
 async function exists(p) {
@@ -30,6 +48,168 @@ async function setup(mode = 'auto', sessionId = 's') {
   const t = await tasks.open(ctx, file, 'edit');
   await writeFile(t.workFile, 'draft-v2');
   return { base, file, tasks, ctx, t, runtime };
+}
+
+function normalizePath(p) {
+  return process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+}
+
+function sameAbs(a, b) {
+  return normalizePath(a) === normalizePath(b);
+}
+
+function mockFsAccess() {
+  const entries = [
+    ...['realpath', 'lstat', 'stat', 'open', 'readFile'].map((name) => ({
+      name,
+      spy: mock.method(fs.promises, name),
+    })),
+    { name: 'createReadStream', spy: mock.method(fs, 'createReadStream') },
+  ];
+  syncBuiltinESMExports();
+  return {
+    probes(targets, names) {
+      const needles = new Set(targets.map(normalizePath));
+      const hits = [];
+      for (const e of entries) {
+        if (names && !names.includes(e.name)) continue;
+        for (const call of e.spy.mock.calls) {
+          const p = call.arguments[0];
+          if (typeof p === 'string' && needles.has(normalizePath(p))) hits.push(p);
+        }
+      }
+      return hits;
+    },
+    restore() {
+      for (const e of entries) e.spy.mock.restore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+function patchFs(method, impl) {
+  const orig = fs.promises[method];
+  const spy = mock.method(fs.promises, method, function (...args) {
+    return impl(orig, ...args);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+function patchCreateReadStream(impl) {
+  const orig = fs.createReadStream;
+  const spy = mock.method(fs, 'createReadStream', function (...args) {
+    return impl(orig, ...args);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+async function cleanupContainers(base) {
+  return (await readdir(base)).filter((name) => name.includes('.cleanup-'));
+}
+
+/**
+ * 统一安装隔离改名跟踪与交付读授权回调，避免各用例重复包装。
+ * onRename 返回 true 表示已自行处理；否则辅助器会执行原 rename 并记录隔离路径。
+ */
+function trackCleanup(
+  s,
+  { delivery, onWriteAuth, onReadAuth, onMoved, onSecondRead, onRename } = {},
+) {
+  let isolatedPath = null;
+  let readAuthCount = 0;
+  const restoreRename = patchFs('rename', async (orig, from, to) => {
+    if (onRename) {
+      const handled = await onRename(orig, from, to);
+      if (handled === true) return;
+    }
+    await orig(from, to);
+    if (sameAbs(from, s.t.workspaceDir)) {
+      isolatedPath = to;
+      if (onMoved) await onMoved(to, from);
+    }
+  });
+  const originalAuthorize = s.ctx.authorize;
+  s.ctx.authorize = async (p, action) => {
+    if (onWriteAuth) await onWriteAuth(p, action);
+    if (delivery && action === 'read' && sameAbs(p, delivery.path)) {
+      readAuthCount += 1;
+      if (onReadAuth) await onReadAuth(readAuthCount, p);
+      if (readAuthCount === 2 && onSecondRead) await onSecondRead(isolatedPath);
+      return;
+    }
+    return originalAuthorize(p, action);
+  };
+  return {
+    get isolatedPath() {
+      return isolatedPath;
+    },
+    get readAuthCount() {
+      return readAuthCount;
+    },
+    restore() {
+      restoreRename();
+      s.ctx.authorize = originalAuthorize;
+    },
+  };
+}
+
+async function shiftedRetention() {
+  const s = await setup('on');
+  await writeFile(s.t.workFile, 'draft-1');
+  const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+  const tr = trackCleanup(s, {
+    delivery: d,
+    onSecondRead: async (isolated) => {
+      if (!isolated) return;
+      await writeFile(path.join(isolated, '回调新增.txt'), 'keep');
+      await mkdir(s.t.workspaceDir);
+      await writeFile(path.join(s.t.workspaceDir, '后来者.txt'), 'keep');
+    },
+  });
+  return { s, d, tr };
+}
+
+async function lostIsolation() {
+  const s = await setup('on');
+  await writeFile(s.t.workFile, 'draft-1');
+  const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+  const first = path.join(s.base, 'first');
+  const tr = trackCleanup(s, {
+    delivery: d,
+    onSecondRead: async (isolated) => {
+      if (isolated) await rename(isolated, first);
+    },
+  });
+  return { s, d, tr, first };
+}
+
+async function captureLogs(fn, { warnThrows = false } = {}) {
+  const logs = [];
+  const out = [];
+  const originalWarn = console.warn;
+  const originalWrite = process.stdout.write;
+  console.warn = (...args) => {
+    if (warnThrows) throw new Error('日志写入失败');
+    logs.push(args.join(' '));
+  };
+  process.stdout.write = (chunk) => {
+    out.push(String(chunk));
+    return true;
+  };
+  try {
+    return { result: await fn(), logs, out };
+  } finally {
+    console.warn = originalWarn;
+    process.stdout.write = originalWrite;
+  }
 }
 
 test('旧交付不能授权删除新稿；未交付/交付丢失一律保留', async () => {
@@ -86,6 +266,10 @@ test('通过闸门后 auto/on 清理；keepWorkspace 仅 auto 尊重；off 总�
       const res = await tasks.close(ctx, t.taskId, { keepWorkspace: keep });
       assert.equal(res.retained, expectedRetained, `${mode} keep=${keep} → ${res.reason}`);
       assert.equal(await exists(t.workspaceDir), expectedRetained);
+      if (!expectedRetained) {
+        assert.equal(res.workspaceDir, t.workspaceDir);
+        assert.deepEqual(await cleanupContainers(base), [], '正常清理后不得残留隔离容器');
+      }
       assert.equal(tasks.list('s').length, 0);
     } finally {
       await rm(base, { recursive: true, force: true });
@@ -136,11 +320,13 @@ test('未知文件、内部未登记文件、污染台账、目录联接均保�
 
   // 目录联接（嵌套于 .internal 或根目录）
   s = await setup('on');
+  let linked = true;
   try {
     await deliver(s.ctx, s.t, { task: s.t.taskId });
     const outside = path.join(s.base, 'outside-target');
     await mkdir(outside);
-    let linked = true;
+    const sentinel = path.join(outside, 'sentinel.txt');
+    await writeFile(sentinel, 'keep');
     try {
       await symlink(
         outside,
@@ -154,8 +340,13 @@ test('未知文件、内部未登记文件、污染台账、目录联接均保�
       const res = await s.tasks.close(s.ctx, s.t.taskId);
       assert.equal(res.retained, true);
       assert.match(res.reason, /链接|联接/);
+      assert.equal(await readFile(sentinel, 'utf8'), 'keep', '目录联接外层哨兵不得被清理');
+      assert.equal(await exists(sentinel), true);
     }
   } finally {
+    if (linked) {
+      await rmdir(path.join(s.t.workspaceDir, '.internal', 'preview-cache')).catch(() => undefined);
+    }
     await rm(s.base, { recursive: true, force: true });
   }
 
@@ -214,6 +405,1119 @@ test('断线关闭不合成 discard；只读临时目录清理；会话间互不
       await rm(s2.base, { recursive: true, force: true });
     }
   } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('台账数组含非法元素一律 ledger-invalid；关闭保留目录并注销任务', async () => {
+  const cases = [
+    ['deliveries 含 null', (l) => l.deliveries.push(null)],
+    ['checkpoints 含 null', (l) => l.checkpoints.push(null)],
+    ['交付路径不是字符串', (l) => (l.deliveries[0].path = 42)],
+    ['交付路径不是绝对路径', (l) => (l.deliveries[0].path = 'relative.docx')],
+    ['交付哈希非法', (l) => (l.deliveries[0].sha256 = 'abc')],
+    ['交付哈希类型错误', (l) => (l.deliveries[0].sha256 = 123)],
+    ['交付大小不是非负安全整数', (l) => (l.deliveries[0].size = -1)],
+    ['检查点路径不是绝对路径', (l) => (l.checkpoints[0].path = 'checkpoints/cp.docx')],
+    ['检查点版本不是正整数', (l) => (l.checkpoints[0].version = 0)],
+    ['检查点版本类型错误', (l) => (l.checkpoints[0].version = '1')],
+  ];
+  for (const [name, mutate] of cases) {
+    const s = await setup('on');
+    try {
+      await checkpoint(s.t, { task: s.t.taskId, action: 'create' });
+      await deliver(s.ctx, s.t, { task: s.t.taskId });
+      const ledgerPath = path.join(s.t.workspaceDir, '.officecli-task.json');
+      const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'));
+      mutate(ledger);
+      await writeFile(ledgerPath, JSON.stringify(ledger));
+      await assert.rejects(
+        readLedger(s.t.workspaceDir),
+        (e) => e.code === 'ledger-invalid',
+        `${name}: readLedger 必须报 ledger-invalid`,
+      );
+      const res = await s.tasks.close(s.ctx, s.t.taskId);
+      assert.equal(res.retained, true, `${name}: ${res.reason}`);
+      assert.ok(await exists(s.t.workspaceDir), `${name}: 工作目录必须保留`);
+      assert.equal(s.tasks.list('s').length, 0, `${name}: 任务必须注销`);
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('合法台账（含空数组）可读；脏台账不被 refreshLedger 接受', async () => {
+  const s = await setup('auto');
+  try {
+    const ledgerPath = path.join(s.t.workspaceDir, '.officecli-task.json');
+    const original = JSON.parse(await readFile(ledgerPath, 'utf8'));
+    assert.deepEqual(original.checkpoints, []);
+    assert.deepEqual(original.deliveries, []);
+    const read = await readLedger(s.t.workspaceDir);
+    assert.equal(read.taskId, s.t.taskId);
+    assert.deepEqual(read.deliveries, []);
+
+    // 合法旧台账字段：仅保留必需字段与空数组。
+    const legacy = { ...original, checkpoints: [], deliveries: [] };
+    await writeFile(ledgerPath, JSON.stringify(legacy));
+    assert.equal((await readLedger(s.t.workspaceDir)).taskId, s.t.taskId);
+    assert.equal((await refreshLedger(s.t)).taskId, s.t.taskId);
+
+    const dirty = { ...legacy, deliveries: [null] };
+    await writeFile(ledgerPath, JSON.stringify(dirty));
+    await assert.rejects(refreshLedger(s.t), (e) => e.code === 'ledger-invalid');
+    assert.deepEqual(s.t.ledger.deliveries, [], 'refreshLedger 失败不得覆盖内存台账');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('交付件读取授权被拒：零探查、保留目录并注销任务（on）', async () => {
+  const s = await setup('on');
+  try {
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const denied = [];
+    s.ctx.authorize = async (p, action) => {
+      if (action === 'read' && sameAbs(p, d.path)) {
+        denied.push(p);
+        throw Object.assign(new Error('拒绝读取交付件'), { code: 'permission-denied' });
+      }
+    };
+    const tracker = mockFsAccess();
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tracker.restore();
+    }
+    assert.deepEqual(tracker.probes([d.path]), [], '拒读的候选交付件不得被任何文件系统调用探查');
+    assert.equal(denied.length, 1, '必须先请求交付件读取授权');
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(await exists(s.t.workspaceDir), '无有效证据时工作目录必须保留');
+    assert.equal(await readFile(s.t.workFile, 'utf8'), 'draft-v2');
+    assert.equal(s.tasks.list('s').length, 0, '任务必须注销');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('首份交付件拒读后继续检查，合法第二份可独立作证', async () => {
+  const s = await setup('on');
+  try {
+    const d1 = await deliver(s.ctx, s.t, { task: s.t.taskId, dir: 'out1' });
+    const d2 = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    assert.notEqual(d1.path, d2.path);
+    const denied = [];
+    s.ctx.authorize = async (p, action) => {
+      if (action === 'read' && sameAbs(p, d1.path)) {
+        denied.push(p);
+        throw Object.assign(new Error('拒绝第一份交付件'), { code: 'permission-denied' });
+      }
+    };
+    const tracker = mockFsAccess();
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tracker.restore();
+    }
+    assert.deepEqual(tracker.probes([d1.path]), [], '被拒的第一份候选零探查');
+    assert.equal(denied.length, 1);
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(await exists(s.t.workspaceDir), false);
+    assert.ok(await exists(d2.path), '第二份合法交付保持不变');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('授权回调内把候选父目录换成联接：不读取重定向目标，第二份合法交付通过', async () => {
+  const s = await setup('on');
+  const outDir = path.join(s.base, 'out1');
+  let junction = null;
+  try {
+    const d1 = await deliver(s.ctx, s.t, { task: s.t.taskId, dir: 'out1' });
+    const d2 = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const movedReal = path.join(s.base, 'out1-real');
+    const redirectedTarget = path.join(movedReal, path.basename(d1.path));
+    let swapped = false;
+    s.ctx.authorize = async (p, action) => {
+      if (action === 'read' && sameAbs(p, d1.path) && !swapped) {
+        await rename(outDir, movedReal);
+        junction = outDir;
+        await symlink(movedReal, outDir, process.platform === 'win32' ? 'junction' : 'dir');
+        const resolved = await realpath(d1.path);
+        assert.ok(sameAbs(resolved, redirectedTarget), '父目录联接必须已生效');
+        swapped = true;
+      }
+    };
+    const tracker = mockFsAccess();
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tracker.restore();
+    }
+    assert.equal(swapped, true, '授权回调必须被调用');
+    assert.deepEqual(
+      tracker.probes([redirectedTarget, d1.path], ['readFile', 'createReadStream']),
+      [],
+      '重定向目标不得发生内容读取',
+    );
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(await exists(s.t.workspaceDir), false);
+    assert.ok(await exists(redirectedTarget), '重定向目标文件保持不变');
+    assert.ok(await exists(d2.path));
+  } finally {
+    if (junction) await rmdir(junction).catch(() => undefined);
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('验交付后改稿：第三道闸门首次枚举时改稿则原地保留新稿', async () => {
+  for (const mode of ['auto', 'on']) {
+    const s = await setup(mode);
+    try {
+      await writeFile(s.t.workFile, 'draft-1');
+      const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+      let flipped = false;
+      const restoreReaddir = patchFs('readdir', async (orig, p, ...rest) => {
+        if (!flipped && sameAbs(p, s.t.workspaceDir)) {
+          flipped = true;
+          await writeFile(s.t.workFile, 'draft-2');
+        }
+        return orig(p, ...rest);
+      });
+      let res;
+      try {
+        res = await s.tasks.close(s.ctx, s.t.taskId);
+      } finally {
+        restoreReaddir();
+      }
+      assert.equal(flipped, true, '第三道闸门必须枚举工作目录');
+      assert.equal(res.retained, true, `${mode}: ${res.reason}`);
+      assert.equal(res.workspaceDir, s.t.workspaceDir);
+      assert.equal(await readFile(s.t.workFile, 'utf8'), 'draft-2');
+      assert.equal(await readFile(d.path, 'utf8'), 'draft-1', '交付仍是旧稿');
+      assert.ok(await exists(s.t.workspaceDir));
+      assert.equal(s.tasks.list('s').length, 0);
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('清理只删隔离对象：隔离后原路径重建的后来者保持不变', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      onMoved: async (_to, from) => {
+        await mkdir(from);
+        await writeFile(path.join(from, '后来者.txt'), 'later');
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先原子移入隔离目录，不能直接删除原路径');
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(
+      await readFile(path.join(s.t.workspaceDir, '后来者.txt'), 'utf8'),
+      'later',
+      '原路径后来者不得被删除',
+    );
+    assert.equal(await exists(tr.isolatedPath), false, '隔离对象应被清理');
+    assert.deepEqual(await cleanupContainers(s.base), [], '清理后不得残留隔离容器');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离改名失败：原地保留草稿并回报原路径', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    await deliver(s.ctx, s.t, { task: s.t.taskId });
+    let attempted = false;
+    const tr = trackCleanup(s, {
+      onRename: async (orig, from) => {
+        if (sameAbs(from, s.t.workspaceDir)) {
+          attempted = true;
+          throw Object.assign(new Error('隔离改名失败'), { code: 'EPERM' });
+        }
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.equal(attempted, true, '必须尝试隔离改名');
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, s.t.workspaceDir);
+    assert.equal(await readFile(s.t.workFile, 'utf8'), 'draft-1');
+    assert.ok(await exists(s.t.workspaceDir));
+    const leftovers = (await readdir(s.base)).filter(
+      (n) => n.startsWith('dsh-') && n !== path.basename(s.t.workspaceDir),
+    );
+    assert.deepEqual(leftovers, [], '隔离失败不得留下隔离容器');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后重新授权回调新增未知文件：不误删，可安全还原则还原原路径', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (isolated) await writeFile(path.join(isolated, '回调新增.txt'), 'unknown');
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2, '隔离后必须重新请求交付件读取授权');
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(await readFile(path.join(res.workspaceDir, '回调新增.txt'), 'utf8'), 'unknown');
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir, '可安全还原则还原原路径');
+      assert.equal(await exists(tr.isolatedPath), false, '还原后隔离对象消失');
+      assert.deepEqual(await cleanupContainers(s.base), [], '还原后不得留下隔离容器');
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath, '无法安全还原时报告隔离实际路径');
+    }
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后原路径被占：不覆盖后来者，报告实际保留路径且可读出新稿', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (isolated) {
+          await writeFile(path.join(isolated, 'draft', path.basename(s.t.workFile)), 'draft-2');
+          await mkdir(s.t.workspaceDir);
+          await writeFile(path.join(s.t.workspaceDir, '后来者.txt'), 'later');
+        }
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, tr.isolatedPath, '无法无覆盖还原时报告实际保留路径');
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-2',
+      '报告位置必须可读出新稿',
+    );
+    assert.equal(
+      await readFile(path.join(s.t.workspaceDir, '后来者.txt'), 'utf8'),
+      'later',
+      '原路径后来者保持不变',
+    );
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test(
+  '已打开写句柄的实测边界：Windows 改名 EPERM 时原地保留，改名不冻结内容',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const s = await setup('on');
+    const fh = await open(path.join(s.t.workspaceDir, 'draft', '文档.docx'), 'r+');
+    try {
+      await writeFile(s.t.workFile, 'draft-1');
+      await deliver(s.ctx, s.t, { task: s.t.taskId });
+      const res = await s.tasks.close(s.ctx, s.t.taskId);
+      assert.equal(res.retained, true, res.reason);
+      assert.equal(res.workspaceDir, s.t.workspaceDir);
+      await fh.writeFile('draft-via-handle');
+      assert.equal(await readFile(s.t.workFile, 'utf8'), 'draft-via-handle');
+      const leftovers = (await readdir(s.base)).filter(
+        (n) => n.startsWith('dsh-') && n !== path.basename(s.t.workspaceDir),
+      );
+      assert.deepEqual(leftovers, []);
+    } finally {
+      await fh.close().catch(() => undefined);
+      await rm(s.base, { recursive: true, force: true });
+    }
+  },
+);
+
+test('隔离后交付复核期间对象被移走且未放回：报告无法定位原件，不按路径还原或声称位置', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const movedAway = path.join(s.base, 'moved-away');
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (isolated) await rename(isolated, movedAway);
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, null, '无法定位原件时不得报告路径');
+    assert.match(res.reason, /人工/);
+    assert.ok(res.reason.includes(tr.isolatedPath), 'reason 必须给出最后已知路径');
+    assert.equal(
+      await readFile(path.join(movedAway, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    assert.equal(await exists(s.t.workspaceDir), false, '不得按原路径还原');
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后交付复核期间同路径被替换为同内容副本：不删后来者，无法定位原件', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const movedAway = path.join(s.base, 'moved-away');
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (!isolated) return;
+        await rename(isolated, movedAway);
+        await cp(movedAway, isolated, { recursive: true });
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, null, '无法定位原件时不得报告路径');
+    assert.match(res.reason, /人工/);
+    assert.ok(res.reason.includes(tr.isolatedPath), 'reason 必须给出最后已知路径');
+    assert.equal(
+      await readFile(path.join(tr.isolatedPath, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+      '后来者副本不得删除',
+    );
+    assert.equal(
+      await readFile(path.join(movedAway, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+      '被移走的原件不得删除',
+    );
+    assert.equal(await exists(s.t.workspaceDir), false, '不得按原路径还原');
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('交付读/隔离容器写授权回调换目录后通过或拒绝：均先核原件，不误报副本', async () => {
+  const stages = [
+    { stage: '交付读', allow: true },
+    { stage: '交付读', allow: false },
+    { stage: '隔离容器写', allow: true },
+    { stage: '隔离容器写', allow: false },
+  ];
+  for (const { stage, allow } of stages) {
+    const s = await setup('on');
+    try {
+      await writeFile(s.t.workFile, 'draft-1');
+      const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+      const first = path.join(s.base, 'first');
+      let swapped = false;
+      const swap = async () => {
+        if (swapped) return;
+        swapped = true;
+        await rename(s.t.workspaceDir, first);
+        await cp(first, s.t.workspaceDir, { recursive: true });
+      };
+      const tr = trackCleanup(s, {
+        delivery: d,
+        onReadAuth:
+          stage === '交付读'
+            ? async () => {
+                await swap();
+                if (!allow) throw new Error('denied');
+              }
+            : undefined,
+        onWriteAuth:
+          stage === '隔离容器写'
+            ? async (p, action) => {
+                if (action !== 'write' || sameAbs(p, s.t.workspaceDir)) return;
+                await swap();
+                if (!allow) throw new Error('denied');
+              }
+            : undefined,
+      });
+      let res;
+      try {
+        res = await s.tasks.close(s.ctx, s.t.taskId);
+      } finally {
+        tr.restore();
+      }
+      assert.equal(swapped, true, `${stage}/${allow}: 授权回调必须触发`);
+      assert.equal(res.retained, true, res.reason);
+      assert.equal(res.workspaceDir, null, '无法定位原件时不得报告路径');
+      assert.match(res.reason, /人工/);
+      assert.ok(res.reason.includes(s.t.workspaceDir), 'reason 必须给出最后已知路径');
+      const draft = path.join('draft', path.basename(s.t.workFile));
+      assert.equal(await readFile(path.join(s.t.workspaceDir, draft), 'utf8'), 'draft-1');
+      assert.equal(await readFile(path.join(first, draft), 'utf8'), 'draft-1');
+      assert.deepEqual(await cleanupContainers(s.base), [], '身份复核失败不得留下自建隔离容器');
+      assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+      assert.equal(s.tasks.list('s').length, 0);
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('隔离容器写授权以无真值或不可转字符串值拒绝：均按拒绝保留且零探查', async () => {
+  const cases = [
+    ['undefined', undefined],
+    ['null', null],
+    ['false', false],
+    ['0', 0],
+    ['空字符串', ''],
+    ['NaN', NaN],
+    ['无原型对象', Object.create(null)],
+    ['Error', new Error('denied')],
+  ];
+  for (const [label, deniedValue] of cases) {
+    const s = await setup('on');
+    try {
+      await writeFile(s.t.workFile, 'draft-1');
+      const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+      let candidate = null;
+      let denied = false;
+      const mockFs = mockFsAccess();
+      const tr = trackCleanup(s, {
+        delivery: d,
+        onWriteAuth: async (p, action) => {
+          if (action !== 'write' || sameAbs(p, s.t.workspaceDir)) return;
+          candidate = p;
+          denied = true;
+          throw deniedValue;
+        },
+      });
+      let res;
+      try {
+        res = await s.tasks.close(s.ctx, s.t.taskId);
+      } finally {
+        tr.restore();
+        mockFs.restore();
+      }
+      assert.equal(denied, true, `${label}: 必须触发隔离容器写授权`);
+      assert.ok(candidate, `${label}: 必须记录被拒候选路径`);
+      assert.deepEqual(mockFs.probes([candidate]), [], `${label}: 被拒路径不得被探查`);
+      assert.equal(await exists(candidate), false, `${label}: 不得创建隔离容器`);
+      assert.equal(await exists(s.t.workspaceDir), true, `${label}: 不得移动原目录`);
+      assert.equal(res.retained, true, `${label}: ${res.reason}`);
+      assert.equal(res.workspaceDir, s.t.workspaceDir, label);
+      assert.match(res.reason, /隔离路径写授权拒绝/);
+      assert.equal(await readFile(s.t.workFile, 'utf8'), 'draft-1', `${label}: 草稿字节不变`);
+      assert.deepEqual(await cleanupContainers(s.base), [], label);
+      assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+      assert.equal(s.tasks.list('s').length, 0, `${label}: 正常注销`);
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('隔离后交付复核期间篡改台账：保留目录与草稿并报告实际位置', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (!isolated) return;
+        await writeFile(path.join(isolated, '.officecli-task.json'), '{}');
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(await readFile(path.join(res.workspaceDir, '.officecli-task.json'), 'utf8'), '{}');
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir, '可安全还原则还原原路径');
+      assert.deepEqual(await cleanupContainers(s.base), [], '还原后不得残留隔离容器');
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath, '无法安全还原时报告隔离实际路径');
+    }
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后交付复核期间台账仍合法但移除交付凭据：不得删除', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (!isolated) return;
+        const ledgerPath = path.join(isolated, '.officecli-task.json');
+        const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'));
+        ledger.deliveries = [];
+        await writeFile(ledgerPath, JSON.stringify(ledger));
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.ok(tr.isolatedPath, '必须先隔离待删目录');
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    const retainedLedger = JSON.parse(
+      await readFile(path.join(res.workspaceDir, '.officecli-task.json'), 'utf8'),
+    );
+    assert.deepEqual(retainedLedger.deliveries, []);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir, '可安全还原则还原原路径');
+      assert.deepEqual(await cleanupContainers(s.base), [], '还原后不得残留隔离容器');
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath, '无法安全还原时报告隔离实际路径');
+    }
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离容器枚举期间改稿：最终草稿校验失败则保留新稿', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    let changed = false;
+    const restoreReaddir = patchFs('readdir', async (orig, p, ...rest) => {
+      const isolated = tr.isolatedPath;
+      if (isolated && !changed && sameAbs(p, path.dirname(isolated))) {
+        changed = true;
+        await writeFile(path.join(isolated, 'draft', path.basename(s.t.workFile)), 'draft-2');
+      }
+      return orig(p, ...rest);
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      restoreReaddir();
+      tr.restore();
+    }
+    assert.equal(changed, true, '必须枚举隔离容器后再复核草稿');
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-2',
+      '枚举期间写入的新稿不得删除',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir, '可安全还原则还原原路径');
+      assert.deepEqual(await cleanupContainers(s.base), [], '还原后不得残留隔离容器');
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath, '无法安全还原时报告隔离实际路径');
+    }
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离容器出现非本任务内容：不递归删容器，保留任务目录', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    let added = false;
+    const restoreReaddir = patchFs('readdir', async (orig, p, ...rest) => {
+      const isolated = tr.isolatedPath;
+      if (isolated && !added && sameAbs(p, path.dirname(isolated))) {
+        added = true;
+        await writeFile(path.join(path.dirname(isolated), '外来.txt'), 'keep');
+      }
+      return orig(p, ...rest);
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      restoreReaddir();
+      tr.restore();
+    }
+    assert.equal(added, true);
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir);
+      const containers = await cleanupContainers(s.base);
+      assert.equal(containers.length, 1, '含外来内容的隔离容器不得被删除');
+      assert.equal(await readFile(path.join(s.base, containers[0], '外来.txt'), 'utf8'), 'keep');
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath);
+      assert.equal(
+        await readFile(path.join(tr.isolatedPath, 'draft', path.basename(s.t.workFile)), 'utf8'),
+        'draft-1',
+      );
+    }
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('首次工作区写授权期间替换工作目录：不清理原件或同内容副本', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const first = path.join(s.base, 'first');
+    let swapped = false;
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onWriteAuth: async (p, action) => {
+        if (action !== 'write' || swapped || !sameAbs(p, s.t.workspaceDir)) return;
+        swapped = true;
+        await rename(s.t.workspaceDir, first);
+        await cp(first, s.t.workspaceDir, { recursive: true });
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.equal(swapped, true);
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, null, res.reason);
+    assert.match(res.reason, /人工/);
+    assert.ok(res.reason.includes(s.t.workspaceDir), res.reason);
+    const draft = path.join('draft', path.basename(s.t.workFile));
+    assert.equal(await readFile(path.join(first, draft), 'utf8'), 'draft-1');
+    assert.equal(await readFile(path.join(s.t.workspaceDir, draft), 'utf8'), 'draft-1');
+    assert.deepEqual(await cleanupContainers(s.base), []);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后最终一轮目录身份检查时改稿：最终哈希发现并保留新稿', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    let identityChecks = 0;
+    let changed = false;
+    const restoreLstat = patchFs('lstat', async (orig, p, ...rest) => {
+      if (tr.isolatedPath && sameAbs(p, tr.isolatedPath) && rest[0]?.bigint === true) {
+        identityChecks += 1;
+        if (identityChecks === 2 && !changed) {
+          changed = true;
+          await writeFile(
+            path.join(tr.isolatedPath, 'draft', path.basename(s.t.workFile)),
+            'draft-2',
+          );
+        }
+      }
+      return orig(p, ...rest);
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      restoreLstat();
+      tr.restore();
+    }
+    assert.equal(changed, true, '最终一轮目录身份检查必须实际触发');
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-2',
+    );
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir);
+      assert.deepEqual(await cleanupContainers(s.base), []);
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath);
+    }
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('最终哈希期间草稿被改写或隔离目录被同路径副本替换：同步元数据复核保留新稿', async () => {
+  for (const kind of ['edit', 'clone']) {
+    const s = await setup('on');
+    try {
+      await writeFile(s.t.workFile, 'draft-1');
+      const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+      const originalId = (await fs.promises.lstat(s.t.workspaceDir, { bigint: true })).ino;
+      const first = path.join(s.base, 'first');
+      const tr = trackCleanup(s, { delivery: d });
+      let changed = false;
+      const restoreStream = patchCreateReadStream((orig, p, ...rest) => {
+        const stream = orig(p, ...rest);
+        const isolatedDraft =
+          tr.isolatedPath && path.join(tr.isolatedPath, 'draft', path.basename(s.t.workFile));
+        if (isolatedDraft && sameAbs(p, isolatedDraft)) {
+          stream.prependOnceListener('close', () => {
+            if (changed) return;
+            changed = true;
+            if (kind === 'edit') {
+              fs.writeFileSync(p, 'draft-2');
+            } else {
+              fs.renameSync(tr.isolatedPath, first);
+              fs.cpSync(first, tr.isolatedPath, { recursive: true });
+            }
+          });
+        }
+        return stream;
+      });
+      let res;
+      try {
+        res = await s.tasks.close(s.ctx, s.t.taskId);
+      } finally {
+        restoreStream();
+        tr.restore();
+      }
+      const draftIn = (dir) => path.join(dir, 'draft', path.basename(s.t.workFile));
+      assert.equal(changed, true, `${kind}: 最终哈希读取必须实际触发`);
+      assert.equal(res.retained, true, res.reason);
+      if (kind === 'edit') {
+        assert.ok(res.workspaceDir, res.reason);
+        assert.match(res.reason, /元数据/, res.reason);
+        assert.equal(await readFile(draftIn(res.workspaceDir), 'utf8'), 'draft-2');
+        if (process.platform === 'win32') {
+          assert.equal(res.workspaceDir, s.t.workspaceDir);
+          assert.deepEqual(await cleanupContainers(s.base), []);
+        } else {
+          assert.equal(res.workspaceDir, tr.isolatedPath);
+        }
+      } else {
+        assert.equal(res.workspaceDir, null, res.reason);
+        assert.match(res.reason, /人工/);
+        assert.ok(res.reason.includes(tr.isolatedPath), res.reason);
+        assert.equal(await readFile(draftIn(first), 'utf8'), 'draft-1');
+        assert.equal(await readFile(draftIn(tr.isolatedPath), 'utf8'), 'draft-1');
+        assert.equal((await fs.promises.lstat(first, { bigint: true })).ino, originalId);
+        assert.notEqual(
+          (await fs.promises.lstat(tr.isolatedPath, { bigint: true })).ino,
+          originalId,
+        );
+      }
+      assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+      assert.equal(s.tasks.list('s').length, 0);
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  }
+});
+
+test('隔离成功后授权回调持句柄写入新稿：异常报告路径可读新字节', async () => {
+  const s = await setup('on');
+  let fh;
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onSecondRead: async (isolated) => {
+        if (!isolated) return;
+        fh = await open(path.join(isolated, 'draft', path.basename(s.t.workFile)), 'r+');
+        await fh.writeFile('draft-2');
+        await fh.sync();
+      },
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+      if (fh) await fh.close().catch(() => undefined);
+    }
+    assert.equal(tr.readAuthCount, 2);
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(res.workspaceDir);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-2',
+    );
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('草稿存在硬链接别名：拒绝清理并保留草稿与别名', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const alias = path.join(s.base, 'alias.docx');
+    await link(s.t.workFile, alias);
+    const tr = trackCleanup(s, { delivery: d });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      tr.restore();
+    }
+    assert.equal(res.retained, true, res.reason);
+    assert.match(res.reason, /硬链接/);
+    assert.ok(res.workspaceDir);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    assert.equal(await readFile(alias, 'utf8'), 'draft-1');
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    if (process.platform === 'win32') {
+      assert.equal(res.workspaceDir, s.t.workspaceDir);
+      assert.deepEqual(await cleanupContainers(s.base), []);
+    } else {
+      assert.equal(res.workspaceDir, tr.isolatedPath);
+      assert.equal((await cleanupContainers(s.base)).length, 1);
+    }
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离容器删除失败：不把容器误报为草稿目录', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    let failed = false;
+    const restoreRmdir = patchFs('rmdir', async (orig, p, ...rest) => {
+      if (tr.isolatedPath && sameAbs(p, path.dirname(tr.isolatedPath))) {
+        failed = true;
+        throw new Error('注入 rmdir 失败');
+      }
+      return orig(p, ...rest);
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      restoreRmdir();
+      tr.restore();
+    }
+    assert.equal(failed, true);
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(res.workspaceDir, null, res.reason);
+    assert.match(res.reason, /残留|未删除|人工/);
+    assert.ok(res.reason.includes(path.dirname(tr.isolatedPath)), res.reason);
+    assert.equal(await exists(tr.isolatedPath), false);
+    assert.equal(await exists(path.dirname(tr.isolatedPath)), true);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离容器清理后身份不明：不报告为已保留草稿目录', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    const displaced = path.join(s.base, 'displaced-container');
+    let tampered = false;
+    const restoreRm = patchFs('rm', async (orig, p, ...rest) => {
+      await orig(p, ...rest);
+      if (tr.isolatedPath && sameAbs(p, tr.isolatedPath) && !tampered) {
+        tampered = true;
+        const container = path.dirname(tr.isolatedPath);
+        await rename(container, displaced);
+        await mkdir(container);
+        await writeFile(path.join(container, '外来.txt'), 'keep');
+      }
+    });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      restoreRm();
+      tr.restore();
+    }
+    assert.equal(tampered, true);
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(res.workspaceDir, null, res.reason);
+    assert.match(res.reason, /不明|残留|人工/);
+    assert.ok(res.reason.includes(path.dirname(tr.isolatedPath)), res.reason);
+    assert.equal(
+      await readFile(path.join(path.dirname(tr.isolatedPath), '外来.txt'), 'utf8'),
+      'keep',
+    );
+    assert.equal(await exists(displaced), true);
+    assert.equal(await exists(tr.isolatedPath), false);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('断线关闭时草稿移位：单独告警实际位置且不污染 stdout', async () => {
+  const { s, tr } = await shiftedRetention();
+  try {
+    const { result, logs, out } = await captureLogs(() => s.tasks.closeSession(s.ctx));
+    assert.equal(result.length, 1);
+    const res = result[0];
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, tr.isolatedPath);
+    assert.equal(logs.length, 1, `logs=${JSON.stringify(logs)}`);
+    assert.ok(logs[0].includes(res.workspaceDir), logs[0]);
+    assert.deepEqual(out, []);
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    assert.equal(await readFile(path.join(s.t.workspaceDir, '后来者.txt'), 'utf8'), 'keep');
+  } finally {
+    tr.restore();
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('断线关闭时隔离目录被移走：告警最后已知隔离路径而非初始路径', async () => {
+  const { s, d, tr, first } = await lostIsolation();
+  try {
+    const { result, logs, out } = await captureLogs(() => s.tasks.closeSession(s.ctx));
+    const moved = tr.isolatedPath;
+    assert.equal(result.length, 1);
+    const res = result[0];
+    assert.equal(res.retained, true, res.reason);
+    assert.equal(res.workspaceDir, null, res.reason);
+    assert.ok(moved);
+    assert.equal(logs.length, 1, `logs=${JSON.stringify(logs)}`);
+    assert.ok(logs[0].includes(moved), logs[0]);
+    assert.deepEqual(out, []);
+    assert.equal(
+      await readFile(path.join(first, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-1',
+    );
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(s.tasks.list('s').length, 0);
+  } finally {
+    tr.restore();
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('普通保留草稿原位：closeSession 不产生告警', async () => {
+  const s = await setup('on');
+  try {
+    const { result, logs, out } = await captureLogs(() => s.tasks.closeSession(s.ctx));
+    assert.equal(result.length, 1);
+    assert.equal(result[0].retained, true, result[0].reason);
+    assert.equal(result[0].workspaceDir, s.t.workspaceDir);
+    assert.deepEqual(logs, []);
+    assert.deepEqual(out, []);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('告警输出失败不改变 closeSession 的返回结果', async () => {
+  const { s, tr } = await shiftedRetention();
+  try {
+    const { result, logs } = await captureLogs(() => s.tasks.closeSession(s.ctx), {
+      warnThrows: true,
+    });
+    assert.equal(result.length, 1);
+    assert.equal(result[0].retained, true, result[0].reason);
+    assert.equal(result[0].workspaceDir, tr.isolatedPath);
+    assert.deepEqual(logs, []);
+  } finally {
+    tr.restore();
     await rm(s.base, { recursive: true, force: true });
   }
 });

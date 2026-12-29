@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
+import { closeTask, dirIdentity, sameIdentity, type DirIdentity } from './cleanup.js';
 import { fail } from './errors.js';
 import { readLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
 import {
@@ -38,6 +39,8 @@ export interface Task {
   cli: TaskCli;
   workFile: string;
   workspaceDir: string | null;
+  workspaceIdentity: DirIdentity | null;
+  lastKnownLocation: string | null;
   internal: string;
   ledger: Ledger;
   draftHash: string;
@@ -255,6 +258,8 @@ export function createTasks(): Tasks {
           cli,
           workFile,
           workspaceDir: null,
+          workspaceIdentity: null,
+          lastKnownLocation: null,
           internal,
           ledger,
           draftHash: doc.sha256,
@@ -271,6 +276,7 @@ export function createTasks(): Tasks {
 
     // 编辑模式：必须在源文件同级独占创建工作目录，不降级到临时目录。
     let workspace: string | undefined;
+    let workspaceIdentity: DirIdentity | null = null;
     try {
       let lastErr: unknown;
       for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -280,7 +286,11 @@ export function createTasks(): Tasks {
         await assertRealPath(doc.dir, '源文件父目录');
         try {
           await mkdir(candidate);
+          const identity = await dirIdentity(candidate);
+          if (!identity)
+            throw fail('workspace-identity-failed', `无法证明新建工作目录身份：${candidate}`);
           workspace = candidate;
+          workspaceIdentity = identity;
           break;
         } catch (err) {
           const code = (err as NodeJS.ErrnoException)?.code;
@@ -335,6 +345,8 @@ export function createTasks(): Tasks {
         cli,
         workFile,
         workspaceDir: workspace,
+        workspaceIdentity,
+        lastKnownLocation: workspace,
         internal,
         ledger,
         draftHash: doc.sha256,
@@ -344,7 +356,9 @@ export function createTasks(): Tasks {
       map.set(taskId, task);
       return task;
     } catch (err) {
-      if (workspace) await rm(workspace, { recursive: true, force: true }).catch(() => undefined);
+      if (workspace && sameIdentity(await dirIdentity(workspace), workspaceIdentity)) {
+        await rm(workspace, { recursive: true, force: true }).catch(() => undefined);
+      }
       throw err;
     }
   }
@@ -413,7 +427,14 @@ export function createTasks(): Tasks {
     // 等待已排队操作结束；之后不再接受新操作。
     const tail = queues.get(task);
     if (tail) await tail;
-    const result = await (await import('./cleanup.js')).closeTask(ctx, task, options);
+    let result: CloseResult;
+    try {
+      result = await closeTask(ctx, task, options);
+    } catch (err) {
+      // 仅异常中断时解除 closing，让任务可重试；正常保留也是关闭成功。
+      task.closing = false;
+      throw err;
+    }
     task.closed = true;
     map_delete(ctx.sessionId, id);
     return result;
@@ -429,18 +450,38 @@ export function createTasks(): Tasks {
   async function closeSession(ctx: Context): Promise<CloseResult[]> {
     const map = sessions.get(ctx.sessionId);
     if (!map) return [];
-    const ids = [...map.keys()];
+    const pending = [...map.values()];
     const results: CloseResult[] = [];
-    for (const id of ids) {
+    for (const task of pending) {
+      const id = task.taskId;
+      let result: CloseResult;
       try {
-        results.push(await close(ctx, id, {}));
+        result = await close(ctx, id, {});
       } catch (err) {
-        results.push({
+        result = {
           taskId: id,
           retained: true,
           reason: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
-          workspaceDir: map.get(id)?.workspaceDir ?? null,
-        });
+          workspaceDir: task.workspaceDir,
+        };
+      }
+      results.push(result);
+      if (
+        task.mode === 'edit' &&
+        result.retained &&
+        (!result.workspaceDir ||
+          !task.workspaceDir ||
+          !samePath(result.workspaceDir, task.workspaceDir))
+      ) {
+        try {
+          const lastKnown = result.workspaceDir ?? task.lastKnownLocation ?? task.workspaceDir;
+          const location = result.workspaceDir
+            ? `草稿目录已移位，实际位置：${result.workspaceDir}`
+            : `草稿目录无法定位，请人工核查（最后已知位置：${lastKnown ?? '未知'}）`;
+          console.warn(`[dsh-officecli] 任务 ${id} 关闭后保留草稿：${location}`);
+        } catch {
+          // 诊断日志失败不得影响关闭结果。
+        }
       }
     }
     return results;

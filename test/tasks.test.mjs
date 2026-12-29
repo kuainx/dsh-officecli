@@ -52,6 +52,14 @@ test('同文件两会话不串稿；只读副本不落源目录，读写拒绝',
     assert.equal(rw.workFile, path.join(rw.workspaceDir, 'draft', '年度报告.docx'));
     assert.notEqual(ro.workFile, rw.workFile);
     assert.equal(await readFile(taskFile, 'utf8'), 'PK fake-docx-v1', '源文件全程不变');
+    assert.ok(rw.workspaceIdentity, '编辑任务必须绑定创建时目录身份');
+    assert.equal(typeof rw.workspaceIdentity.dev, 'string');
+    assert.equal(typeof rw.workspaceIdentity.ino, 'string');
+    assert.doesNotThrow(() => JSON.stringify(rw.workspaceIdentity));
+    const ledger = JSON.parse(
+      await readFile(path.join(rw.workspaceDir, '.officecli-task.json'), 'utf8'),
+    );
+    assert.equal('workspaceIdentity' in ledger, false, '目录身份不得写入台账');
 
     // 跨会话访问被拒绝
     await assert.rejects(
@@ -339,6 +347,43 @@ test('关闭清理前重新请求工作目录写授权：拒绝则保留工作�
     );
     assert.equal(tasks.list('sess-close-auth').length, 0, '任务本身仍应关闭移除');
     await access(task.workspaceDir);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('关闭发生未预期异常时解除 closing 并可重试；正常保留不复活已注销任务', async () => {
+  const base = await tempDir();
+  try {
+    const file = await writeFakeDoc(base, '关闭异常.docx', 'close-error');
+    const tasks = createTasks();
+    const ctx = createFakeTaskContext({ sessionId: 'sess-close-error', cwd: base });
+    const task = await tasks.open(ctx, file, 'edit');
+    await writeFile(task.workFile, 'draft-v2');
+
+    const explodingOptions = {
+      get discard() {
+        throw new Error('注入未预期的关闭异常');
+      },
+    };
+    await assert.rejects(tasks.close(ctx, task.taskId, explodingOptions), /注入未预期的关闭异常/);
+    assert.equal(task.closing, false, '关闭异常未完成时必须解除 closing');
+    assert.equal(task.closed, false, '异常关闭不得标记为已关闭');
+    assert.equal(tasks.list('sess-close-error').length, 1, '异常后任务仍应注册');
+
+    const retry = await tasks.close(ctx, task.taskId);
+    assert.equal(retry.retained, true, '消除故障后重试应正常走完关闭流程');
+    assert.ok(await access(task.workspaceDir).then(() => true), '重试未交付仍应保留目录');
+    assert.equal(await readFile(task.workFile, 'utf8'), 'draft-v2');
+    assert.equal(task.closing, true, '正常保留也是关闭成功，不得解除 closing');
+    assert.equal(task.closed, true);
+    assert.equal(tasks.list('sess-close-error').length, 0);
+    await assert.rejects(
+      tasks.close(ctx, task.taskId),
+      (e) => e.code === 'task-not-found',
+      '已注销任务不得被复活',
+    );
+    assert.equal(tasks.getTask('sess-close-error', task.taskId), undefined);
   } finally {
     await rm(base, { recursive: true, force: true });
   }

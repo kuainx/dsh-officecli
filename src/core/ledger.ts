@@ -60,6 +60,26 @@ export async function writeLedgerExclusive(ledger: Ledger): Promise<void> {
   }
 }
 
+function isValidFileEntry(value: unknown, checkpoint: boolean): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  if (
+    checkpoint &&
+    !(typeof entry.version === 'number' && Number.isInteger(entry.version) && entry.version > 0)
+  ) {
+    return false;
+  }
+  return (
+    typeof entry.path === 'string' &&
+    path.isAbsolute(entry.path) &&
+    typeof entry.sha256 === 'string' &&
+    /^[0-9a-fA-F]{64}$/.test(entry.sha256) &&
+    typeof entry.size === 'number' &&
+    Number.isSafeInteger(entry.size) &&
+    entry.size >= 0
+  );
+}
+
 export async function readLedger(workspaceDir: string): Promise<Ledger> {
   const file = path.join(workspaceDir, LEDGER_NAME);
   let raw: string;
@@ -86,6 +106,12 @@ export async function readLedger(workspaceDir: string): Promise<Ledger> {
     !Array.isArray(data.deliveries)
   ) {
     throw fail('ledger-invalid', `任务台账字段不完整：${file}`);
+  }
+  if (
+    !data.checkpoints.every((c) => isValidFileEntry(c, true)) ||
+    !data.deliveries.every((d) => isValidFileEntry(d, false))
+  ) {
+    throw fail('ledger-invalid', `任务台账数组元素非法：${file}`);
   }
   return data;
 }
