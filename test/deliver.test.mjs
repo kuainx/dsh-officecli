@@ -1,12 +1,11 @@
 // T08a：安全另存交付——不覆盖同名、目录边界、扩展名/设备名校验、99 上限与校验告警。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTasks } from '../lib/src/core/tasks.js';
 import { deliver } from '../lib/src/core/deliver.js';
-import { writeLedgerAtomic } from '../lib/src/core/ledger.js';
 import { refreshLedger } from '../lib/src/core/tasks.js';
 import { sha256File } from '../lib/src/core/paths.js';
 import { createFakeTaskContext, writeFakeDoc, createFakeCli } from './fixtures/task.mjs';
@@ -18,10 +17,20 @@ test('同名抢占不覆盖并依次编号；越界/非法文件名拒绝；99 �
     const cli = createFakeCli();
     cli.handler = async ({ verb }) =>
       verb === 'validate'
-        ? { exitCode: 0, data: { valid: true }, warnings: [{ code: 'legacy', message: '历史提示' }], items: [] }
+        ? {
+            exitCode: 0,
+            data: { valid: true },
+            warnings: [{ code: 'legacy', message: '历史提示' }],
+            items: [],
+          }
         : { exitCode: 0, data: {}, warnings: [], items: [] };
     const tasks = createTasks();
-    const ctx = createFakeTaskContext({ sessionId: 's', cwd: base, home: path.join(base, 'home'), cli });
+    const ctx = createFakeTaskContext({
+      sessionId: 's',
+      cwd: base,
+      home: path.join(base, 'home'),
+      cli,
+    });
     const t = await tasks.open(ctx, file, 'edit');
     await writeFile(t.workFile, 'draft-v2');
 
@@ -32,7 +41,11 @@ test('同名抢占不覆盖并依次编号；越界/非法文件名拒绝；99 �
     assert.equal(await readFile(d1.path, 'utf8'), 'draft-v2');
     assert.equal(await sha256File(d1.path), await sha256File(t.workFile));
     assert.deepEqual(d1.validationWarnings, ['legacy: 历史提示']);
-    assert.equal(await readFile(path.join(base, '年度报告 (2).docx'), 'utf8'), 'existing-2', '已有文件不得被覆盖');
+    assert.equal(
+      await readFile(path.join(base, '年度报告 (2).docx'), 'utf8'),
+      'existing-2',
+      '已有文件不得被覆盖',
+    );
     assert.equal(await readFile(file, 'utf8'), 'source-v1', '源文件不得被改写');
     // 台账记录交付
     const ledger = await refreshLedger(t);
@@ -61,15 +74,29 @@ test('同名抢占不覆盖并依次编号；越界/非法文件名拒绝；99 �
     ]) {
       await assert.rejects(
         deliver(ctx, t, { task: t.taskId, ...req }),
-        (e) => ['deliver-outside', 'deliver-into-workspace', 'invalid-file-name', 'invalid-deliver-dir'].includes(e.code),
+        (e) =>
+          [
+            'deliver-outside',
+            'deliver-into-workspace',
+            'invalid-file-name',
+            'invalid-deliver-dir',
+          ].includes(e.code),
         `应拒绝 ${JSON.stringify(req)}`,
       );
     }
 
     // 校验失败不产生文件
-    cli.handler = async () => ({ exitCode: 0, data: { valid: false, errors: ['坏结构'] }, warnings: [], items: [] });
+    cli.handler = async () => ({
+      exitCode: 0,
+      data: { valid: false, errors: ['坏结构'] },
+      warnings: [],
+      items: [],
+    });
     const beforeList = await readdir(base);
-    await assert.rejects(deliver(ctx, t, { task: t.taskId, dir: '坏产物' }), (e) => e.code === 'validation-failed');
+    await assert.rejects(
+      deliver(ctx, t, { task: t.taskId, dir: '坏产物' }),
+      (e) => e.code === 'validation-failed',
+    );
     assert.deepEqual(await readdir(base), beforeList, '校验失败不创建输出目录/文件');
   } finally {
     await rm(base, { recursive: true, force: true });

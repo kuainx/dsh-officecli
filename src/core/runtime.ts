@@ -10,7 +10,19 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { assetFor, detectLibc } from './release.js';
@@ -25,7 +37,12 @@ import { OfficeCliError, fail } from './errors.js';
 
 export const BASELINE_VERSION = '1.0.166';
 export const SMOKE_TIMEOUT_MS = 5000;
-export const SETTINGS_KEYS = ['runtimeVersion', 'cleanupMode', 'previewBackend', 'binarySource'] as const;
+export const SETTINGS_KEYS = [
+  'runtimeVersion',
+  'cleanupMode',
+  'previewBackend',
+  'binarySource',
+] as const;
 
 export type CleanupMode = 'off' | 'auto' | 'on';
 export type PreviewBackend = 'auto' | 'word-com' | 'libreoffice' | 'html';
@@ -168,7 +185,12 @@ async function checkNativeFile(file: string): Promise<void> {
     await fh.close();
   }
   const isPe = header.length >= 0x40 && header[0] === 0x4d && header[1] === 0x5a;
-  const isElf = header.length >= 20 && header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46;
+  const isElf =
+    header.length >= 20 &&
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46;
   const isMach =
     header.length >= 8 &&
     ((header[0] === 0xcf && header[1] === 0xfa && header[2] === 0xed && header[3] === 0xfe) ||
@@ -178,7 +200,10 @@ async function checkNativeFile(file: string): Promise<void> {
   }
 }
 
-async function resolveRealNoRedirect(file: string, code = 'path-redirected'): Promise<{ real: string; info: Awaited<ReturnType<typeof stat>> }> {
+async function resolveRealNoRedirect(
+  file: string,
+  code = 'path-redirected',
+): Promise<{ real: string; info: Awaited<ReturnType<typeof stat>> }> {
   const abs = path.resolve(file);
   let real: string;
   try {
@@ -198,7 +223,10 @@ async function resolveRealNoRedirect(file: string, code = 'path-redirected'): Pr
 }
 
 function makeDefaultRunVersion(timeoutMs: number) {
-  return async (bin: string, expectedVersion?: string): Promise<{ ok: boolean; output: string }> => {
+  return async (
+    bin: string,
+    expectedVersion?: string,
+  ): Promise<{ ok: boolean; output: string }> => {
     return await new Promise((resolve) => {
       let stdout = '';
       let stderr = '';
@@ -219,7 +247,13 @@ function makeDefaultRunVersion(timeoutMs: number) {
         if (settled) return;
         settled = true;
         const output = `${stdout}\n${stderr}`.trim();
-        if (ok && expectedVersion && !new RegExp(`(^|\\D)${expectedVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\D|$)`).test(output)) {
+        if (
+          ok &&
+          expectedVersion &&
+          !new RegExp(
+            `(^|\\D)${expectedVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\D|$)`,
+          ).test(output)
+        ) {
           resolve({ ok: false, output });
           return;
         }
@@ -258,7 +292,9 @@ function makeDefaultRunVersion(timeoutMs: number) {
  * 独立 MCP 入口的数据根解析：优先 DSH_HOME/officecli，其次已有 ~/.dsh/officecli，
  * 否则回退 ~/.dsh-officecli。DSH 宿主直接传入 dshHome()/officecli。
  */
-export async function defaultDataHome(env: Record<string, string | undefined> = process.env): Promise<string> {
+export async function defaultDataHome(
+  env: Record<string, string | undefined> = process.env,
+): Promise<string> {
   const dshHome = env.DSH_HOME?.trim();
   if (dshHome) return path.join(dshHome, 'officecli');
   const home = env.USERPROFILE || env.HOME || os.homedir();
@@ -342,9 +378,15 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       const raw = JSON.parse(await readFile(settingsPath, 'utf8')) as Partial<Settings>;
       return {
         runtimeVersion: typeof raw.runtimeVersion === 'string' ? raw.runtimeVersion : '',
-        cleanupMode: raw.cleanupMode === 'off' || raw.cleanupMode === 'on' || raw.cleanupMode === 'auto' ? raw.cleanupMode : 'auto',
+        cleanupMode:
+          raw.cleanupMode === 'off' || raw.cleanupMode === 'on' || raw.cleanupMode === 'auto'
+            ? raw.cleanupMode
+            : 'auto',
         previewBackend:
-          raw.previewBackend === 'word-com' || raw.previewBackend === 'libreoffice' || raw.previewBackend === 'html' || raw.previewBackend === 'auto'
+          raw.previewBackend === 'word-com' ||
+          raw.previewBackend === 'libreoffice' ||
+          raw.previewBackend === 'html' ||
+          raw.previewBackend === 'auto'
             ? raw.previewBackend
             : 'auto',
         binarySource: typeof raw.binarySource === 'string' ? raw.binarySource : '',
@@ -389,7 +431,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
   }
 
   async function verifyInstalled(version: string): Promise<{ binary: Binary; manifest: Manifest }> {
-    if (!VERSION_RE.test(version)) throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
+    if (!VERSION_RE.test(version))
+      throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
     const dir = bundleDir(version);
     let manifest: Manifest;
     try {
@@ -409,7 +452,10 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       throw fail('binary-missing', `OfficeCLI ${version} 二进制缺失：${bin}`);
     }
     if (!info.isFile() || info.size !== manifest.size) {
-      throw fail('manifest-mismatch', `OfficeCLI ${version} 二进制体积与安装清单不符，可能被篡改，校验拒绝执行`);
+      throw fail(
+        'manifest-mismatch',
+        `OfficeCLI ${version} 二进制体积与安装清单不符，可能被篡改，校验拒绝执行`,
+      );
     }
     const actual = await sha256File(bin);
     if (actual.toLowerCase() !== String(manifest.sha256).toLowerCase()) {
@@ -419,7 +465,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
   }
 
   async function installVersion(version: string, signal?: AbortSignal): Promise<Binary> {
-    if (!VERSION_RE.test(version)) throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
+    if (!VERSION_RE.test(version))
+      throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
     // 已完整安装且校验通过：幂等返回，不联网。
     try {
       const existing = await verifyInstalled(version);
@@ -448,7 +495,9 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     let task: InstallTask;
     const run = async (): Promise<Binary> => {
       const bin = binaryPath(version);
-      const existed = await stat(bin).then(() => true).catch(() => false);
+      const existed = await stat(bin)
+        .then(() => true)
+        .catch(() => false);
       let tempPath: string | undefined;
       try {
         if (controller.signal.aborted) throw fail('aborted', '安装已取消');
@@ -483,13 +532,19 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         const smoke = await Promise.race([
           runVersion(bin, version),
           new Promise<{ ok: boolean; output: string }>((resolve) => {
-            smokeTimer = setTimeout(() => resolve({ ok: false, output: '冒烟检查超时' }), timeoutMs + 100);
+            smokeTimer = setTimeout(
+              () => resolve({ ok: false, output: '冒烟检查超时' }),
+              timeoutMs + 100,
+            );
           }),
         ]);
         if (smokeTimer) clearTimeout(smokeTimer);
         if (controller.signal.aborted) throw fail('aborted', '安装已取消');
         if (!smoke.ok) {
-          throw fail('smoke-failed', `OfficeCLI ${version} 冒烟检查失败（--version 输出异常或超时）：${smoke.output.slice(0, 200)}`);
+          throw fail(
+            'smoke-failed',
+            `OfficeCLI ${version} 冒烟检查失败（--version 输出异常或超时）：${smoke.output.slice(0, 200)}`,
+          );
         }
         const manifest: Manifest = {
           version,
@@ -548,11 +603,16 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     } catch {
       // Windows 上 X_OK 语义较弱；只要存在常规文件即可继续，仍会做魔数检查。
     }
-    if (info.size < 1024) throw fail('invalid-binary', `显式指定的 officecli 文件过小，拒绝执行：${real}`);
+    if (info.size < 1024)
+      throw fail('invalid-binary', `显式指定的 officecli 文件过小，拒绝执行：${real}`);
     await checkNativeFile(real);
     const probe = await runVersion(real);
     const m = /(\d+\.\d+\.\d+)/.exec(probe.output);
-    return { path: abs, version: m?.[1] ?? 'unknown', asset: assetFor(platform, arch, platform === 'linux' ? (deps.libc ?? 'glibc') : undefined) };
+    return {
+      path: abs,
+      version: m?.[1] ?? 'unknown',
+      asset: assetFor(platform, arch, platform === 'linux' ? (deps.libc ?? 'glibc') : undefined),
+    };
   }
 
   async function resolveFromPath(): Promise<Binary> {
@@ -603,7 +663,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       }
     }
     if (effective === null) {
-      guide = '尚未安装受管 OfficeCLI 运行时。请执行 `dsh-officecli runtime install`，或在 DSH 中使用 `/officecli 安装` / 配置卡片安装。';
+      guide =
+        '尚未安装受管 OfficeCLI 运行时。请执行 `dsh-officecli runtime install`，或在 DSH 中使用 `/officecli 安装` / 配置卡片安装。';
     } else if (compareVersions(effective.version, BASELINE_VERSION) < 0) {
       guide = `当前版本 ${effective.version} 低于验证基线 ${BASELINE_VERSION}，建议升级：执行 \`dsh-officecli runtime update\` 或 /officecli 更新。`;
     } else {
@@ -614,7 +675,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       settings,
       installed,
       effective,
-      source: settings.binarySource === '' ? '默认（官方镜像优先，GitHub 兜底）' : settings.binarySource,
+      source:
+        settings.binarySource === '' ? '默认（官方镜像优先，GitHub 兜底）' : settings.binarySource,
       progress: activeTask
         ? {
             version: activeTask.version,
@@ -637,7 +699,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     async install(version?: string, signal?: AbortSignal): Promise<Binary> {
       let target: string;
       if (version !== undefined) {
-        if (!VERSION_RE.test(version)) throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
+        if (!VERSION_RE.test(version))
+          throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
         target = version;
       } else {
         const settings = await readSettings();
@@ -702,10 +765,15 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     },
 
     async rollback(version: string): Promise<Binary> {
-      if (!VERSION_RE.test(version)) throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
+      if (!VERSION_RE.test(version))
+        throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
       const { binary } = await verifyInstalled(version);
       const smoke = await runVersion(binary.path, version);
-      if (!smoke.ok) throw fail('smoke-failed', `回退目标 ${version} 冒烟检查失败：${smoke.output.slice(0, 200)}`);
+      if (!smoke.ok)
+        throw fail(
+          'smoke-failed',
+          `回退目标 ${version} 冒烟检查失败：${smoke.output.slice(0, 200)}`,
+        );
       const current = await readSettings();
       await writeSettings({ ...current, runtimeVersion: version });
       return binary;
@@ -737,7 +805,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       const cur = await readSettings();
       const next: Settings = { ...cur };
       if (patch.cleanupMode !== undefined) {
-        if (!['off', 'auto', 'on'].includes(patch.cleanupMode)) throw fail('invalid-setting', 'cleanupMode 只能是 off/auto/on');
+        if (!['off', 'auto', 'on'].includes(patch.cleanupMode))
+          throw fail('invalid-setting', 'cleanupMode 只能是 off/auto/on');
         next.cleanupMode = patch.cleanupMode;
       }
       if (patch.previewBackend !== undefined) {
@@ -747,11 +816,13 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         next.previewBackend = patch.previewBackend;
       }
       if (patch.binarySource !== undefined) {
-        if (typeof patch.binarySource !== 'string') throw fail('invalid-setting', 'binarySource 必须是字符串');
+        if (typeof patch.binarySource !== 'string')
+          throw fail('invalid-setting', 'binarySource 必须是字符串');
         next.binarySource = patch.binarySource === '' ? '' : normalizeSource(patch.binarySource);
       }
       if (patch.runtimeVersion !== undefined) {
-        if (typeof patch.runtimeVersion !== 'string') throw fail('invalid-setting', 'runtimeVersion 必须是字符串');
+        if (typeof patch.runtimeVersion !== 'string')
+          throw fail('invalid-setting', 'runtimeVersion 必须是字符串');
         next.runtimeVersion = patch.runtimeVersion;
       }
       await writeSettings(next);

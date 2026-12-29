@@ -1,5 +1,5 @@
 /** 编辑任务台账与原子读写：`.officecli-task.json` 是清理/恢复的所有权凭据。 */
-import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
 

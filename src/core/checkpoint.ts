@@ -54,10 +54,19 @@ async function createCheckpoint(t: Task, note?: string): Promise<Checkpoint> {
   if (!dest) throw fail('checkpoint-create-failed', '无法分配未占用的检查点版本号');
   const check = await sha256File(dest);
   if (check !== sha) {
-    await import('node:fs/promises').then((m) => m.rm(dest, { force: true })).catch(() => undefined);
+    await import('node:fs/promises')
+      .then((m) => m.rm(dest, { force: true }))
+      .catch(() => undefined);
     throw fail('checkpoint-create-failed', '检查点备份哈希校验失败');
   }
-  const cp: Checkpoint = { version, path: dest, sha256: sha, size, ...(note ? { note } : {}), createdAt: new Date().toISOString() };
+  const cp: Checkpoint = {
+    version,
+    path: dest,
+    sha256: sha,
+    size,
+    ...(note ? { note } : {}),
+    createdAt: new Date().toISOString(),
+  };
   ledger.checkpoints.push(cp);
   await writeLedgerAtomic(ledger);
   t.ledger = ledger;

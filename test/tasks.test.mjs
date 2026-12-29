@@ -1,7 +1,7 @@
 // T05：会话任务隔离、只读临时副本、强制同级工作目录与串行访问测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTasks, workspaceDirName } from '../lib/src/core/tasks.js';
@@ -23,7 +23,11 @@ test('同文件两会话不串稿；只读副本不落源目录，读写拒绝',
     const ro = await tasks.open(ctxA, '年度报告.docx', 'read');
     assert.equal(ro.workspaceDir, null);
     assert.equal(ro.mode, 'read');
-    assert.deepEqual((await readdir(base)).sort(), ['年度报告.docx'], '只读打开不得在源目录创建任何目录');
+    assert.deepEqual(
+      (await readdir(base)).sort(),
+      ['年度报告.docx'],
+      '只读打开不得在源目录创建任何目录',
+    );
     assert.notEqual(ro.workFile, taskFile);
     assert.equal(await readFile(ro.workFile, 'utf8'), 'PK fake-docx-v1');
 
@@ -107,7 +111,8 @@ test('串行队列：同任务互斥、不同任务不阻塞；长中文与冲�
       cwd: base,
       home,
       authorize: async (_p, action) => {
-        if (action === 'write') throw Object.assign(new Error('无写权限'), { code: 'permission-denied' });
+        if (action === 'write')
+          throw Object.assign(new Error('无写权限'), { code: 'permission-denied' });
       },
     });
     const before = await readdir(base);

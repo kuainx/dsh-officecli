@@ -1,11 +1,11 @@
 /** 会话任务注册表、只读临时副本与编辑强制同级工作目录（设计稿 §5.1–5.2）。 */
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, rm } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
-import { OfficeCliError, fail } from './errors.js';
+import { fail } from './errors.js';
 import { readLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
 import { resolveDocument, samePath, sha256File, type DocFormat, type Source } from './paths.js';
 import type { Binary, Runtime } from './runtime.js';
@@ -64,7 +64,10 @@ export interface Context {
   now?: () => Date;
   platform?: NodeJS.Platform;
   recycle?: (path: string, options?: { expectedHash?: string }) => Promise<void>;
-  onReplaceStage?: (stage: 'prepared' | 'recycled' | 'published', tx: unknown) => void | Promise<void>;
+  onReplaceStage?: (
+    stage: 'prepared' | 'recycled' | 'published',
+    tx: unknown,
+  ) => void | Promise<void>;
   lockActive?: (lockPath: string) => boolean;
 }
 
@@ -102,6 +105,7 @@ export function formatStamp(at: Date): string {
 
 /** 清理 Windows 非法字符与控制字符，且仅去掉尾部空格/点。 */
 export function sanitizeName(name: string): string {
+  // oxlint-disable-next-line no-control-regex -- 清洗 Windows 非法字符与控制字符，保留安全过滤
   return name.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_').replace(/[ .]+$/g, '');
 }
 
@@ -117,11 +121,15 @@ function splitExt(name: string): [string, string] {
 export function workspaceDirName(sourceFileName: string, taskId: string, at: Date): string {
   const suffix = `-${formatStamp(at)}-${taskId}`;
   let name = sanitizeName(sourceFileName) || `document${path.extname(sourceFileName)}`;
-  const budget = MAX_WORKSPACE_NAME_BYTES - Buffer.byteLength(WORKSPACE_PREFIX, 'utf8') - Buffer.byteLength(suffix, 'utf8');
+  const budget =
+    MAX_WORKSPACE_NAME_BYTES -
+    Buffer.byteLength(WORKSPACE_PREFIX, 'utf8') -
+    Buffer.byteLength(suffix, 'utf8');
   if (Buffer.byteLength(name, 'utf8') > budget) {
     const [stem, ext] = splitExt(name);
     const chars = [...stem];
-    while (chars.length > 0 && Buffer.byteLength(chars.join('') + ext, 'utf8') > budget) chars.pop();
+    while (chars.length > 0 && Buffer.byteLength(chars.join('') + ext, 'utf8') > budget)
+      chars.pop();
     name = sanitizeName(chars.join('')) + ext;
   }
   return `${WORKSPACE_PREFIX}${name}${suffix}`;
@@ -133,7 +141,8 @@ function sameHash(a: string, b: string): boolean {
 
 function validateMode(mode: unknown): 'read' | 'edit' {
   if (mode === undefined) return 'read';
-  if (mode !== 'read' && mode !== 'edit') throw fail('invalid-mode', `mode 只能是 "read" 或 "edit"：${JSON.stringify(mode)}`);
+  if (mode !== 'read' && mode !== 'edit')
+    throw fail('invalid-mode', `mode 只能是 "read" 或 "edit"：${JSON.stringify(mode)}`);
   return mode;
 }
 
@@ -166,9 +175,11 @@ export function createTasks(): Tasks {
 
   async function verifyCopy(src: Source, dest: string): Promise<void> {
     const destHash = await sha256File(dest);
-    if (!sameHash(destHash, src.sha256)) throw fail('copy-corrupt', '工作副本哈希与源文件不一致，拒绝继续');
+    if (!sameHash(destHash, src.sha256))
+      throw fail('copy-corrupt', '工作副本哈希与源文件不一致，拒绝继续');
     const srcNow = await sha256File(src.path);
-    if (!sameHash(srcNow, src.sha256)) throw fail('source-changed', '复制期间源文件被外部修改，已中止并回收本次副本');
+    if (!sameHash(srcNow, src.sha256))
+      throw fail('source-changed', '复制期间源文件被外部修改，已中止并回收本次副本');
   }
 
   async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
@@ -185,7 +196,10 @@ export function createTasks(): Tasks {
       let dir: string | undefined;
       try {
         for (let attempt = 0; attempt < 16; attempt += 1) {
-          const candidate = path.join(os.tmpdir(), `dsh-officecli-read-${taskId}${attempt ? `-${attempt}` : ''}`);
+          const candidate = path.join(
+            os.tmpdir(),
+            `dsh-officecli-read-${taskId}${attempt ? `-${attempt}` : ''}`,
+          );
           try {
             await mkdir(candidate, { mode: 0o700 });
             dir = candidate;
@@ -200,7 +214,9 @@ export function createTasks(): Tasks {
         await verifyCopy(doc, workFile);
         const internal = path.join(dir, '.internal');
         await mkdir(internal, { recursive: true });
-        const cli = ctx.makeExecutor ? ctx.makeExecutor(binary, internal) : new StatelessCliExecutor(binary, internal);
+        const cli = ctx.makeExecutor
+          ? ctx.makeExecutor(binary, internal)
+          : new StatelessCliExecutor(binary, internal);
         const ledger: Ledger = {
           taskId,
           sessionId: ctx.sessionId,
@@ -256,12 +272,16 @@ export function createTasks(): Tasks {
             continue;
           }
           if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
-            throw fail('workspace-not-writable', `源文件所在目录不可写，无法创建安全工作目录，请申请写权限：${doc.dir}`);
+            throw fail(
+              'workspace-not-writable',
+              `源文件所在目录不可写，无法创建安全工作目录，请申请写权限：${doc.dir}`,
+            );
           }
           throw err;
         }
       }
-      if (!workspace) throw fail('workspace-create-failed', `无法独占创建工作目录：${String(lastErr)}`);
+      if (!workspace)
+        throw fail('workspace-create-failed', `无法独占创建工作目录：${String(lastErr)}`);
       const draftDir = path.join(workspace, 'draft');
       const checkpointsDir = path.join(workspace, 'checkpoints');
       const internal = path.join(workspace, '.internal');
@@ -271,7 +291,9 @@ export function createTasks(): Tasks {
       const workFile = path.join(draftDir, doc.name);
       await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
       await verifyCopy(doc, workFile);
-      const cli = ctx.makeExecutor ? ctx.makeExecutor(binary, internal) : new StatelessCliExecutor(binary, internal);
+      const cli = ctx.makeExecutor
+        ? ctx.makeExecutor(binary, internal)
+        : new StatelessCliExecutor(binary, internal);
       const ledger: Ledger = {
         taskId,
         sessionId: ctx.sessionId,
@@ -328,7 +350,12 @@ export function createTasks(): Tasks {
     }));
   }
 
-  async function use<T>(ctx: Context, id: string, write: boolean, fn: (task: Task) => Promise<T>): Promise<T> {
+  async function use<T>(
+    ctx: Context,
+    id: string,
+    write: boolean,
+    fn: (task: Task) => Promise<T>,
+  ): Promise<T> {
     const task = findTask(ctx, id);
     if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
     if (write && task.mode !== 'edit') {
@@ -367,7 +394,8 @@ export function createTasks(): Tasks {
     const result = await (await import('./cleanup.js')).closeTask(ctx, task, options);
     task.closed = true;
     map_delete(ctx.sessionId, id);
-    return result;  }
+    return result;
+  }
 
   function map_delete(sessionId: string, id: string): void {
     const map = sessions.get(sessionId);

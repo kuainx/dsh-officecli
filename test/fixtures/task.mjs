@@ -37,7 +37,13 @@ export function createFakeCli() {
 
 export function createFakeRuntime(settings = {}, binaryPath = 'C:/fake/officecli.exe') {
   const state = {
-    settings: { runtimeVersion: '1.0.166', cleanupMode: 'auto', previewBackend: 'auto', binarySource: '', ...settings },
+    settings: {
+      runtimeVersion: '1.0.166',
+      cleanupMode: 'auto',
+      previewBackend: 'auto',
+      binarySource: '',
+      ...settings,
+    },
     resolved: [],
   };
   const runtime = {
@@ -92,7 +98,12 @@ export function createFakeTaskContext(overrides = {}) {
     onReplaceStage: overrides.onReplaceStage,
     lockActive: overrides.lockActive,
   };
-  return Object.assign(ctx, { _cli: cli, _runtime: runtime, _authorizeCalls: authorizeCalls, ...(overrides.extra ?? {}) });
+  return Object.assign(ctx, {
+    _cli: cli,
+    _runtime: runtime,
+    _authorizeCalls: authorizeCalls,
+    ...overrides.extra,
+  });
 }
 
 export function sha256Text(text) {

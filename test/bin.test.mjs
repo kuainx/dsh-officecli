@@ -17,7 +17,16 @@ async function tempHome() {
 
 // 只放行启动 Node 所需变量；父进程的 DSH_HOME、路径覆盖与替换开关一律不继承，
 // 子进程只解析测试 home，extra 用于测试显式覆盖。
-const BASE_ENV_KEYS = ['SYSTEMROOT', 'windir', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'LANG', 'LC_ALL'];
+const BASE_ENV_KEYS = [
+  'SYSTEMROOT',
+  'windir',
+  'ComSpec',
+  'PATHEXT',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+];
 
 function minimalEnv(home, extra = {}) {
   const env = {
@@ -217,7 +226,14 @@ test('minimalEnv 子进程环境只解析测试 home：不继承外部 DSH_HOME�
   const external = path.join(home, 'external-dsh-home');
   const parent = process.env;
   const snapshot = { ...parent };
-  const leakKeys = ['DSH_HOME', 'OFFICECLI_BIN', 'OFFICECLI_PYTHON', 'OFFICECLI_PDFTOPPM', 'OFFICECLI_SOFFICE', 'OFFICECLI_ALLOW_REPLACE'];
+  const leakKeys = [
+    'DSH_HOME',
+    'OFFICECLI_BIN',
+    'OFFICECLI_PYTHON',
+    'OFFICECLI_PDFTOPPM',
+    'OFFICECLI_SOFFICE',
+    'OFFICECLI_ALLOW_REPLACE',
+  ];
   try {
     // 父环境放入外部数据根、路径覆盖与替换开关，子环境不得继承。
     parent.DSH_HOME = external;
@@ -228,7 +244,11 @@ test('minimalEnv 子进程环境只解析测试 home：不继承外部 DSH_HOME�
     parent.OFFICECLI_ALLOW_REPLACE = '1';
 
     const env = minimalEnv(home);
-    assert.deepEqual(await defaultDataHome(env), path.join(home, '.dsh-officecli'), '只解析测试 home');
+    assert.deepEqual(
+      await defaultDataHome(env),
+      path.join(home, '.dsh-officecli'),
+      '只解析测试 home',
+    );
     for (const key of leakKeys.filter((k) => k !== 'DSH_HOME')) {
       assert.equal(env[key], undefined, `不得继承父进程 ${key}`);
     }

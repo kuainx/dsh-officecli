@@ -144,6 +144,7 @@ const DOC_EXT = /\.(docx|xlsx|pptx)$/i;
 function assertSafeString(value: unknown, label: string, max = 64 * 1024): asserts value is string {
   if (typeof value !== 'string') throw fail('tool-denied', `${label} 必须是字符串`);
   if (value.length > max) throw fail('tool-denied', `${label} 超过长度上限`);
+  // oxlint-disable-next-line no-control-regex -- 拒绝字符串中的控制字符或 NUL
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value))
     throw fail('tool-denied', `${label} 含控制字符或 NUL`);
 }
@@ -179,7 +180,7 @@ function checkUserArg(arg: unknown, task: Task): string {
   return arg;
 }
 
-function stageableMediaPath(raw: string, ctx: Context, task: Task): string {
+function stageableMediaPath(raw: string): string {
   if (DOC_EXT.test(raw))
     throw fail('tool-denied', 'src= 仅允许图片等媒体文件，不得引用 Office 文档');
   if (/^(?:[a-z][a-z0-9+.-]*:)/i.test(raw))
@@ -193,7 +194,7 @@ function stageableMediaPath(raw: string, ctx: Context, task: Task): string {
 }
 
 async function stageMedia(ctx: Context, task: Task, raw: string): Promise<string> {
-  const norm = stageableMediaPath(raw, ctx, task);
+  const norm = stageableMediaPath(raw);
   const abs = path.resolve(ctx.cwd, norm);
   let real: string;
   try {
@@ -222,7 +223,7 @@ async function stageMedia(ctx: Context, task: Task, raw: string): Promise<string
   return staged;
 }
 
-function validateFlag(token: string, next: string | undefined, args: string[], i: number): void {
+function validateFlag(token: string, next: string | undefined): void {
   const [flag, inline] = token.includes('=')
     ? [token.slice(0, token.indexOf('=')), token.slice(token.indexOf('=') + 1)]
     : [token, undefined];
@@ -259,8 +260,6 @@ async function sanitizeArgs(
       validateFlag(
         raw,
         typeof rawArgs[i + 1] === 'string' ? (rawArgs[i + 1] as string) : undefined,
-        out,
-        i,
       );
       out.push(raw);
       continue;

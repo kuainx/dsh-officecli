@@ -1,7 +1,7 @@
 // T06：权限入口收敛测试——禁用动词/路径标志/嵌套批处理/媒体 src 与合法只读/编辑。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTasks } from '../lib/src/core/tasks.js';
@@ -30,7 +30,22 @@ test('批中藏写入也整批拒绝；禁用动词/标志/路径参数全部拦
     };
 
     // 禁用动词与大小写
-    for (const verb of ['open', 'close', 'save', 'watch', 'create', 'merge', 'install', 'update', 'plugins', 'mcp', 'GET', ' get', 'exec', 'run']) {
+    for (const verb of [
+      'open',
+      'close',
+      'save',
+      'watch',
+      'create',
+      'merge',
+      'install',
+      'update',
+      'plugins',
+      'mcp',
+      'GET',
+      ' get',
+      'exec',
+      'run',
+    ]) {
       await tryCli(rw, { task: rw.taskId, verb, args: [] });
     }
     // 只读任务的写动词
@@ -48,7 +63,11 @@ test('批中藏写入也整批拒绝；禁用动词/标志/路径参数全部拦
     assert.deepEqual(okRead, [{ kind: 'cli-read', verb: 'get', args: ['/body/p[1]'] }]);
     const okQuery = await planExec(ctx, rw, { task: rw.taskId, verb: 'query', args: ['equation'] });
     assert.equal(okQuery[0].kind, 'cli-read');
-    const okSet = await planExec(ctx, rw, { task: rw.taskId, verb: 'set', args: ['/body/p[1]', '--prop', 'text=新文字'] });
+    const okSet = await planExec(ctx, rw, {
+      task: rw.taskId,
+      verb: 'set',
+      args: ['/body/p[1]', '--prop', 'text=新文字'],
+    });
     assert.equal(okSet[0].kind, 'cli-write');
 
     // 危险标志（含等号、短选项、大小写、引号内）
@@ -109,13 +128,29 @@ test('批中藏写入也整批拒绝；禁用动词/标志/路径参数全部拦
     const raw = await planExec(ctx, rw, {
       task: rw.taskId,
       verb: 'raw-set',
-      args: ['/document', '--xpath', '/w:document/w:body/w:p[1]', '--action', 'replace', '--xml', '<w:p xmlns:w="http://x"/>'],
+      args: [
+        '/document',
+        '--xpath',
+        '/w:document/w:body/w:p[1]',
+        '--action',
+        'replace',
+        '--xml',
+        '<w:p xmlns:w="http://x"/>',
+      ],
     });
     assert.equal(raw[0].kind, 'raw');
     for (const args of [
       ['/styles', '--xpath', '/w:styles', '--action', 'remove'],
       ['/document', '--xpath', '//m:oMath[1]', '--action', 'remove'],
-      ['/document', '--xpath', '/w:document/w:body', '--action', 'replace', '--xml', '<!DOCTYPE x><x/>'],
+      [
+        '/document',
+        '--xpath',
+        '/w:document/w:body',
+        '--action',
+        'replace',
+        '--xml',
+        '<!DOCTYPE x><x/>',
+      ],
       ['/document', '--xpath', '/w:document/w:body', '--action', 'append'],
     ]) {
       await tryCli(rw, { task: rw.taskId, verb: 'raw-set', args });
@@ -132,11 +167,19 @@ test('批中藏写入也整批拒绝；禁用动词/标志/路径参数全部拦
         linked = false;
       }
       if (linked) {
-        await tryCli(rw, { task: rw.taskId, verb: 'set', args: ['/body/p[1]', '--prop', 'src=link.png'] });
+        await tryCli(rw, {
+          task: rw.taskId,
+          verb: 'set',
+          args: ['/body/p[1]', '--prop', 'src=link.png'],
+        });
       }
       // 合法本地媒体：复制进任务受管暂存
       await writeFile(path.join(base, 'pic.png'), 'pngdata');
-      const media = await planExec(ctx, rw, { task: rw.taskId, verb: 'set', args: ['/body/p[1]', '--prop', 'src=pic.png'] });
+      const media = await planExec(ctx, rw, {
+        task: rw.taskId,
+        verb: 'set',
+        args: ['/body/p[1]', '--prop', 'src=pic.png'],
+      });
       assert.equal(media[0].kind, 'cli-write');
       const srcArg = media[0].args.find((a) => a.startsWith('src='));
       assert.ok(srcArg.includes(path.join(rw.workspaceDir, '.internal', 'media', '')));
@@ -146,13 +189,26 @@ test('批中藏写入也整批拒绝；禁用动词/标志/路径参数全部拦
     }
 
     // planEdit：合法通用操作生成 batch 意图，非法字段/路径拒绝
-    const edit = await planEdit(ctx, rw, [{ op: 'set', path: '/body/p[1]', props: { text: 'ok' } }]);
+    const edit = await planEdit(ctx, rw, [
+      { op: 'set', path: '/body/p[1]', props: { text: 'ok' } },
+    ]);
     assert.equal(edit[0].kind, 'batch');
-    const eq = await planEdit(ctx, rw, [{ op: 'set_equation', path: '/body/p[1]/oMath[1]', latex: 'x^2' }]);
+    const eq = await planEdit(ctx, rw, [
+      { op: 'set_equation', path: '/body/p[1]/oMath[1]', latex: 'x^2' },
+    ]);
     assert.equal(eq[0].kind, 'formula');
-    await assert.rejects(planEdit(ctx, ro, [{ op: 'set', path: '/body/p[1]', props: { text: 'x' } }]), (e) => e.code === 'tool-denied');
-    await assert.rejects(planEdit(ctx, rw, [{ op: 'set', path: '../x', props: { text: 'x' } }]), (e) => e.code === 'tool-denied');
-    await assert.rejects(planEdit(ctx, rw, [{ op: 'destroy', path: '/body' }]), (e) => e.code === 'tool-denied');
+    await assert.rejects(
+      planEdit(ctx, ro, [{ op: 'set', path: '/body/p[1]', props: { text: 'x' } }]),
+      (e) => e.code === 'tool-denied',
+    );
+    await assert.rejects(
+      planEdit(ctx, rw, [{ op: 'set', path: '../x', props: { text: 'x' } }]),
+      (e) => e.code === 'tool-denied',
+    );
+    await assert.rejects(
+      planEdit(ctx, rw, [{ op: 'destroy', path: '/body' }]),
+      (e) => e.code === 'tool-denied',
+    );
   } finally {
     await rm(base, { recursive: true, force: true });
   }

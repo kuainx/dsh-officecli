@@ -16,7 +16,12 @@ async function setup(handler) {
   const cli = createFakeCli();
   if (handler) cli.handler = handler;
   const tasks = createTasks();
-  const ctx = createFakeTaskContext({ sessionId: 's', cwd: base, home: path.join(base, 'home'), cli });
+  const ctx = createFakeTaskContext({
+    sessionId: 's',
+    cwd: base,
+    home: path.join(base, 'home'),
+    cli,
+  });
   const t = await tasks.open(ctx, file, 'edit');
   return { base, file, cli, tasks, ctx, t };
 }
@@ -48,7 +53,12 @@ test('第二步失败整批回滚；新增告警/退出码 2 均还原草稿', a
     cli.handler = async ({ verb }) =>
       verb === 'validate'
         ? { exitCode: 0, data: { valid: true }, warnings: [], items: [] }
-        : { exitCode: 2, data: { success: true }, warnings: [{ code: 'UNSUPPORTED', message: 'props 未支持' }], items: [] };
+        : {
+            exitCode: 2,
+            data: { success: true },
+            warnings: [{ code: 'UNSUPPORTED', message: 'props 未支持' }],
+            items: [],
+          };
     await assert.rejects(
       mutate(t, async () => {
         await writeFile(t.workFile, 'v2-warning');
@@ -62,9 +72,29 @@ test('第二步失败整批回滚；新增告警/退出码 2 均还原草稿', a
     let phase = 'baseline';
     const legacyHandler = async ({ verb }) => {
       if (verb !== 'validate') return { exitCode: 0, data: {}, warnings: [], items: [] };
-      if (phase === 'baseline') return { exitCode: 0, data: { valid: true }, warnings: [{ code: 'legacy', message: '旧提示' }], items: [] };
-      if (phase === 'same') return { exitCode: 0, data: { valid: true }, warnings: [{ code: 'legacy', message: '旧提示' }], items: [] };
-      return { exitCode: 0, data: { valid: true }, warnings: [{ code: 'legacy', message: '旧提示' }, { code: 'new', message: '结构新增告警' }], items: [] };
+      if (phase === 'baseline')
+        return {
+          exitCode: 0,
+          data: { valid: true },
+          warnings: [{ code: 'legacy', message: '旧提示' }],
+          items: [],
+        };
+      if (phase === 'same')
+        return {
+          exitCode: 0,
+          data: { valid: true },
+          warnings: [{ code: 'legacy', message: '旧提示' }],
+          items: [],
+        };
+      return {
+        exitCode: 0,
+        data: { valid: true },
+        warnings: [
+          { code: 'legacy', message: '旧提示' },
+          { code: 'new', message: '结构新增告警' },
+        ],
+        items: [],
+      };
     };
     cli.handler = legacyHandler;
     await mutate(t, async () => {
@@ -88,7 +118,8 @@ test('第二步失败整批回滚；新增告警/退出码 2 均还原草稿', a
     phase = 'baseline';
     cli.handler = async ({ verb }) => {
       if (verb !== 'validate') return { exitCode: 0, data: {}, warnings: [], items: [] };
-      if (phase === 'baseline') return { exitCode: 0, data: { valid: true }, warnings: [], items: [] };
+      if (phase === 'baseline')
+        return { exitCode: 0, data: { valid: true }, warnings: [], items: [] };
       return { exitCode: 0, data: { valid: false, errors: ['XML 损坏'] }, warnings: [], items: [] };
     };
     await assert.rejects(
@@ -126,7 +157,10 @@ test('恢复前保护当前稿；检查点篡改/磁盘失败不覆盖历史版�
     assert.equal(list1b[0].sha256, v0);
     // 唯一编号：删除第二份磁盘文件后版本号仍不复用已有编号
     const cps = await checkpoint(t, { task: t.taskId, action: 'list' });
-    assert.deepEqual(cps.map((c) => c.version), [1, 2]);
+    assert.deepEqual(
+      cps.map((c) => c.version),
+      [1, 2],
+    );
 
     // 修改当前稿到 B
     await writeFile(t.workFile, 'B-current');
@@ -149,8 +183,14 @@ test('恢复前保护当前稿；检查点篡改/磁盘失败不覆盖历史版�
     );
     assert.equal(await sha256File(t.workFile), current);
     // 非法版本
-    await assert.rejects(checkpoint(t, { task: t.taskId, action: 'restore', version: 0 }), (e) => e.code === 'invalid-version');
-    await assert.rejects(checkpoint(t, { task: t.taskId, action: 'restore', version: 999 }), (e) => e.code === 'checkpoint-not-found');
+    await assert.rejects(
+      checkpoint(t, { task: t.taskId, action: 'restore', version: 0 }),
+      (e) => e.code === 'invalid-version',
+    );
+    await assert.rejects(
+      checkpoint(t, { task: t.taskId, action: 'restore', version: 999 }),
+      (e) => e.code === 'checkpoint-not-found',
+    );
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -172,7 +212,10 @@ test('恢复失败写锁并保留备份，后续写被锁住', async () => {
     );
     assert.deepEqual(await readdir(t.internal).then((x) => x.includes('write-lock.json')), true);
     // 后续写被拒绝
-    await assert.rejects(mutate(t, async () => 'x'), (e) => e.code === 'write-locked');
+    await assert.rejects(
+      mutate(t, async () => 'x'),
+      (e) => e.code === 'write-locked',
+    );
     // 手工还原备份文件仍可恢复源内容
     await writeFile(lastGoodPath(t), 'v0-content');
     assert.equal(await sha256File(t.workFile), before);

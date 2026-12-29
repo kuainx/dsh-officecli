@@ -7,7 +7,18 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
 import { writeLedgerAtomic, type Delivery } from './ledger.js';
@@ -35,7 +46,10 @@ function commitsRoot(ctx: Context): string {
 }
 
 function lockKey(sourcePath: string): string {
-  const norm = process.platform === 'win32' ? path.resolve(sourcePath).toLowerCase() : path.resolve(sourcePath);
+  const norm =
+    process.platform === 'win32'
+      ? path.resolve(sourcePath).toLowerCase()
+      : path.resolve(sourcePath);
   return createHash('sha256').update(norm).digest('hex');
 }
 
@@ -75,7 +89,8 @@ async function acquireLock(ctx: Context, sourcePath: string): Promise<LockHandle
       return { path: lockPath, token };
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-      if (ctx.lockActive && ctx.lockActive(lockPath)) throw fail('source-locked', `原件正在被另一替换事务处理：${sourcePath}`);
+      if (ctx.lockActive && ctx.lockActive(lockPath))
+        throw fail('source-locked', `原件正在被另一替换事务处理：${sourcePath}`);
       let info: { pid?: number; token?: string } = {};
       try {
         info = JSON.parse(await readFile(lockPath, 'utf8')) as typeof info;
@@ -154,7 +169,9 @@ function insideDir(child: string, parent: string): boolean {
 }
 
 /** 校验并读取事务日志；路径字段必须局限在事务目录内。 */
-async function readJournal(txDir: string): Promise<{ journal: CommitJournal; valid: boolean; problem?: string }> {
+async function readJournal(
+  txDir: string,
+): Promise<{ journal: CommitJournal; valid: boolean; problem?: string }> {
   const file = path.join(txDir, 'journal.json');
   let parsed: Partial<CommitJournal>;
   try {
@@ -187,14 +204,21 @@ async function cleanupTx(txDir: string): Promise<void> {
 
 export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<Delivery> {
   if (t.mode !== 'edit' || !t.workspaceDir) throw fail('tool-denied', '只有编辑任务可以替换原件');
-  if (confirm !== true) throw fail('confirm-required', '就地替换原件必须显式传入布尔 confirm: true');
+  if (confirm !== true)
+    throw fail('confirm-required', '就地替换原件必须显式传入布尔 confirm: true');
   const platform = ctx.platform ?? process.platform;
   if (platform !== 'win32') {
-    throw fail('recycle-unavailable', '仅 Windows 支持回收站替换；当前平台请使用 officecli_deliver 另存');
+    throw fail(
+      'recycle-unavailable',
+      '仅 Windows 支持回收站替换；当前平台请使用 officecli_deliver 另存',
+    );
   }
   // 审批：不得以 confirm 本身冒充用户同意；必须由宿主/适配层提供可信审批。
   if (typeof ctx.approveReplace !== 'function') {
-    throw fail('approval-required', '缺少宿主替换审批通道；外部 MCP 默认禁用 replace，请改用 deliver');
+    throw fail(
+      'approval-required',
+      '缺少宿主替换审批通道；外部 MCP 默认禁用 replace，请改用 deliver',
+    );
   }
   const sourcePath = t.source.path;
   // 审批前固定候选哈希：审批、校验、备份与发布必须针对同一份候选字节，
@@ -344,9 +368,11 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
   }
 }
 
-type RecoveryOutcome = { noise: string[]; recovered: number };
-
-async function restoreBackupExclusive(backupPath: string, sourcePath: string, expectedHash: string): Promise<boolean> {
+async function restoreBackupExclusive(
+  backupPath: string,
+  sourcePath: string,
+  expectedHash: string,
+): Promise<boolean> {
   try {
     await copyFile(backupPath, sourcePath, fsConstants.COPYFILE_EXCL);
   } catch {
@@ -359,7 +385,9 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
   const root = commitsRoot(ctx);
   let entries: string[] = [];
   try {
-    entries = await readdir(root, { withFileTypes: true }).then((items) => items.filter((d) => d.isDirectory() && d.name.startsWith('tx-')).map((d) => d.name));
+    entries = await readdir(root, { withFileTypes: true }).then((items) =>
+      items.filter((d) => d.isDirectory() && d.name.startsWith('tx-')).map((d) => d.name),
+    );
   } catch {
     return [];
   }
@@ -375,7 +403,9 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
     try {
       lock = await acquireLock(ctx, journal.sourcePath);
     } catch (err) {
-      reports.push(`事务 ${journal.txId} 未恢复（锁占用）：${err instanceof Error ? err.message : String(err)}`);
+      reports.push(
+        `事务 ${journal.txId} 未恢复（锁占用）：${err instanceof Error ? err.message : String(err)}`,
+      );
       continue;
     }
     try {
@@ -386,7 +416,9 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
       const srcExists = Boolean(await statRegular(journal.sourcePath));
       const srcHash = srcExists ? await hashIfFile(journal.sourcePath) : null;
       const conflict = (detail: string): void => {
-        reports.push(`事务 ${journal.txId} 存在冲突已保留证据（${detail}）；备份：${journal.backupPath}`);
+        reports.push(
+          `事务 ${journal.txId} 存在冲突已保留证据（${detail}）；备份：${journal.backupPath}`,
+        );
       };
       const finalize = async (msg: string): Promise<void> => {
         await cleanupTx(txDir);
@@ -403,7 +435,11 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
           conflict('恢复授权被拒绝');
           return false;
         }
-        const ok = await restoreBackupExclusive(journal.backupPath, journal.sourcePath, journal.sourceHash);
+        const ok = await restoreBackupExclusive(
+          journal.backupPath,
+          journal.sourcePath,
+          journal.sourceHash,
+        );
         if (!ok) {
           conflict('独占还原原件失败（目标可能已被占用）');
           return false;

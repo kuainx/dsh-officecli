@@ -7,10 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DOMParser } from '@xmldom/xmldom';
 import { indexDocx, locate, M_NS } from '../lib/src/core/docx/index.js';
-import { buildDocx, partXml, relsXml, REL_TYPE, zipEntries, wrapBody } from './fixtures/docx.mjs';
-
-const W_OPEN =
-  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">';
+import { buildDocx, partXml, relsXml, REL_TYPE, wrapBody } from './fixtures/docx.mjs';
 
 async function indexBytes(bytes) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-docx-index-'));

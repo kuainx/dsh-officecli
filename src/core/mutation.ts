@@ -38,7 +38,10 @@ export async function validateDraft(t: Task): Promise<string[]> {
   if (data && typeof data === 'object' && !Array.isArray(data)) {
     const obj = data as Record<string, unknown>;
     if (obj.valid === false || obj.success === false) {
-      throw fail('validation-failed', `草稿结构校验未通过：${warningMessages(res).join('; ') || 'valid=false'}`);
+      throw fail(
+        'validation-failed',
+        `草稿结构校验未通过：${warningMessages(res).join('; ') || 'valid=false'}`,
+      );
     }
     if (Array.isArray(obj.errors) && obj.errors.length > 0) {
       throw fail('validation-failed', `草稿结构校验未通过：${warningMessages(res).join('; ')}`);
@@ -67,13 +70,19 @@ async function assertNotWriteLocked(t: Task): Promise<void> {
     let backup = lastGoodPath(t);
     let detail = '';
     try {
-      const info = JSON.parse(await readFile(marker, 'utf8')) as { backupPath?: string; reason?: string };
+      const info = JSON.parse(await readFile(marker, 'utf8')) as {
+        backupPath?: string;
+        reason?: string;
+      };
       if (info.backupPath) backup = info.backupPath;
       detail = info.reason ? `：${info.reason}` : '';
     } catch {
       // 标记损坏仍视为锁定。
     }
-    throw fail('write-locked', `上次回滚失败，已锁定后续写以保护备份${detail}；请人工恢复：${backup}`);
+    throw fail(
+      'write-locked',
+      `上次回滚失败，已锁定后续写以保护备份${detail}；请人工恢复：${backup}`,
+    );
   }
 }
 
@@ -104,7 +113,12 @@ async function createLastGood(t: Task): Promise<{ path: string; sha256: string }
   return { path: dest, sha256: sha };
 }
 
-async function rollbackOrLock(t: Task, backupPath: string, backupSha: string, cause: unknown): Promise<never> {
+async function rollbackOrLock(
+  t: Task,
+  backupPath: string,
+  backupSha: string,
+  cause: unknown,
+): Promise<never> {
   try {
     const restored = await restoreFromFile(t, backupPath);
     if (restored !== backupSha) throw new Error('恢复后哈希仍不匹配');
@@ -119,12 +133,20 @@ async function rollbackOrLock(t: Task, backupPath: string, backupSha: string, ca
       `${JSON.stringify({ backupPath, reason, at: new Date().toISOString() }, null, 2)}\n`,
       'utf8',
     ).catch(() => undefined);
-    throw fail('rollback-failed', `回滚草稿失败，已锁定后续写并保留备份：${backupPath}（原因：${reason}）`, backupPath);
+    throw fail(
+      'rollback-failed',
+      `回滚草稿失败，已锁定后续写并保留备份：${backupPath}（原因：${reason}）`,
+      backupPath,
+    );
   }
 }
 
 function isCliResult(value: unknown): value is CliResult {
-  return Boolean(value) && typeof value === 'object' && typeof (value as { exitCode?: unknown }).exitCode === 'number';
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as { exitCode?: unknown }).exitCode === 'number'
+  );
 }
 
 export async function mutate<T>(t: Task, fn: () => Promise<T>): Promise<T> {
@@ -145,11 +167,22 @@ export async function mutate<T>(t: Task, fn: () => Promise<T>): Promise<T> {
   // 结构化写入结果带 exitCode=2（警告落盘）一律回滚，避免半成品或静默有损。
   if (isCliResult(result)) {
     if (result.exitCode === 2) {
-      const detail = result.warnings.map((w) => `${w.code}:${w.message}`).join('; ') || '退出码 2（警告）';
-      return rollbackOrLock(t, backup.path, backup.sha256, fail('mutation-warning', `写入产生警告，已回滚草稿：${detail}`));
+      const detail =
+        result.warnings.map((w) => `${w.code}:${w.message}`).join('; ') || '退出码 2（警告）';
+      return rollbackOrLock(
+        t,
+        backup.path,
+        backup.sha256,
+        fail('mutation-warning', `写入产生警告，已回滚草稿：${detail}`),
+      );
     }
     if (result.exitCode !== 0) {
-      return rollbackOrLock(t, backup.path, backup.sha256, fail('mutation-failed', `写入失败（退出码 ${result.exitCode}），已回滚草稿`));
+      return rollbackOrLock(
+        t,
+        backup.path,
+        backup.sha256,
+        fail('mutation-failed', `写入失败（退出码 ${result.exitCode}），已回滚草稿`),
+      );
     }
   }
 

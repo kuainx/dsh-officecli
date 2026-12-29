@@ -1,17 +1,19 @@
 // T09：关闭、保留与三道清理安全闸门测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, rm, writeFile, mkdir, symlink, readdir } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTasks } from '../lib/src/core/tasks.js';
 import { deliver } from '../lib/src/core/deliver.js';
 import { checkpoint } from '../lib/src/core/checkpoint.js';
-import { sha256File } from '../lib/src/core/paths.js';
 import { createFakeTaskContext, writeFakeDoc, createFakeRuntime } from './fixtures/task.mjs';
 
 async function exists(p) {
-  return access(p).then(() => true, () => false);
+  return access(p).then(
+    () => true,
+    () => false,
+  );
 }
 
 async function setup(mode = 'auto', sessionId = 's') {
@@ -19,7 +21,12 @@ async function setup(mode = 'auto', sessionId = 's') {
   const file = await writeFakeDoc(base, '文档.docx', 'source-v1');
   const runtime = createFakeRuntime({ cleanupMode: mode });
   const tasks = createTasks();
-  const ctx = createFakeTaskContext({ sessionId, cwd: base, home: path.join(base, 'home'), runtime });
+  const ctx = createFakeTaskContext({
+    sessionId,
+    cwd: base,
+    home: path.join(base, 'home'),
+    runtime,
+  });
   const t = await tasks.open(ctx, file, 'edit');
   await writeFile(t.workFile, 'draft-v2');
   return { base, file, tasks, ctx, t, runtime };
@@ -135,7 +142,11 @@ test('未知文件、内部未登记文件、污染台账、目录联接均保�
     await mkdir(outside);
     let linked = true;
     try {
-      await symlink(outside, path.join(s.t.workspaceDir, '.internal', 'preview-cache'), process.platform === 'win32' ? 'junction' : 'dir');
+      await symlink(
+        outside,
+        path.join(s.t.workspaceDir, '.internal', 'preview-cache'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
     } catch {
       linked = false;
     }
@@ -167,7 +178,12 @@ test('断线关闭不合成 discard；只读临时目录清理；会话间互不
   const s = await setup('on', 'sess-1');
   try {
     const tasks = s.tasks;
-    const ctx2 = createFakeTaskContext({ sessionId: 'sess-2', cwd: s.base, home: s.t.home, runtime: s.runtime });
+    const ctx2 = createFakeTaskContext({
+      sessionId: 'sess-2',
+      cwd: s.base,
+      home: s.t.home,
+      runtime: s.runtime,
+    });
     const ro = await tasks.open(ctx2, s.file, 'read');
     const rw2 = await tasks.open(ctx2, s.file, 'edit');
     assert.ok(await exists(path.dirname(ro.workFile)));

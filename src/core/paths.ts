@@ -39,7 +39,8 @@ export async function resolveDocument(input: string, cwd: string): Promise<Sourc
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') throw fail('not-found', `找不到文件：${abs}`);
-    if (code === 'EACCES' || code === 'EPERM') throw fail('permission-denied', `没有权限访问文件：${abs}`);
+    if (code === 'EACCES' || code === 'EPERM')
+      throw fail('permission-denied', `没有权限访问文件：${abs}`);
     throw fail('path-invalid', `无法读取文件信息：${abs}`);
   }
   if (!info.isFile()) throw fail('not-a-file', `不是常规文件：${abs}`);

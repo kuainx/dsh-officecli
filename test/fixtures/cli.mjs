@@ -39,13 +39,18 @@ export function createFakeSpawn(handler) {
           if (Buffer.isBuffer(chunk) || typeof chunk === 'string') {
             if (Buffer.isBuffer(chunk)) {
               // 将 Buffer 拆成多段字节，测试跨块 UTF-8。
-              for (let i = 0; i < chunk.length; i += 2) child.stdout.emit('data', chunk.subarray(i, i + 2));
+              for (let i = 0; i < chunk.length; i += 2)
+                child.stdout.emit('data', chunk.subarray(i, i + 2));
             } else {
               child.stdout.emit('data', Buffer.from(chunk, 'utf8'));
             }
           }
         }
-        for (const chunk of result?.stderr ?? []) child.stderr.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+        for (const chunk of result?.stderr ?? [])
+          child.stderr.emit(
+            'data',
+            Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'),
+          );
         if (result?.error) child.emit('error', result.error);
         const resultCode = result && 'code' in result ? result.code : 0;
         child.exitCode = resultCode;

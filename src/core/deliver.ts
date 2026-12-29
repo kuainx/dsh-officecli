@@ -22,13 +22,21 @@ function validateFileName(name: string, format: string): void {
   if (typeof name !== 'string' || name.length === 0 || name.length > 200) {
     throw fail('invalid-file-name', 'fileName 必须是非空且不超过 200 字符');
   }
+  // oxlint-disable-next-line no-control-regex -- 拒绝文件名中的控制字符与非法路径分隔符
   if (/[<>:"/\\|?*\u0000-\u001f]/.test(name) || name.includes('/') || name.includes('\\')) {
-    throw fail('invalid-file-name', `fileName 不得包含路径分隔符或非法字符：${JSON.stringify(name)}`);
+    throw fail(
+      'invalid-file-name',
+      `fileName 不得包含路径分隔符或非法字符：${JSON.stringify(name)}`,
+    );
   }
   if (name === '.' || name === '..' || /[ .]$/.test(name)) {
-    throw fail('invalid-file-name', `fileName 不能以点或空格结尾，也不能是 . / ..：${JSON.stringify(name)}`);
+    throw fail(
+      'invalid-file-name',
+      `fileName 不能以点或空格结尾，也不能是 . / ..：${JSON.stringify(name)}`,
+    );
   }
-  if (RESERVED_NAME.test(name)) throw fail('invalid-file-name', `fileName 是 Windows 保留设备名：${name}`);
+  if (RESERVED_NAME.test(name))
+    throw fail('invalid-file-name', `fileName 是 Windows 保留设备名：${name}`);
   const ext = path.extname(name).toLowerCase();
   if (ext !== `.${format}`) {
     throw fail('invalid-file-name', `fileName 扩展名必须与源文档一致（.${format}）：${name}`);
@@ -86,7 +94,10 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
       await copyFile(t.workFile, candidate, fsConstants.COPYFILE_EXCL);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue;
-      throw fail('deliver-failed', `复制交付文件失败：${candidate}（${err instanceof Error ? err.message : String(err)}）`);
+      throw fail(
+        'deliver-failed',
+        `复制交付文件失败：${candidate}（${err instanceof Error ? err.message : String(err)}）`,
+      );
     }
     const actual = await sha256File(candidate);
     const size = (await stat(candidate)).size;
@@ -107,5 +118,8 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
     t.ledger = ledger;
     return delivery;
   }
-  throw fail('name-exhausted', `同名文件已达到 (99) 上限，请更换 fileName 或先清理旧文件：${fileName}`);
+  throw fail(
+    'name-exhausted',
+    `同名文件已达到 (99) 上限，请更换 fileName 或先清理旧文件：${fileName}`,
+  );
 }

@@ -110,9 +110,14 @@ test('审批/确认/哈希/锁/平台门禁全部先于回收，成功替换并�
     assert.equal(ledger.deliveries[0].sha256, d.sha256);
     assert.equal(t.source.sha256, d.sha256);
     // 事务日志与锁已清理
-    const entries = await readdir(path.join(home, 'commits'), { withFileTypes: true }).catch(() => []);
+    const entries = await readdir(path.join(home, 'commits'), { withFileTypes: true }).catch(
+      () => [],
+    );
     assert.equal(entries.filter((e) => e.name.startsWith('tx-')).length, 0);
-    assert.equal(entries.some((e) => e.name === 'locks' && false), false);
+    assert.equal(
+      entries.some((e) => e.name === 'locks' && false),
+      false,
+    );
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -163,8 +168,16 @@ test('回收失败不覆盖原件；回收后中断不覆盖后来者且保留�
     const t2 = await tasks.open(ctxCrash, file, 'edit');
     await writeFile(t2.workFile, 'candidate-v3');
     await assert.rejects(replace(ctxCrash, t2, true), /模拟进程崩溃/);
-    assert.equal((await readdir(path.join(home, 'commits')).catch(() => [])).filter((x) => x.startsWith('tx-')).length, 1);
-    const txDir = path.join(home, 'commits', (await readdir(path.join(home, 'commits'))).find((x) => x.startsWith('tx-')));
+    assert.equal(
+      (await readdir(path.join(home, 'commits')).catch(() => [])).filter((x) => x.startsWith('tx-'))
+        .length,
+      1,
+    );
+    const txDir = path.join(
+      home,
+      'commits',
+      (await readdir(path.join(home, 'commits'))).find((x) => x.startsWith('tx-')),
+    );
     const backupFile = path.join(txDir, 'backup.docx');
     assert.equal(await readFile(backupFile, 'utf8'), 'original-v1');
 
@@ -173,7 +186,10 @@ test('回收失败不覆盖原件；回收后中断不覆盖后来者且保留�
     const thirdPartyHash = await sha256File(file);
     const reports = await recoverCommits(ctxCrash);
     assert.equal(await sha256File(file), thirdPartyHash, '后来者文件不得被覆盖');
-    assert.ok(reports.some((r) => r.includes('冲突') && r.includes('backup.docx')) || reports.some((r) => r.includes('占用') && r.includes('backup.docx')));
+    assert.ok(
+      reports.some((r) => r.includes('冲突') && r.includes('backup.docx')) ||
+        reports.some((r) => r.includes('占用') && r.includes('backup.docx')),
+    );
     assert.ok(await access(backupFile).then(() => true), '备份仍保留');
     assert.equal(await readFile(backupFile, 'utf8'), 'original-v1');
   } finally {
@@ -238,17 +254,20 @@ test('恢复不信任可疑日志外部路径，且无权限时保留证据', as
     const home = path.join(base, 'home');
     const txDir = path.join(home, 'commits', 'tx-evil');
     await mkdir(txDir, { recursive: true });
-    await writeFile(path.join(txDir, 'journal.json'), JSON.stringify({
-      txId: 'evil',
-      sourcePath: path.join(base, 'victim.docx'),
-      sourceHash: 'a'.repeat(64),
-      candidateHash: 'b'.repeat(64),
-      backupPath: 'C:/outside/backup.docx',
-      candidatePath: path.join(txDir, 'candidate.docx'),
-      state: 'recycled',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    }));
+    await writeFile(
+      path.join(txDir, 'journal.json'),
+      JSON.stringify({
+        txId: 'evil',
+        sourcePath: path.join(base, 'victim.docx'),
+        sourceHash: 'a'.repeat(64),
+        candidateHash: 'b'.repeat(64),
+        backupPath: 'C:/outside/backup.docx',
+        candidatePath: path.join(txDir, 'candidate.docx'),
+        state: 'recycled',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+    );
     await writeFile(path.join(base, 'victim.docx'), 'untouched');
     const ctx = createFakeTaskContext({ sessionId: 'r', cwd: base, home, platform: 'win32' });
     const reports = await recoverCommits(ctx);
@@ -302,7 +321,8 @@ test('prepared 时复核源、草稿和快照，任一被改都在回收前拒�
         if (stage !== 'prepared') return;
         if (target === 'draft') await writeFile(t.workFile, 'draft-tampered-at-prepared');
         if (target === 'source') await writeFile(file, 'source-tampered-at-prepared');
-        if (target === 'snapshot') await writeFile(tx.candidatePath, 'snapshot-tampered-at-prepared');
+        if (target === 'snapshot')
+          await writeFile(tx.candidatePath, 'snapshot-tampered-at-prepared');
       };
       const expectedCode = target === 'source' ? 'source-changed' : 'candidate-changed';
       await assert.rejects(replace(ctx, t, true), (e) => e.code === expectedCode);
@@ -505,7 +525,8 @@ function createFakeRecycleSystem(base, options = {}) {
     },
     async deleteToRecycle(p, expectedHash) {
       state.deleteCalls.push(p);
-      if (typeof options.onDelete === 'function') return await options.onDelete(p, state, expectedHash);
+      if (typeof options.onDelete === 'function')
+        return await options.onDelete(p, state, expectedHash);
       const content = await readFile(p);
       const internalPath = path.join(binDir, `$R-${state.bin.length + 1}${path.extname(p)}`);
       await mkdir(binDir, { recursive: true });
@@ -543,7 +564,11 @@ test('回收前拒绝不支持/不可核实的卷与能力，不进入删除', a
     ['路径被重定向', { realpath: async (p) => `${p}.redirected` }],
   ];
   for (const [name, overrides] of cases) {
-    assert.equal(typeof recycleModule.recycleWithSystem, 'function', '回收适配器缺少可注入系统边界');
+    assert.equal(
+      typeof recycleModule.recycleWithSystem,
+      'function',
+      '回收适配器缺少可注入系统边界',
+    );
     const { base, file } = await setup();
     try {
       const expectedHash = await sha256File(file);
@@ -960,87 +985,94 @@ test(
   '生产 JSON 边界：items 缺失/null/非数组不等于空数组，前快照异常止于删除前，事后异常不确认',
   { skip: process.platform !== 'win32' },
   async () => {
-  const beforeMalformed = [
-    ['缺失 items', { ok: true }],
-    ['items 为 null', { ok: true, items: null }],
-    [
-      'items 为对象',
-      {
-        ok: true,
-        items: { internalPath: 'C:\\fake\\$R-old.docx', deletedFrom: 'C:\\fake', name: 'old.docx' },
-      },
-    ],
-  ];
-  for (const [name, payload] of beforeMalformed) {
-    const { base, file } = await setup();
-    const expectedHash = await sha256File(file);
-    const double = createSpawnDouble(async (call) => {
-      const kind = scriptKind(call);
-      if (kind === 'volume') return { stdout: productionVolumeJson(file) };
-      if (kind === 'list') return { stdout: JSON.stringify(payload) };
-      if (kind === 'delete') return { stdout: '{"ok":true}' };
-      return { stdout: '', code: 1 };
-    });
-    try {
-      await assert.rejects(
-        recycleModule.recycle(file, { expectedHash }),
-        (e) => e.code === 'recycle-unavailable',
-        `前快照 ${name} 应拒绝`,
-      );
-      assert.deepEqual(
-        double.calls.map(scriptKind),
-        ['volume', 'list'],
-        `前快照 ${name} 异常必须止于删除前`,
-      );
-    } finally {
-      double.restore();
-      await rm(base, { recursive: true, force: true });
+    const beforeMalformed = [
+      ['缺失 items', { ok: true }],
+      ['items 为 null', { ok: true, items: null }],
+      [
+        'items 为对象',
+        {
+          ok: true,
+          items: {
+            internalPath: 'C:\\fake\\$R-old.docx',
+            deletedFrom: 'C:\\fake',
+            name: 'old.docx',
+          },
+        },
+      ],
+    ];
+    for (const [name, payload] of beforeMalformed) {
+      const { base, file } = await setup();
+      const expectedHash = await sha256File(file);
+      const double = createSpawnDouble(async (call) => {
+        const kind = scriptKind(call);
+        if (kind === 'volume') return { stdout: productionVolumeJson(file) };
+        if (kind === 'list') return { stdout: JSON.stringify(payload) };
+        if (kind === 'delete') return { stdout: '{"ok":true}' };
+        return { stdout: '', code: 1 };
+      });
+      try {
+        await assert.rejects(
+          recycleModule.recycle(file, { expectedHash }),
+          (e) => e.code === 'recycle-unavailable',
+          `前快照 ${name} 应拒绝`,
+        );
+        assert.deepEqual(
+          double.calls.map(scriptKind),
+          ['volume', 'list'],
+          `前快照 ${name} 异常必须止于删除前`,
+        );
+      } finally {
+        double.restore();
+        await rm(base, { recursive: true, force: true });
+      }
     }
-  }
 
-  const afterMalformed = [
-    ['缺失 items', { ok: true }],
-    ['items 为 null', { ok: true, items: null }],
-    ['items 为对象', null],
-  ];
-  for (const [name, payload] of afterMalformed) {
-    const { base, file } = await setup();
-    const expectedHash = await sha256File(file);
-    const binDir = path.join(base, 'fake-bin');
-    await mkdir(binDir, { recursive: true });
-    const binFile = path.join(binDir, '$R-after.docx');
-    await writeFile(binFile, 'original-v1');
-    const response =
-      payload ?? {
+    const afterMalformed = [
+      ['缺失 items', { ok: true }],
+      ['items 为 null', { ok: true, items: null }],
+      ['items 为对象', null],
+    ];
+    for (const [name, payload] of afterMalformed) {
+      const { base, file } = await setup();
+      const expectedHash = await sha256File(file);
+      const binDir = path.join(base, 'fake-bin');
+      await mkdir(binDir, { recursive: true });
+      const binFile = path.join(binDir, '$R-after.docx');
+      await writeFile(binFile, 'original-v1');
+      const response = payload ?? {
         ok: true,
-        items: { internalPath: binFile, deletedFrom: path.dirname(file), name: path.basename(file) },
+        items: {
+          internalPath: binFile,
+          deletedFrom: path.dirname(file),
+          name: path.basename(file),
+        },
       };
-    let listCount = 0;
-    const double = createSpawnDouble(async (call) => {
-      const kind = scriptKind(call);
-      if (kind === 'volume') return { stdout: productionVolumeJson(file) };
-      if (kind === 'list') {
-        listCount += 1;
-        return { stdout: JSON.stringify(listCount === 1 ? { ok: true, items: [] } : response) };
+      let listCount = 0;
+      const double = createSpawnDouble(async (call) => {
+        const kind = scriptKind(call);
+        if (kind === 'volume') return { stdout: productionVolumeJson(file) };
+        if (kind === 'list') {
+          listCount += 1;
+          return { stdout: JSON.stringify(listCount === 1 ? { ok: true, items: [] } : response) };
+        }
+        if (kind === 'delete') {
+          await rm(file, { force: true });
+          return { stdout: '{"ok":true}' };
+        }
+        return { stdout: '', code: 1 };
+      });
+      try {
+        await assert.rejects(
+          recycleModule.recycle(file, { expectedHash }),
+          (e) => e.code === 'recycle-unverified',
+          `事后 ${name} 不应确认`,
+        );
+        assert.ok(double.calls.some((call) => scriptKind(call) === 'delete'));
+      } finally {
+        double.restore();
+        await rm(base, { recursive: true, force: true });
       }
-      if (kind === 'delete') {
-        await rm(file, { force: true });
-        return { stdout: '{"ok":true}' };
-      }
-      return { stdout: '', code: 1 };
-    });
-    try {
-      await assert.rejects(
-        recycleModule.recycle(file, { expectedHash }),
-        (e) => e.code === 'recycle-unverified',
-        `事后 ${name} 不应确认`,
-      );
-      assert.ok(double.calls.some((call) => scriptKind(call) === 'delete'));
-    } finally {
-      double.restore();
-      await rm(base, { recursive: true, force: true });
     }
-  }
   },
 );
 
@@ -1048,24 +1080,109 @@ test(
   '生产删除脚本经环境变量接收原件哈希并在 DeleteFile 前校验；失败不得声称未执行删除',
   { skip: process.platform !== 'win32' },
   async () => {
-  {
+    {
+      const { base, file } = await setup();
+      const expectedHash = await sha256File(file);
+      const binDir = path.join(base, 'fake-bin');
+      await mkdir(binDir, { recursive: true });
+      const binFile = path.join(binDir, '$R-原件.docx');
+      const double = createSpawnDouble(async (call) => {
+        const kind = scriptKind(call);
+        if (kind === 'volume') return { stdout: productionVolumeJson(file) };
+        if (kind === 'list') {
+          const deleted = double.calls.some((c) => scriptKind(c) === 'delete');
+          if (!deleted) return { stdout: JSON.stringify({ ok: true, items: [] }) };
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              items: [
+                {
+                  internalPath: binFile,
+                  deletedFrom: path.dirname(file),
+                  name: path.basename(file),
+                },
+              ],
+            }),
+          };
+        }
+        if (kind === 'delete') {
+          await writeFile(binFile, await readFile(file));
+          await rm(file, { force: true });
+          return { stdout: '{"ok":true}' };
+        }
+        return { stdout: '', code: 1 };
+      });
+      try {
+        await recycleModule.recycle(file, { expectedHash });
+        const deleteCall = double.calls.find((call) => scriptKind(call) === 'delete');
+        assert.ok(deleteCall, '应调用删除脚本');
+        assert.equal(deleteCall.options.env.DSH_OFFICECLI_RECYCLE_HASH, expectedHash);
+        assert.equal(deleteCall.options.env.DSH_OFFICECLI_RECYCLE_PATH, file);
+        const script = String(deleteCall.args[deleteCall.args.length - 1]);
+        const hashAt = script.indexOf('DSH_OFFICECLI_RECYCLE_HASH');
+        const deleteAt = script.indexOf('DeleteFile');
+        assert.ok(hashAt >= 0 && deleteAt > hashAt, '删除脚本必须在 DeleteFile 前校验哈希');
+        assert.ok(script.includes('GetFullPath'), '删除脚本必须校验原件路径');
+        const vbAt = script.indexOf('Add-Type -AssemblyName Microsoft.VisualBasic');
+        assert.ok(vbAt >= 0, '删除脚本必须加载 Microsoft.VisualBasic');
+        assert.ok(vbAt < script.indexOf('GetFullPath'), '组件加载必须先于最后一次路径校验');
+        assert.ok(vbAt < script.indexOf('$hash -ne $expected'), '组件加载必须先于最后一次哈希校验');
+        const volumeCall = double.calls.find((call) => scriptKind(call) === 'volume');
+        const volumeScript = String(volumeCall.args[volumeCall.args.length - 1]);
+        assert.ok(volumeScript.includes('GetVolumePathName'), '卷脚本必须核对实际卷根');
+      } finally {
+        double.restore();
+        await rm(base, { recursive: true, force: true });
+      }
+    }
+    {
+      const { base, file } = await setup();
+      const expectedHash = await sha256File(file);
+      const double = createSpawnDouble(async (call) => {
+        const kind = scriptKind(call);
+        if (kind === 'volume') return { stdout: productionVolumeJson(file) };
+        if (kind === 'list') return { stdout: JSON.stringify({ ok: true, items: [] }) };
+        if (kind === 'delete') return { stdout: '{"ok":false,"error":"hash-changed"}', code: 5 };
+        return { stdout: '', code: 1 };
+      });
+      try {
+        await assert.rejects(recycleModule.recycle(file, { expectedHash }), (e) => {
+          assert.equal(e.code, 'recycle-unavailable');
+          assert.doesNotMatch(e.message, /未执行永久删除/);
+          assert.match(e.message, /人工核对|无法确认/);
+          return true;
+        });
+      } finally {
+        double.restore();
+        await rm(base, { recursive: true, force: true });
+      }
+    }
+  },
+);
+
+test(
+  '生产 PowerShell 输出按 UTF-8 流解码，跨块汉字不被拆坏',
+  { skip: process.platform !== 'win32' },
+  async () => {
     const { base, file } = await setup();
     const expectedHash = await sha256File(file);
     const binDir = path.join(base, 'fake-bin');
     await mkdir(binDir, { recursive: true });
     const binFile = path.join(binDir, '$R-原件.docx');
+    const afterJson = JSON.stringify({
+      ok: true,
+      items: [{ internalPath: binFile, deletedFrom: path.dirname(file), name: '原件' }],
+    });
+    const buffer = Buffer.from(afterJson, 'utf8');
+    const splitAt = buffer.indexOf(Buffer.from('原', 'utf8')) + 1;
+    let listCount = 0;
     const double = createSpawnDouble(async (call) => {
       const kind = scriptKind(call);
       if (kind === 'volume') return { stdout: productionVolumeJson(file) };
       if (kind === 'list') {
-        const deleted = double.calls.some((c) => scriptKind(c) === 'delete');
-        if (!deleted) return { stdout: JSON.stringify({ ok: true, items: [] }) };
-        return {
-          stdout: JSON.stringify({
-            ok: true,
-            items: [{ internalPath: binFile, deletedFrom: path.dirname(file), name: path.basename(file) }],
-          }),
-        };
+        listCount += 1;
+        if (listCount === 1) return { stdout: JSON.stringify({ ok: true, items: [] }) };
+        return { chunks: [buffer.subarray(0, splitAt), buffer.subarray(splitAt)] };
       }
       if (kind === 'delete') {
         await writeFile(binFile, await readFile(file));
@@ -1076,85 +1193,10 @@ test(
     });
     try {
       await recycleModule.recycle(file, { expectedHash });
-      const deleteCall = double.calls.find((call) => scriptKind(call) === 'delete');
-      assert.ok(deleteCall, '应调用删除脚本');
-      assert.equal(deleteCall.options.env.DSH_OFFICECLI_RECYCLE_HASH, expectedHash);
-      assert.equal(deleteCall.options.env.DSH_OFFICECLI_RECYCLE_PATH, file);
-      const script = String(deleteCall.args[deleteCall.args.length - 1]);
-      const hashAt = script.indexOf('DSH_OFFICECLI_RECYCLE_HASH');
-      const deleteAt = script.indexOf('DeleteFile');
-      assert.ok(hashAt >= 0 && deleteAt > hashAt, '删除脚本必须在 DeleteFile 前校验哈希');
-      assert.ok(script.includes('GetFullPath'), '删除脚本必须校验原件路径');
-      const vbAt = script.indexOf('Add-Type -AssemblyName Microsoft.VisualBasic');
-      assert.ok(vbAt >= 0, '删除脚本必须加载 Microsoft.VisualBasic');
-      assert.ok(vbAt < script.indexOf('GetFullPath'), '组件加载必须先于最后一次路径校验');
-      assert.ok(vbAt < script.indexOf('$hash -ne $expected'), '组件加载必须先于最后一次哈希校验');
-      const volumeCall = double.calls.find((call) => scriptKind(call) === 'volume');
-      const volumeScript = String(volumeCall.args[volumeCall.args.length - 1]);
-      assert.ok(volumeScript.includes('GetVolumePathName'), '卷脚本必须核对实际卷根');
+      assert.equal(await readFile(binFile, 'utf8'), 'original-v1');
     } finally {
       double.restore();
       await rm(base, { recursive: true, force: true });
     }
-  }
-  {
-    const { base, file } = await setup();
-    const expectedHash = await sha256File(file);
-    const double = createSpawnDouble(async (call) => {
-      const kind = scriptKind(call);
-      if (kind === 'volume') return { stdout: productionVolumeJson(file) };
-      if (kind === 'list') return { stdout: JSON.stringify({ ok: true, items: [] }) };
-      if (kind === 'delete') return { stdout: '{"ok":false,"error":"hash-changed"}', code: 5 };
-      return { stdout: '', code: 1 };
-    });
-    try {
-      await assert.rejects(recycleModule.recycle(file, { expectedHash }), (e) => {
-        assert.equal(e.code, 'recycle-unavailable');
-        assert.doesNotMatch(e.message, /未执行永久删除/);
-        assert.match(e.message, /人工核对|无法确认/);
-        return true;
-      });
-    } finally {
-      double.restore();
-      await rm(base, { recursive: true, force: true });
-    }
-  }
   },
 );
-
-test('生产 PowerShell 输出按 UTF-8 流解码，跨块汉字不被拆坏', { skip: process.platform !== 'win32' }, async () => {
-  const { base, file } = await setup();
-  const expectedHash = await sha256File(file);
-  const binDir = path.join(base, 'fake-bin');
-  await mkdir(binDir, { recursive: true });
-  const binFile = path.join(binDir, '$R-原件.docx');
-  const afterJson = JSON.stringify({
-    ok: true,
-    items: [{ internalPath: binFile, deletedFrom: path.dirname(file), name: '原件' }],
-  });
-  const buffer = Buffer.from(afterJson, 'utf8');
-  const splitAt = buffer.indexOf(Buffer.from('原', 'utf8')) + 1;
-  let listCount = 0;
-  const double = createSpawnDouble(async (call) => {
-    const kind = scriptKind(call);
-    if (kind === 'volume') return { stdout: productionVolumeJson(file) };
-    if (kind === 'list') {
-      listCount += 1;
-      if (listCount === 1) return { stdout: JSON.stringify({ ok: true, items: [] }) };
-      return { chunks: [buffer.subarray(0, splitAt), buffer.subarray(splitAt)] };
-    }
-    if (kind === 'delete') {
-      await writeFile(binFile, await readFile(file));
-      await rm(file, { force: true });
-      return { stdout: '{"ok":true}' };
-    }
-    return { stdout: '', code: 1 };
-  });
-  try {
-    await recycleModule.recycle(file, { expectedHash });
-    assert.equal(await readFile(binFile, 'utf8'), 'original-v1');
-  } finally {
-    double.restore();
-    await rm(base, { recursive: true, force: true });
-  }
-});

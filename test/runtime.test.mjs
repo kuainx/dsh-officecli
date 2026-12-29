@@ -11,9 +11,11 @@ import { createRuntime, SMOKE_TIMEOUT_MS } from '../lib/src/core/runtime.js';
 
 const PE_X64 = (() => {
   const b = Buffer.alloc(2048, 0x5a);
-  b[0] = 0x4d; b[1] = 0x5a;
+  b[0] = 0x4d;
+  b[1] = 0x5a;
   b.writeUInt32LE(0x80, 0x3c);
-  b[0x80] = 0x50; b[0x81] = 0x45;
+  b[0x80] = 0x50;
+  b[0x81] = 0x45;
   b.writeUInt16LE(0x8664, 0x84);
   return b;
 })();
@@ -41,7 +43,13 @@ function fakeDownloader({ version = '1.0.166', failSmoke = new Set(), pay = PE_X
       if (!failSmoke.has(ver)) {
         // 正常版本由外层 smoke 校验
       }
-      return { tempPath, source: source || 'https://d.officecli.ai', asset, sha256: sha(payload), size: payload.length };
+      return {
+        tempPath,
+        source: source || 'https://d.officecli.ai',
+        asset,
+        sha256: sha(payload),
+        size: payload.length,
+      };
     },
   };
   return { downloader, state };
@@ -74,9 +82,12 @@ test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被�
       failSmoke: new Set(['1.0.167']),
       payFor: (v) => (v === '1.0.167' ? PE_X64 : PE_X64),
     });
-    const rt2 = createRuntime(home, baseDeps(bad.downloader, {
-      runVersion: async (bin, ver) => ({ ok: ver !== '1.0.167', output: 'bad version' }),
-    }));
+    const rt2 = createRuntime(
+      home,
+      baseDeps(bad.downloader, {
+        runVersion: async (bin, ver) => ({ ok: ver !== '1.0.167', output: 'bad version' }),
+      }),
+    );
     await assert.rejects(rt2.install('1.0.167'), (e) => /冒烟|版本/.test(e.message));
     assert.equal((await rt2.status()).settings.runtimeVersion, '1.0.166');
     const old = await rt.resolve('dsh');
@@ -140,7 +151,11 @@ test('check/rollback/configure 与 MCP 离线查找规则', async () => {
     assert.equal(fd.state.latestCalls, 1);
 
     // configure 校验设置键与取值，原子写入 settings.json
-    const next = await rt.configure({ cleanupMode: 'on', previewBackend: 'libreoffice', binarySource: '' });
+    const next = await rt.configure({
+      cleanupMode: 'on',
+      previewBackend: 'libreoffice',
+      binarySource: '',
+    });
     assert.equal(next.cleanupMode, 'on');
     const disk = JSON.parse(await readFile(path.join(home, 'settings.json'), 'utf8'));
     assert.equal(disk.previewBackend, 'libreoffice');

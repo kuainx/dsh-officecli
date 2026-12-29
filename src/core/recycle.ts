@@ -181,12 +181,16 @@ function runPowerShell(
     let stderr = '';
     const env: NodeJS.ProcessEnv = { ...process.env };
     Object.assign(env, envVars);
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-      shell: false,
-      windowsHide: true,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      {
+        shell: false,
+        windowsHide: true,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
     const timer = setTimeout(() => {
       try {
         child.kill();
@@ -261,10 +265,22 @@ function createSystemRecycle(): RecycleSystem {
       }
       return {
         driveType: numberOrNull(parsed.driveType),
-        fileSystem: typeof parsed.fileSystem === 'string' && parsed.fileSystem !== '' ? parsed.fileSystem : null,
-        volumeGuid: typeof parsed.volumeGuid === 'string' && parsed.volumeGuid !== '' ? parsed.volumeGuid : null,
-        driveLetter: typeof parsed.driveLetter === 'string' && parsed.driveLetter !== '' ? parsed.driveLetter : null,
-        volumeRoot: typeof parsed.volumeRoot === 'string' && parsed.volumeRoot !== '' ? parsed.volumeRoot : null,
+        fileSystem:
+          typeof parsed.fileSystem === 'string' && parsed.fileSystem !== ''
+            ? parsed.fileSystem
+            : null,
+        volumeGuid:
+          typeof parsed.volumeGuid === 'string' && parsed.volumeGuid !== ''
+            ? parsed.volumeGuid
+            : null,
+        driveLetter:
+          typeof parsed.driveLetter === 'string' && parsed.driveLetter !== ''
+            ? parsed.driveLetter
+            : null,
+        volumeRoot:
+          typeof parsed.volumeRoot === 'string' && parsed.volumeRoot !== ''
+            ? parsed.volumeRoot
+            : null,
         userNoRecycleFiles: boolOrNull(parsed.userNoRecycleFiles),
         systemNoRecycleFiles: boolOrNull(parsed.systemNoRecycleFiles),
         nukeOnDelete: boolOrNull(parsed.nukeOnDelete),
@@ -297,8 +313,8 @@ function createSystemRecycle(): RecycleSystem {
       if (res.code !== 0 || parsed?.ok !== true) {
         const detail =
           typeof parsed?.error === 'string'
-          ? parsed.error
-          : res.stderr.slice(0, 300) || `退出码 ${String(res.code)}`;
+            ? parsed.error
+            : res.stderr.slice(0, 300) || `退出码 ${String(res.code)}`;
         throw fail(
           'recycle-unavailable',
           `无法确认原件是否已进入回收站（请人工核对回收站并保留恢复备份）：${detail}`,
@@ -313,7 +329,10 @@ function normalizeWinPath(value: string): string {
 }
 
 function normalizeDir(value: string): string {
-  return path.resolve(value).replace(/[\\/]+$/, '').toLowerCase();
+  return path
+    .resolve(value)
+    .replace(/[\\/]+$/, '')
+    .toLowerCase();
 }
 
 function identityKey(internalPath: string): string {
@@ -363,7 +382,10 @@ function preflightVolume(info: RecycleVolumeInfo, sourcePath: string, fileSize: 
     deny('无法核实目标卷 GUID');
   }
   const root = path.parse(sourcePath).root;
-  if (typeof info.driveLetter !== 'string' || info.driveLetter.toLowerCase() !== root.replace(/[\\/]+$/, '').toLowerCase()) {
+  if (
+    typeof info.driveLetter !== 'string' ||
+    info.driveLetter.toLowerCase() !== root.replace(/[\\/]+$/, '').toLowerCase()
+  ) {
     deny('目标路径盘符与卷信息不一致');
   }
   if (
@@ -403,7 +425,10 @@ export async function recycleWithSystem(
   system: RecycleSystem,
 ): Promise<void> {
   if (system.platform !== 'win32') {
-    throw fail('recycle-unavailable', '当前平台不支持 Windows 回收站，请改用 officecli_deliver 另存');
+    throw fail(
+      'recycle-unavailable',
+      '当前平台不支持 Windows 回收站，请改用 officecli_deliver 另存',
+    );
   }
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || filePath.includes('\0')) {
     throw fail('recycle-unavailable', '回收站仅接受绝对本地路径');
@@ -416,33 +441,51 @@ export async function recycleWithSystem(
   }
   const expectedHash = options?.expectedHash;
   if (typeof expectedHash !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedHash)) {
-    throw fail('recycle-unavailable', '缺少待回收原件的哈希，无法确认原件身份；请改用 officecli_deliver 另存');
+    throw fail(
+      'recycle-unavailable',
+      '缺少待回收原件的哈希，无法确认原件身份；请改用 officecli_deliver 另存',
+    );
   }
   const sourcePath = path.resolve(filePath);
   let real: string;
   try {
     real = await system.realpath(sourcePath);
   } catch {
-    throw fail('recycle-unavailable', `无法确认原件真实路径，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`);
+    throw fail(
+      'recycle-unavailable',
+      `无法确认原件真实路径，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`,
+    );
   }
   if (normalizeWinPath(real) !== sourcePath.toLowerCase()) {
-    throw fail('recycle-unavailable', `路径经符号链接/目录联接或映射重定向，拒绝回收；请改用 officecli_deliver 另存：${sourcePath}`);
+    throw fail(
+      'recycle-unavailable',
+      `路径经符号链接/目录联接或映射重定向，拒绝回收；请改用 officecli_deliver 另存：${sourcePath}`,
+    );
   }
   let fileInfo: { isFile: boolean; size: number };
   try {
     fileInfo = await system.statFile(sourcePath);
   } catch {
-    throw fail('recycle-unavailable', `无法读取原件信息，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`);
+    throw fail(
+      'recycle-unavailable',
+      `无法读取原件信息，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`,
+    );
   }
   if (!fileInfo.isFile || !Number.isFinite(fileInfo.size) || fileInfo.size < 0) {
-    throw fail('recycle-unavailable', `只能回收常规文件，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`);
+    throw fail(
+      'recycle-unavailable',
+      `只能回收常规文件，未执行删除；请改用 officecli_deliver 另存：${sourcePath}`,
+    );
   }
   let volume: RecycleVolumeInfo;
   try {
     volume = await system.volumeInfo(sourcePath);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw fail('recycle-unavailable', `无法核实卷与回收站能力，未执行删除；请改用 officecli_deliver 另存：${detail}`);
+    throw fail(
+      'recycle-unavailable',
+      `无法核实卷与回收站能力，未执行删除；请改用 officecli_deliver 另存：${detail}`,
+    );
   }
   preflightVolume(volume, sourcePath, fileInfo.size);
 
@@ -451,7 +494,10 @@ export async function recycleWithSystem(
     before = await system.listBin();
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw fail('recycle-unavailable', `无法读取回收站现有记录，未执行删除；请改用 officecli_deliver 另存：${detail}`);
+    throw fail(
+      'recycle-unavailable',
+      `无法读取回收站现有记录，未执行删除；请改用 officecli_deliver 另存：${detail}`,
+    );
   }
   validateRecords(before, 'before');
   const beforeKeys = new Set(before.map((record) => identityKey(record.internalPath)));
@@ -529,6 +575,9 @@ export async function recycleWithSystem(
     );
   }
   if (matches.length > 1) {
-    throw fail('recycle-unverified', '回收站出现多个候选记录，无法确认本次回收归属，请人工核对回收站并保留备份');
+    throw fail(
+      'recycle-unverified',
+      '回收站出现多个候选记录，无法确认本次回收归属，请人工核对回收站并保留备份',
+    );
   }
 }
