@@ -14,7 +14,14 @@ import { mutate } from './mutation.js';
 import { planEdit, planExec, type Intent } from './policy.js';
 import type { Operation, Req } from './requests.js';
 import type { Context, Task } from './tasks.js';
-import { indexDocx, type DocIndex, type Location } from './docx/index.js';
+import {
+  formatLiteralXpath,
+  indexDocx,
+  parseLiteralXpath,
+  type DocIndex,
+  type LiteralXpathSegment,
+  type Location,
+} from './docx/index.js';
 import { compareFormula } from './docx/compare.js';
 import { assertRawSetAllowed, planWrite, type WriteCheck, type WritePlan } from './docx/write.js';
 
@@ -153,6 +160,127 @@ async function runDocxWrite(t: Task, ops: Operation[]): Promise<CliResult> {
   });
 }
 
+function insertedRootQName(xml: string | undefined): string | undefined {
+  const match = /^\s*<\s*([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)/.exec(xml ?? '');
+  return match ? (match[1] as string) : undefined;
+}
+
+/**
+ * 预测一次 raw-set 对既有公式字面 XPath 的位移：
+ * 只看公式路径在目标同父层上的那一段；父层不同直接原位不变。
+ * 同父层只有在节点类型（qname）相同且序号受目标动作影响时才改末段序号；
+ * 无法证明唯一结果时返回 null。
+ */
+function predictRawSetXpath(
+  eqXpath: string,
+  parentWithSlash: string,
+  targetLast: LiteralXpathSegment,
+  action: Extract<Intent, { kind: 'raw' }>['action'],
+  insertedQName: string | undefined,
+): string | null {
+  if (action === 'setattr') return eqXpath;
+  const parentSlash = parentWithSlash === '/' ? '/' : `${parentWithSlash}/`;
+  if (!eqXpath.startsWith(parentSlash)) return eqXpath;
+  const restStart = parentSlash.length;
+  const rest = eqXpath.slice(restStart);
+  const segEnd = rest.indexOf('/');
+  const seg = segEnd < 0 ? rest : rest.slice(0, segEnd);
+  const match = /^([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?:\[(\d+)\])?$/.exec(seg);
+  if (!match) return null;
+  const eqQName = match[1] as string;
+  const ord = match[2] === undefined ? 1 : Number(match[2]);
+  if (!Number.isInteger(ord) || ord < 1) return null;
+  if (eqQName !== targetLast.qname) {
+    const insertsHere =
+      action === 'insertbefore' || action === 'insertafter' || action === 'replace';
+    return insertsHere && insertedQName === eqQName ? null : eqXpath;
+  }
+  const tord = targetLast.ordinal;
+  let nextOrd: number;
+  if (action === 'insertbefore' || action === 'insertafter') {
+    if (!insertedQName) return null;
+    if (insertedQName !== targetLast.qname) return eqXpath;
+    const shifts = action === 'insertbefore' ? ord >= tord : ord > tord;
+    nextOrd = shifts ? ord + 1 : ord;
+  } else if (action === 'replace' && insertedQName === targetLast.qname) {
+    return eqXpath;
+  } else if (action === 'remove' || action === 'replace') {
+    if (action === 'replace' && !insertedQName) return null;
+    if (ord === tord) return null;
+    nextOrd = ord > tord ? ord - 1 : ord;
+  } else {
+    return null;
+  }
+  if (nextOrd === ord) return eqXpath;
+  const optionalOne = parentWithSlash === '/' || parentWithSlash === '/w:document';
+  const newSeg = optionalOne ? eqQName : `${eqQName}[${nextOrd}]`;
+  return `${eqXpath.slice(0, restStart)}${newSeg}${eqXpath.slice(restStart + seg.length)}`;
+}
+
+/**
+ * raw-set 写后回读校验：按部件、顺序、预测位置与完整 OMML 核对原有公式，
+ * 不允许乱序/交换/错位/改写，也不接受多余位移（如误把前插改到别段）。
+ * 可证明新增的公式（插在旁侧的新公式）允许存在，但原公式必须按原顺序完整保留。
+ */
+async function verifyRawSetWrite(
+  t: Task,
+  before: DocIndex,
+  intent: Extract<Intent, { kind: 'raw' }>,
+): Promise<void> {
+  const after = await indexDocx(t);
+  const targetSegments = parseLiteralXpath(intent.xpath);
+  if (!targetSegments || targetSegments.length === 0) {
+    throw fail(
+      'write-unverified',
+      `写入回读校验失败：raw-set 目标 XPath 无法规范化（${intent.xpath}）`,
+    );
+  }
+  const lastIndex = targetSegments.length - 1;
+  const targetLast = targetSegments[lastIndex] as LiteralXpathSegment;
+  const parentWithSlash =
+    lastIndex === 0 ? '/' : `/${formatLiteralXpath(targetSegments.slice(0, lastIndex))}`;
+  const insertedQName = insertedRootQName(intent.xml);
+  const expected = before.equations.map((eq) => {
+    if (eq.part !== intent.part) return { eq, xpath: eq.xpath };
+    const next = predictRawSetXpath(
+      eq.xpath,
+      parentWithSlash,
+      targetLast,
+      intent.action,
+      insertedQName,
+    );
+    if (next === null) {
+      throw fail(
+        'write-unverified',
+        `写入回读校验失败：raw-set ${intent.action} 后无法核验原公式位置（${eq.path}）`,
+      );
+    }
+    return { eq, xpath: next };
+  });
+  let cursor = 0;
+  for (const exp of expected) {
+    let found = -1;
+    for (let j = cursor; j < after.equations.length; j += 1) {
+      const actual = after.equations[j] as Location;
+      if (
+        actual.part === exp.eq.part &&
+        actual.xpath === exp.xpath &&
+        (actual.omml ?? '') === (exp.eq.omml ?? '')
+      ) {
+        found = j;
+        break;
+      }
+    }
+    if (found < 0) {
+      throw fail(
+        'write-unverified',
+        `写入回读校验失败：raw-set ${intent.action} 后原公式部件、顺序、位置或完整 OMML 被改动（${exp.eq.path}，期望位置 ${exp.xpath}）`,
+      );
+    }
+    cursor = found + 1;
+  }
+}
+
 function guardDirectDocxWriteArgs(index: DocIndex, verb: string, args: string[]): void {
   if (!['add', 'set', 'remove', 'move', 'swap'].includes(verb)) return;
   for (const arg of args) {
@@ -223,14 +351,16 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
 
   return await mutate(t, async () => {
     if (intent.kind === 'raw') {
-      const index = await indexDocx(t);
+      const before = await indexDocx(t);
       assertRawSetAllowed({
-        index,
+        index: before,
         part: intent.part,
         xpath: intent.xpath,
         action: intent.action,
       });
-      return await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent));
+      const res = await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent));
+      if (res.exitCode === 0) await verifyRawSetWrite(t, before, intent);
+      return res;
     }
     if (intent.kind === 'cli-write') {
       const index = await indexDocx(t);

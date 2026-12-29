@@ -17,7 +17,15 @@ import type { BatchItem, Json } from '../cli.js';
 import { fail, isAbortError } from '../errors.js';
 import type { Operation } from '../requests.js';
 import type { Task } from '../tasks.js';
-import { M_NS, W_NS, serializeOmml, type Block, type DocIndex, type Location } from './index.js';
+import {
+  M_NS,
+  W_NS,
+  normalizeLiteralXpath,
+  serializeOmml,
+  type Block,
+  type DocIndex,
+  type Location,
+} from './index.js';
 import { OfficeCliFormulaConverter, roundTrip } from './converter.js';
 import { compareFormula, type Verdict } from './compare.js';
 
@@ -758,6 +766,19 @@ function normalizeOperationList(ops: Operation[], index: DocIndex): EffectiveOp[
       out.push({ kind: 'formula', op: routed, originalIndex: i });
       continue;
     }
+    // 通用 op:"remove" 精确指向公式节点：统一路由到 remove_equation，复用原保护与检查。
+    if (
+      name === 'remove' &&
+      typeof item.path === 'string' &&
+      index.equations.some((eq) => eq.path === item.path)
+    ) {
+      out.push({
+        kind: 'formula',
+        op: { op: 'remove_equation', path: item.path },
+        originalIndex: i,
+      });
+      continue;
+    }
     out.push({ kind: 'generic', item, originalIndex: i });
   }
   return out;
@@ -831,6 +852,12 @@ function validateSetOp(
   if (hasLatex && (typeof op.latex !== 'string' || op.latex.trim() === '')) {
     throw fail('invalid-argument', `${idxLabel}.latex 必须是非空字符串`);
   }
+  if (hasLatex && hasBookmarkMarker(loc.omml)) {
+    throw fail(
+      'lossy-overwrite',
+      `公式 ${loc.path} 内含书签，LaTeX 回写无法保留书签，拒绝覆盖；请改用 omml 精确保留原结构`,
+    );
+  }
   if (hasOmml) parseOmmlStrict(op.omml, `${idxLabel}.omml`);
   if (op.allowLossyOverwrite !== undefined && typeof op.allowLossyOverwrite !== 'boolean') {
     throw fail('invalid-argument', `${idxLabel}.allowLossyOverwrite 必须是布尔值`);
@@ -903,11 +930,14 @@ function protectedFailure(code: string, message: string, eq?: Location): never {
   throw fail(code, `${message}${detail}`);
 }
 
-function guardGenericItem(index: DocIndex, item: BatchItem, rules: ShiftRule[]): void {
+function hasBookmarkMarker(omml: string | undefined): boolean {
+  return typeof omml === 'string' && /<(?:[A-Za-z_][\w.-]*:)?bookmark(?:Start|End)\b/.test(omml);
+}
+
+function guardGenericItem(index: DocIndex, item: BatchItem): void {
   const command = String(item.command ?? '');
   if (command === 'add') {
-    const parent =
-      typeof item.parent === 'string' ? shiftLogicalPath(item.parent, rules) : undefined;
+    const parent = typeof item.parent === 'string' ? item.parent : undefined;
     if (typeof parent === 'string') {
       for (const eq of index.equations) {
         if (parent === eq.path || parent.startsWith(`${eq.path}/`)) {
@@ -921,29 +951,24 @@ function guardGenericItem(index: DocIndex, item: BatchItem, rules: ShiftRule[]):
   for (const field of targetFields) {
     const value = item[field];
     if (typeof value !== 'string') continue;
-    const logical = shiftLogicalPath(value, rules);
-    const rel = formulaRelations(index, logical);
+    const rel = formulaRelations(index, value);
     const hits: Location[] = [
       ...(rel.exact ? [rel.exact] : []),
       ...rel.ancestors,
       ...rel.descendants,
     ];
     if (hits.length === 0) continue;
-    if (command === 'remove' && rel.exact && field === 'path') {
-      // 通用 remove 精确指向公式节点：等价于 remove_equation（显式删除，允许）。
-      continue;
-    }
     const first = hits[0];
     if (command === 'set' && field === 'path' && rel.exact) {
       protectedFailure(
         'lossy-overwrite',
-        `公式节点 ${logical} 不能通过通用 set 改写，请使用 set_equation 或受控 OMML 路径`,
+        `公式节点 ${value} 不能通过通用 set 改写，请使用 set_equation 或受控 OMML 路径`,
         first,
       );
     }
     protectedFailure(
       'lossy-overwrite',
-      `通用 ${command} 操作涉及公式或其父节点（${logical}），不允许隐式吞掉公式`,
+      `通用 ${command} 操作涉及公式或其父节点（${value}），不允许隐式吞掉公式`,
       first,
     );
   }
@@ -956,14 +981,25 @@ function rawXpathRelations(
   part: string,
   xpath: string,
 ): { exact?: Location; containing: Location[]; inside: Location[] } {
+  const canonical = normalizeLiteralXpath(xpath);
+  if (canonical === null) {
+    throw fail(
+      'tool-denied',
+      `raw-set 目标 XPath 不是可核验的标准字面 XPath，拒绝执行：${JSON.stringify(xpath)}`,
+    );
+  }
   const equations = index.equations.filter((eq) => eq.part === part);
-  const exact = equations.find((eq) => eq.xpath === xpath);
+  const normalized = equations.map((eq) => ({
+    eq,
+    xpath: normalizeLiteralXpath(eq.xpath) ?? eq.xpath,
+  }));
+  const exact = normalized.find((entry) => entry.xpath === canonical)?.eq;
   const containing: Location[] = [];
   const inside: Location[] = [];
-  for (const eq of equations) {
-    if (eq.xpath === xpath) continue;
-    if (eq.xpath.startsWith(`${xpath}/`)) containing.push(eq);
-    if (xpath.startsWith(`${eq.xpath}/`)) inside.push(eq);
+  for (const entry of normalized) {
+    if (entry.xpath === canonical) continue;
+    if (entry.xpath.startsWith(`${canonical}/`)) containing.push(entry.eq);
+    if (canonical.startsWith(`${entry.xpath}/`)) inside.push(entry.eq);
   }
   return { ...(exact ? { exact } : {}), containing, inside };
 }
@@ -1125,7 +1161,7 @@ export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Pro
     }
 
     // 通用操作：先做公式保护，再处理结构偏移并输出。
-    guardGenericItem(index, item.item, shifts);
+    guardGenericItem(index, item.item);
     const command = String(item.item.command ?? '');
     const itemToPush: BatchItem = { ...item.item };
     // 对后续操作可见的逻辑路径按已有段落偏移做有限重映射。
@@ -1134,40 +1170,14 @@ export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Pro
         itemToPush[field] = shiftLogicalPath(itemToPush[field] as string, shifts);
       }
     }
-    if (command === 'remove' && typeof itemToPush.path === 'string') {
-      // 精确删除公式节点等价于 remove_equation：改写为受控 raw-set remove。
-      const exact = index.equations.find(
-        (eq) => eq.path === shiftLogicalPath(String(item.item.path ?? ''), shifts),
-      );
-      if (exact) {
-        const targetXpath = formulaXpathCurrent(exact, shifts);
-        items.push({
-          command: 'raw-set',
-          part: exact.part,
-          xpath: targetXpath,
-          action: 'remove',
-        });
-        checks.push({
-          kind: 'absent',
-          part: exact.part,
-          xpath: targetXpath,
-          removedOmml: exact.omml ?? '',
-          description: `删除公式 ${exact.path}`,
-        });
-        targetedOriginalIds.add(exact.id);
-        expectedDelta -= 1;
-        continue;
-      }
-    }
     if (command === 'add' && item.item.type === 'paragraph') {
-      const parent = shiftLogicalPath(String(item.item.parent ?? ''), shifts);
+      const parent = String(item.item.parent ?? '');
       const anchorLogical = (item.item.before ?? item.item.after) as string | undefined;
       if (anchorLogical) {
-        const resolved = resolveAnchor(index, String(item.item.before ?? item.item.after));
-        const anchorXpath = shiftBodyParagraphXpath(resolved.xpath, shifts);
+        const resolved = resolveAnchor(index, anchorLogical);
         recordInsertParagraphShift(
           shifts,
-          anchorXpath,
+          resolved.xpath,
           item.item.before !== undefined ? 'before' : 'after',
         );
       } else if (parent === '/body' || parent === '/document') {
@@ -1178,10 +1188,8 @@ export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Pro
     } else if (command === 'add' && item.item.type === 'equation') {
       expectedDelta += 1;
     } else if (command === 'remove' && typeof item.item.path === 'string') {
-      const targetLogical = shiftLogicalPath(item.item.path, shifts);
-      const block = findBlock(index, targetLogical);
-      if (block && block.xpath)
-        recordRemoveParagraphShift(shifts, shiftBodyParagraphXpath(block.xpath, shifts));
+      const block = findBlock(index, item.item.path);
+      if (block && block.xpath) recordRemoveParagraphShift(shifts, block.xpath);
     } else if (command === 'move' || command === 'swap') {
       opaque = true;
     }
@@ -1263,7 +1271,11 @@ function buildAddItem(
       xml: fragment,
     });
     if (mode === 'display' && anchor.kind !== 'run') {
-      recordInsertParagraphShift(shifts, anchorXpath, op.before !== undefined ? 'before' : 'after');
+      recordInsertParagraphShift(
+        shifts,
+        anchor.xpath,
+        op.before !== undefined ? 'before' : 'after',
+      );
     }
     return;
   }

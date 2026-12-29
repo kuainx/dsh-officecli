@@ -7,6 +7,14 @@ import { sha256File } from '../lib/src/core/paths.js';
 import { createFakeTaskContext } from './fixtures/task.mjs';
 import { setupEditorEnv, editorFixtureDocument, EDITOR_W_NS } from './fixtures/editor.mjs';
 
+const insertBeforeP2 = (text) => ({
+  op: 'add',
+  parent: '/body',
+  before: '/body/p[2]',
+  type: 'paragraph',
+  props: { text },
+});
+
 async function setup(options = {}, envOptions = {}) {
   const fx = editorFixtureDocument();
   const env = await setupEditorEnv({
@@ -294,5 +302,285 @@ test('exec 只读不进写事务；普通 raw-set 与三格式普通操作通过
     assert.equal(res.exitCode, 0);
   } finally {
     await xlsx.cleanup();
+  }
+});
+
+/** X = 原 p[2] 的单个有损 box 公式；Y = 原 p[3] 的单个普通公式（由双同文压成单公式）。 */
+async function setupXY(options = {}) {
+  const base = editorFixtureDocument();
+  return await setup(options, {
+    documentXml: base.documentXml.replace(base.simpleOmml.repeat(2), base.simpleOmml),
+    queryNodes: base.queryNodes.slice(0, 2),
+  });
+}
+
+for (const n of [1, 2]) {
+  for (const kind of ['remove', 'remove_equation']) {
+    test(`${n} 次前插后通用/专用删除按原始身份命中 X（${kind}）并保留 Y`, async () => {
+      const env = await setupXY();
+      try {
+        const before = await indexDocx(env.task);
+        const x = before.equations[0];
+        const y = before.equations[1];
+        assert.equal(x.path, '/body/p[2]/oMath[1]');
+        assert.ok(x.omml.includes('<m:box>'));
+        assert.equal(y.path, '/body/p[3]/oMath[1]');
+
+        const ops = [
+          ...Array.from({ length: n }, (_, i) => insertBeforeP2(`前插${i}`)),
+          { op: kind, path: x.path },
+        ];
+        const res = await edit(env.ctx, env.task, ops);
+        assert.equal(res.exitCode, 0);
+
+        const items = env.state.targetBatches[0].items;
+        const removal = items.find((i) => i.command === 'raw-set' && i.action === 'remove');
+        assert.ok(removal, '删除必须落到受控 raw-set');
+        assert.equal(removal.xpath, `/w:document/w:body/w:p[${2 + n}]/m:oMath[1]`);
+
+        const idx = await indexDocx(env.task);
+        assert.equal(idx.equations.length, 1);
+        assert.equal(idx.equations[0].path, `/body/p[${3 + n}]/oMath[1]`);
+        assert.equal(idx.equations[0].omml, y.omml, '未修改的 Y 必须逐字节保留');
+      } finally {
+        await env.cleanup();
+      }
+    });
+  }
+}
+
+test('等价 XPath 不能删除含公式父段', async () => {
+  const env = await setupXY();
+  try {
+    const before = await sha256File(env.task.workFile);
+    const paraId = /w14:paraId="([^"]+)"/.exec(env.fx.documentXml);
+    assert.ok(paraId);
+    for (const item of [
+      { xp: '/w:document[1]/w:body[1]/w:p[2]', code: 'lossy-overwrite' },
+      { xp: `/w:document/w:body/w:p[@w14:paraId="${paraId[1]}"]`, code: 'tool-denied' },
+      { xp: '/w:document/w:body/w:p', code: 'tool-denied' },
+    ]) {
+      await assert.rejects(
+        exec(env.ctx, env.task, {
+          task: env.task.taskId,
+          verb: 'raw-set',
+          args: ['/document', '--xpath', item.xp, '--action', 'remove'],
+        }),
+        (e) => e.code === item.code,
+        `XPath ${item.xp} 必须以 ${item.code} 拒绝`,
+      );
+      assert.equal(await sha256File(env.task.workFile), before);
+      assert.equal(
+        env.state.commandCalls.some((c) => c.verb === 'raw-set'),
+        false,
+        '拒绝后不得调用 raw-set',
+      );
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('普通 raw-set 删前段按预测位移保留全部公式', async () => {
+  const env = await setup();
+  try {
+    const before = await indexDocx(env.task);
+    const res = await exec(env.ctx, env.task, {
+      task: env.task.taskId,
+      verb: 'raw-set',
+      args: ['/document', '--xpath', '/w:document/w:body/w:p[1]', '--action', 'remove'],
+    });
+    assert.equal(res.exitCode, 0);
+    const after = await indexDocx(env.task);
+    assert.equal(after.equations.length, before.equations.length);
+    assert.deepEqual(
+      after.equations.map((e) => e.omml),
+      before.equations.map((e) => e.omml),
+      '删前段后原公式顺序与完整 OMML 必须保留',
+    );
+    assert.deepEqual(
+      after.equations.map((e) => e.path),
+      before.equations.map((e) =>
+        e.path.replace(/^\/body\/p\[(\d+)\]/, (_, n) => `/body/p[${Number(n) - 1}]`),
+      ),
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('普通 raw-set 前插首段按预测位移保留全部公式', async () => {
+  const env = await setup();
+  try {
+    const before = await indexDocx(env.task);
+    const res = await exec(env.ctx, env.task, {
+      task: env.task.taskId,
+      verb: 'raw-set',
+      args: [
+        '/document',
+        '--xpath',
+        '/w:document/w:body/w:p[1]',
+        '--action',
+        'insertbefore',
+        '--xml',
+        `<w:p xmlns:w="${EDITOR_W_NS}"><w:r><w:t>插前</w:t></w:r></w:p>`,
+      ],
+    });
+    assert.equal(res.exitCode, 0);
+    const after = await indexDocx(env.task);
+    assert.deepEqual(
+      after.equations.map((e) => e.omml),
+      before.equations.map((e) => e.omml),
+    );
+    assert.deepEqual(
+      after.equations.map((e) => e.path),
+      before.equations.map((e) =>
+        e.path.replace(/^\/body\/p\[(\d+)\]/, (_, n) => `/body/p[${Number(n) + 1}]`),
+      ),
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+for (const target of [
+  { xp: '/w:document/w:body/w:p[1]/w:r[1]', paragraph: 1 },
+  { xp: '/w:document/w:body/w:p[3]/w:r[1]', paragraph: 3 },
+]) {
+  for (const action of ['remove', 'replace']) {
+    test(`raw-set ${action} 段内 w:r（${target.xp}）保留公式原位并实际改动文字`, async () => {
+      const env = await setup();
+      try {
+        const before = await indexDocx(env.task);
+        const args = ['/document', '--xpath', target.xp, '--action', action];
+        if (action === 'replace') {
+          args.push('--xml', `<w:r xmlns:w="${EDITOR_W_NS}"><w:t>替换文字</w:t></w:r>`);
+        }
+        const res = await exec(env.ctx, env.task, { task: env.task.taskId, verb: 'raw-set', args });
+        assert.equal(res.exitCode, 0);
+        const after = await indexDocx(env.task);
+        assert.deepEqual(
+          after.equations.map((e) => `${e.part}\u0000${e.xpath}\u0000${e.omml}`),
+          before.equations.map((e) => `${e.part}\u0000${e.xpath}\u0000${e.omml}`),
+          '公式部件、位置与完整 OMML 必须原位保留',
+        );
+        const block = after.blocks.find((b) => b.path === `/body/p[${target.paragraph}]`);
+        assert.ok(block, '改动后的段落仍应可索引');
+        const text = block.segments.map((s) => s.text ?? '').join('');
+        assert.equal(
+          text,
+          action === 'replace' ? '替换文字' : '',
+          '文字必须按 raw-set 动作实际变化',
+        );
+      } finally {
+        await env.cleanup();
+      }
+    });
+  }
+}
+
+for (const redirect of [
+  { from: '/w:document/w:body/w:p[1]', to: '/w:document/w:body/w:p[4]' },
+  { from: '/w:document/w:body/w:p[4]', to: '/w:document/w:body/w:p[1]' },
+]) {
+  test(`raw-set 前插被替身改到别的段时按预测位移拒绝并回滚（${redirect.from} → ${redirect.to}）`, async () => {
+    const env = await setup({ rawSetRedirect: redirect });
+    try {
+      const before = await sha256File(env.task.workFile);
+      const beforeIdx = await indexDocx(env.task);
+      await assert.rejects(
+        exec(env.ctx, env.task, {
+          task: env.task.taskId,
+          verb: 'raw-set',
+          args: [
+            '/document',
+            '--xpath',
+            redirect.from,
+            '--action',
+            'insertbefore',
+            '--xml',
+            `<w:p xmlns:w="${EDITOR_W_NS}"><w:r><w:t>误插</w:t></w:r></w:p>`,
+          ],
+        }),
+        (e) => e.code === 'write-unverified',
+      );
+      assert.equal(await sha256File(env.task.workFile), before, '误插必须回滚草稿哈希');
+      const afterIdx = await indexDocx(env.task);
+      assert.deepEqual(
+        afterIdx.equations.map((e) => e.omml),
+        beforeIdx.equations.map((e) => e.omml),
+      );
+    } finally {
+      await env.cleanup();
+    }
+  });
+}
+
+test('公式内相邻空书签不能保真时拒绝覆盖并保持哈希', async () => {
+  const bookmarked =
+    `<w:p w14:paraId="CCCC3333"><w:r><w:t xml:space="preserve">带书签：</w:t></w:r>` +
+    `<m:oMath><w:bookmarkStart w:id="3" w:name="eq_mark"/><w:bookmarkEnd w:id="3"/><m:r><m:t>a=1</m:t></m:r></m:oMath></w:p>`;
+  const base = editorFixtureDocument();
+  const env = await setupEditorEnv({
+    documentXml: base.documentXml.replace('</w:body>', `${bookmarked}</w:body>`),
+    queryNodes: [...base.queryNodes, { path: '/body/p[5]/oMath[1]', mode: 'inline', text: 'a=1' }],
+  });
+  env.ctx = createFakeTaskContext({ sessionId: 'sess-1', cwd: env.root });
+  try {
+    const before = await sha256File(env.task.workFile);
+    const beforeIdx = await indexDocx(env.task);
+    await assert.rejects(
+      edit(env.ctx, env.task, [{ op: 'set_equation', path: '/body/p[5]/oMath[1]', latex: 'b=2' }]),
+      (e) => e.code === 'lossy-overwrite',
+      '无法保留书签时必须显式拒绝覆盖',
+    );
+    assert.equal(await sha256File(env.task.workFile), before, '拒绝时草稿哈希不变');
+    assert.equal(env.state.targetBatches.length, 0, '拒绝后不得发起目标写入');
+    const afterIdx = await indexDocx(env.task);
+    assert.equal(
+      afterIdx.equations[afterIdx.equations.length - 1].omml,
+      beforeIdx.equations[beforeIdx.equations.length - 1].omml,
+      '拒绝后原公式（含书签标记）必须逐字节保留',
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('普通 raw-set 被替身误写到含公式段时写后验出并回滚哈希', async () => {
+  const env = await setupXY({
+    rawSetRedirect: {
+      from: '/w:document/w:body/w:p[4]',
+      to: '/w:document/w:body/w:p[2]',
+    },
+  });
+  try {
+    const before = await sha256File(env.task.workFile);
+    const beforeIdx = await indexDocx(env.task);
+    await assert.rejects(
+      exec(env.ctx, env.task, {
+        task: env.task.taskId,
+        verb: 'raw-set',
+        args: [
+          '/document',
+          '--xpath',
+          '/w:document/w:body/w:p[4]',
+          '--action',
+          'replace',
+          '--xml',
+          `<w:p xmlns:w="${EDITOR_W_NS}"><w:r><w:t>误写目标</w:t></w:r></w:p>`,
+        ],
+      }),
+      (e) => e.code === 'write-unverified',
+    );
+    assert.equal(await sha256File(env.task.workFile), before, '意外损坏公式必须回滚草稿哈希');
+    const afterIdx = await indexDocx(env.task);
+    assert.deepEqual(
+      afterIdx.equations.map((e) => e.omml),
+      beforeIdx.equations.map((e) => e.omml),
+      '回滚后原公式必须完整保留',
+    );
+  } finally {
+    await env.cleanup();
   }
 });

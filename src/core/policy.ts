@@ -15,6 +15,7 @@ import type { BatchItem, Json } from './cli.js';
 import { fail } from './errors.js';
 import type { Context, Task } from './tasks.js';
 import type { GenericDomOperation, Operation, Req } from './requests.js';
+import { normalizeLiteralXpath } from './docx/index.js';
 
 export type Intent =
   | { kind: 'cli-read'; verb: string; args: string[] }
@@ -426,16 +427,11 @@ function parseRawSet(verb: string, args: string[]): Intent {
     }
     if (value === undefined) throw fail('tool-denied', `raw-set 选项缺少值：${key}`);
     if (key === '--xpath') {
-      if (
-        !value.startsWith('/') ||
-        value.startsWith('//') ||
-        value.includes('//') ||
-        value.includes('|') ||
-        value.includes('*') ||
-        /\s/.test(value) ||
-        value.includes('..')
-      ) {
-        throw fail('tool-denied', `raw-set 只接受唯一绝对 XPath：${JSON.stringify(value)}`);
+      if (normalizeLiteralXpath(value) === null) {
+        throw fail(
+          'tool-denied',
+          `raw-set 只接受标准字面 XPath（唯一绝对、无谓词/拼接，重复层须显式 [N]）：${JSON.stringify(value)}`,
+        );
       }
       xpath = value;
     } else if (key === '--action') action = value;

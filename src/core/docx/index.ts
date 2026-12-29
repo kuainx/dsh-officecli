@@ -432,6 +432,72 @@ function literalPath(node: XmlNodeLike, root?: XmlNodeLike): string {
   return `${parentPath}/${elName(ns, node.prefix, local)}[${index}]`;
 }
 
+/* ------------------------------ 字面 XPath 语法 ------------------------------ */
+
+/** 字面 XPath 段：`prefix:local[N]`；根与 document 下唯一 body 的 `[1]` 可省略。 */
+export interface LiteralXpathSegment {
+  qname: string;
+  ordinal: number;
+}
+
+/**
+ * 解析并校验标准字面 XPath（与 `literalPath` 产出格式一致）：
+ * - 根与 document 下唯一的 `w:body` 可省 `[1]`（显式 `[1]` 等价）；
+ * - 其余层必须写显式 `[N]`（N>=1），省略下标无法证明唯一性，直接拒绝；
+ * - 不接受谓词、通配符、拼接或空段。
+ */
+export function parseLiteralXpath(xpath: string): LiteralXpathSegment[] | null {
+  if (typeof xpath !== 'string' || !xpath.startsWith('/') || xpath.startsWith('//')) return null;
+  if (
+    xpath.includes('//') ||
+    xpath.includes('|') ||
+    xpath.includes('*') ||
+    /\s/.test(xpath) ||
+    xpath.includes('..')
+  ) {
+    return null;
+  }
+  const rawSegments = xpath.slice(1).split('/');
+  if (rawSegments.length === 0 || rawSegments.some((segment) => segment === '')) return null;
+  const out: LiteralXpathSegment[] = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const match = /^([A-Za-z_][\w.-]*):([A-Za-z_][\w.-]*)(?:\[(\d+)\])?$/.exec(
+      rawSegments[i] as string,
+    );
+    if (!match) return null;
+    const qname = `${match[1]}:${match[2]}`;
+    const optionalOne =
+      i === 0 || (i === 1 && out[0]?.qname === 'w:document' && qname === 'w:body');
+    const ordinal = match[3] === undefined ? undefined : Number(match[3]);
+    if (ordinal !== undefined && (!Number.isInteger(ordinal) || ordinal < 1)) return null;
+    if (optionalOne) {
+      if (ordinal !== undefined && ordinal !== 1) return null;
+    } else if (ordinal === undefined) {
+      return null;
+    }
+    out.push({ qname, ordinal: ordinal ?? 1 });
+  }
+  return out;
+}
+
+/** 规范化为 literalPath 产出格式（根与 document 下 body 不带 [1]，其余带 [N]）。 */
+export function normalizeLiteralXpath(xpath: string): string | null {
+  const segments = parseLiteralXpath(xpath);
+  if (!segments) return null;
+  return `/${formatLiteralXpath(segments)}`;
+}
+
+/** 按 literalPath 格式输出段列表。 */
+export function formatLiteralXpath(segments: LiteralXpathSegment[]): string {
+  return segments
+    .map((segment, i) => {
+      const optionalOne =
+        i === 0 || (i === 1 && segments[0]?.qname === 'w:document' && segment.qname === 'w:body');
+      return optionalOne ? segment.qname : `${segment.qname}[${segment.ordinal}]`;
+    })
+    .join('/');
+}
+
 const W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml';
 
 /** 提取 OMML 子树并补齐独立序列化所需命名空间声明；不修改原始 DOM。 */

@@ -440,8 +440,12 @@ export function createFakeEditorCli(options = {}) {
         !options.noopWrites &&
         ['raw-set', 'set', 'remove'].includes(verb)
       ) {
-        if (verb === 'raw-set') await applySingleItem(file, parseRawSetArgs(args));
-        else if (verb === 'set') await applySingleItem(file, parseSetArgs(args));
+        if (verb === 'raw-set') {
+          const item = parseRawSetArgs(args);
+          const redirect = options.rawSetRedirect;
+          if (redirect && item.xpath === redirect.from) item.xpath = redirect.to;
+          await applySingleItem(file, item);
+        } else if (verb === 'set') await applySingleItem(file, parseSetArgs(args));
         else await applySingleItem(file, { command: 'remove', path: args[0] });
         return { exitCode: 0, data: { ok: true }, warnings: [], items: [] };
       }

@@ -46,8 +46,9 @@
 
 ### Task 4: 公式保真（1、2、10）
 
-- [ ] 在 `test/edit.test.mjs` 验证插段后通用和专用删除均保留 Y、等价 XPath 不能删含公式父段、LaTeX 写回不得丢书签。
-- [ ] 在 `src/core/docx/write.ts`、`src/core/edit.ts`、`src/core/policy.ts` 按原始身份定位且仅移动一次，校验实际目标和写后公式，无法保留书签则拒绝覆盖。回读合成文档后提交。
+- [x] 在 `test/edit.test.mjs` 验证插段后通用和专用删除均保留 Y、等价 XPath 不能删含公式父段、LaTeX 写回不得丢书签。
+- [x] 在 `src/core/docx/write.ts`、`src/core/edit.ts`、`src/core/policy.ts` 按原始身份定位且仅移动一次，校验实际目标和写后公式，无法保留书签则拒绝覆盖。回读合成文档后提交。
+- [x] 主代理复验：共用 `src/core/docx/index.ts` 的字面 XPath 解析；专项 27/27、独立合成检查 12/12、Windows 沙箱外 `npm run check` 207/207。验证公式位置、顺序和完整 OMML，不保证识别对公式影响完全相同的普通文字错位；未使用真实 Office 和用户文档。提交后暂停。
 
 ### Task 5: 运行时安装与激活（7、11）
 
