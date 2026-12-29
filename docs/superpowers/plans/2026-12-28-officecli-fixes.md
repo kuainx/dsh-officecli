@@ -52,8 +52,9 @@
 
 ### Task 5: 运行时安装与激活（7、11）
 
-- [ ] `test/runtime.test.mjs`、`test/control.test.mjs`：同根双实例并发取消不破坏成功安装；回退 166 后更新，断言 `resolve('dsh')` 返回 1.0.167 且不重复下载。
-- [ ] 在 `src/core/runtime.ts`、`src/core/control.ts` 对同版跨进程独占，锁内重验，只清自己产物；已安装版本校验后激活。复验并提交。
+- [x] `test/runtime.test.mjs`、`test/control.test.mjs`：同根双实例并发取消不破坏成功安装；回退 166 后更新，断言 `resolve('dsh')` 返回 1.0.167 且不重复下载。
+- [x] 在 `src/core/runtime.ts` 对同版跨进程独占，锁内重验，只清自己产物；已安装版本校验后激活。`src/core/control.ts` 已共用安装入口，无需修改。
+- 验证：专项 18/18，独立双进程取消、保留原有文件及重新激活通过，全量获批沙箱外 211/211。仅用假下载器与假冒烟检查。异常退出遗留的锁需确认无安装后再手动清理。
 
 ### Task 6: 文件授权与关闭队列（8、13、15）
 

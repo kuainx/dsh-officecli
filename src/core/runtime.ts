@@ -18,13 +18,14 @@ import {
   readdir,
   realpath,
   rename,
-  rm,
+  rmdir,
   stat,
   unlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { assetFor, detectLibc } from './release.js';
 import {
   createDownloader,
@@ -37,6 +38,9 @@ import { OfficeCliError, fail } from './errors.js';
 
 export const BASELINE_VERSION = '1.0.166';
 export const SMOKE_TIMEOUT_MS = 5000;
+/** 同版跨进程安装锁的有界等待与轮询间隔。 */
+const INSTALL_LOCK_WAIT_MS = 120_000;
+const INSTALL_LOCK_POLL_MS = 50;
 export const SETTINGS_KEYS = [
   'runtimeVersion',
   'cleanupMode',
@@ -171,6 +175,12 @@ function compareVersions(a: string, b: string): number {
 async function sha256File(file: string): Promise<string> {
   const buf = await readFile(file);
   return createHash('sha256').update(buf).digest('hex');
+}
+
+function abortedError(): OfficeCliError {
+  const canceled = fail('aborted', '安装已取消');
+  canceled.name = 'AbortError';
+  return canceled;
 }
 
 /** 轻量原生可执行文件魔数核验；不依赖下载器的内部函数。 */
@@ -399,8 +409,13 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
   async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
     await mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await rename(tmp, file);
+    try {
+      await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+      await rename(tmp, file);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
   }
 
   async function writeSettings(next: Settings): Promise<void> {
@@ -467,23 +482,6 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
   async function installVersion(version: string, signal?: AbortSignal): Promise<Binary> {
     if (!VERSION_RE.test(version))
       throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
-    // 已完整安装且校验通过：幂等返回，不联网。
-    try {
-      const existing = await verifyInstalled(version);
-      return existing.binary;
-    } catch (err) {
-      if (err instanceof OfficeCliError && err.code !== 'not-installed') {
-        // 损坏目录不得静默覆盖，提示用户处理；避免把恶意替换当有效版本。
-        if (err.code === 'checksum-mismatch' || err.code === 'manifest-mismatch') throw err;
-      }
-    }
-
-    const asset = await resolveAsset();
-    const dir = bundleDir(version);
-    await mkdir(dir, { recursive: true });
-    const settings = await readSettings();
-    const source = settings.binarySource;
-
     const controller = new AbortController();
     const pauseSource = createPauseSource();
     const onExternalAbort = (): void => controller.abort();
@@ -491,16 +489,72 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       if (signal.aborted) controller.abort();
       else signal.addEventListener('abort', onExternalAbort, { once: true });
     }
+    const bin = binaryPath(version);
+    const dir = bundleDir(version);
+    const checkAborted = (): void => {
+      if (controller.signal.aborted) throw abortedError();
+    };
+    /** 两条安装路径共用激活步骤：读 settings 后、写入前复核取消。 */
+    const activate = async (binary: Binary, onlyIfNeeded: boolean): Promise<Binary> => {
+      const current = await readSettings();
+      checkAborted();
+      if (!onlyIfNeeded || current.runtimeVersion !== version) {
+        await writeSettings({ ...current, runtimeVersion: version });
+      }
+      task.completed = true;
+      return binary;
+    };
 
-    let task: InstallTask;
     const run = async (): Promise<Binary> => {
-      const bin = binaryPath(version);
-      const existed = await stat(bin)
-        .then(() => true)
-        .catch(() => false);
+      let lockPath: string | undefined;
       let tempPath: string | undefined;
+      let publishedBin = false;
+      let createdDir = false;
       try {
-        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        checkAborted();
+        // 同根同版的跨进程独占锁：版本目录旁的 mkdir 原子锁，不抢锁，仅在持有者 finally 释放。
+        const lockDir = path.join(runtimeRoot, `.lock-${version}`);
+        await mkdir(runtimeRoot, { recursive: true });
+        // shortcut: 固定 2 分钟有界等待；异常中断遗留的锁目录需确认无安装运行后手动清理，不自动抢锁。
+        let waited = 0;
+        for (;;) {
+          checkAborted();
+          try {
+            await mkdir(lockDir);
+            lockPath = lockDir;
+            break;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+          }
+          if (waited >= INSTALL_LOCK_WAIT_MS) {
+            throw fail(
+              'install-locked',
+              `版本 ${version} 正由另一个进程安装，等待超时；请先确认没有同版本安装仍在运行，再删除锁目录：${lockDir}`,
+            );
+          }
+          await wait(INSTALL_LOCK_POLL_MS);
+          waited += INSTALL_LOCK_POLL_MS;
+        }
+        checkAborted();
+
+        // 锁内重验：仅未安装/二进制缺失才转下载；校验意外或哈希错误不得吞，写 settings 失败不重下。
+        let existing: { binary: Binary; manifest: Manifest } | undefined;
+        try {
+          existing = await verifyInstalled(version);
+        } catch (err) {
+          if (
+            !(err instanceof OfficeCliError) ||
+            (err.code !== 'not-installed' && err.code !== 'binary-missing')
+          ) {
+            throw err;
+          }
+        }
+        if (existing) return await activate(existing.binary, true);
+
+        const asset = await resolveAsset();
+        const source = (await readSettings()).binarySource;
+        createdDir = (await mkdir(dir, { recursive: true })) !== undefined;
+
         const dl = await downloader.download(
           source,
           version,
@@ -519,7 +573,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         task.total = dl.size;
         resetSpeed(task);
         task.phase = 'activating';
-        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        checkAborted();
         if (platform !== 'win32') {
           const fh = await open(tempPath, 'r');
           await fh.close().catch(() => undefined);
@@ -528,6 +582,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         // 同目录原子改名；旧版本目录不会被触碰。
         await rename(tempPath, bin);
         tempPath = undefined;
+        publishedBin = true;
         let smokeTimer: ReturnType<typeof setTimeout> | undefined;
         const smoke = await Promise.race([
           runVersion(bin, version),
@@ -539,7 +594,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
           }),
         ]);
         if (smokeTimer) clearTimeout(smokeTimer);
-        if (controller.signal.aborted) throw fail('aborted', '安装已取消');
+        checkAborted();
         if (!smoke.ok) {
           throw fail(
             'smoke-failed',
@@ -555,25 +610,23 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
           installedAt: now().toISOString(),
         };
         await writeJsonAtomic(path.join(dir, 'manifest.json'), manifest);
-        const current = await readSettings();
-        await writeSettings({ ...current, runtimeVersion: version });
-        task.completed = true;
-        return { path: bin, version, asset };
+        // manifest 已落盘：本次产物视为已安装，失败不再删除 bin。
+        publishedBin = false;
+        return await activate({ path: bin, version, asset }, false);
       } catch (err) {
         if (tempPath) await unlink(tempPath).catch(() => undefined);
-        if (!existed) await unlink(bin).catch(() => undefined);
-        if (!existed) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        // 仅清理本次发布的文件与本次新建且已空的目录，绝不递归删共享版本目录。
+        if (publishedBin) await unlink(bin).catch(() => undefined);
+        if (createdDir) await rmdir(dir).catch(() => undefined);
         // 取消信号触发的失败统一归一为 aborted（即便注入的下载器只抛普通 AbortError）。
-        if (controller.signal.aborted) {
-          const canceled = fail('aborted', '安装已取消');
-          canceled.name = 'AbortError';
-          throw canceled;
-        }
+        if (controller.signal.aborted) throw abortedError();
         throw err;
+      } finally {
+        if (lockPath) await rmdir(lockPath).catch(() => undefined);
       }
     };
 
-    task = {
+    const task: InstallTask = {
       version,
       controller,
       pauseSource,
@@ -584,9 +637,10 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       total: null,
       samples: [],
     };
+    // 先注册任务再启动流程：等待锁与校验阶段也能被取消并反映在状态中。
+    tasks.add(task);
     const promise = run();
     task.promise = promise;
-    tasks.add(task);
     try {
       return await promise;
     } finally {

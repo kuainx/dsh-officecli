@@ -1,9 +1,11 @@
 // T03：受管 OfficeCLI 版本安装、激活、回退、状态查询的单元测试。
 // 全部使用注入的假下载器/假进程，不访问公网、不真正执行外部二进制。
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -99,6 +101,105 @@ test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被�
     await assert.rejects(rt.resolve('dsh'), (e) => /哈希|校验|篡改/.test(e.message));
     await assert.rejects(rt.rollback('1.0.166'));
     assert.equal(SMOKE_TIMEOUT_MS, 5000);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('同根双实例：取消等待同版安装者不破坏下载中实例且保留目录内容', async () => {
+  const home = await tempHome();
+  try {
+    const { downloader, state } = controlledDownloader();
+    const versionDir = path.join(home, 'runtime', '1.0.167');
+    await mkdir(versionDir, { recursive: true });
+    const sentinel = path.join(versionDir, 'sentinel.txt');
+    await writeFile(sentinel, 'keep');
+
+    const rtA = createRuntime(home, baseDeps(downloader));
+    const rtB = createRuntime(home, baseDeps(downloader));
+    const aP = rtA.install('1.0.167');
+    const entryA = await waitFor(() => state.pending[0], 'A 下载开始');
+
+    const abortB = new AbortController();
+    const bP = rtB.install('1.0.167', abortB.signal);
+    await waitFor(() => state.pending.length > 1, 'B 是否进入下载', 300).catch(() => undefined);
+    abortB.abort();
+
+    await assert.rejects(bP, (e) => e.code === 'aborted');
+    assert.equal(state.pending.length, 1, 'B 不得进入下载');
+
+    await entryA.finish();
+    const a = await aP;
+    assert.equal(a.version, '1.0.167');
+    assert.equal((await rtA.resolve('dsh')).version, '1.0.167');
+    assert.equal(existsSync(sentinel), true, '取消的 B 不得清理 A 的目录内容');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('同根双实例：等待同版安装成功的等待者复用结果且只下载一次', async () => {
+  const home = await tempHome();
+  try {
+    const { downloader, state } = controlledDownloader();
+    const rtA = createRuntime(home, baseDeps(downloader));
+    const rtB = createRuntime(home, baseDeps(downloader));
+    const aP = rtA.install('1.0.167');
+    const entryA = await waitFor(() => state.pending[0], 'A 下载开始');
+    let bDone = false;
+    const bP = rtB.install('1.0.167').then(
+      (value) => {
+        bDone = true;
+        return value;
+      },
+      (err) => {
+        bDone = true;
+        throw err;
+      },
+    );
+    await waitFor(() => state.pending.length > 1, 'B 是否进入下载', 300).catch(() => undefined);
+
+    await entryA.finish();
+    const a = await aP;
+    assert.equal(a.version, '1.0.167');
+
+    await waitFor(() => bDone || state.pending.length > 1, '等待 B 复用或误入下载', 1000);
+    assert.equal(state.pending.length, 1, '等待者成功复用只下载一次');
+    const b = await bP;
+    assert.equal(b.version, '1.0.167');
+    assert.equal((await rtB.resolve('dsh')).version, '1.0.167');
+    assert.equal(state.pending.length, 1, '等待者不得再次下载');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('校验已装版本期间取消：不得写入激活设置', async () => {
+  const home = await tempHome();
+  const fsPromises = fs.promises;
+  const originalReadFile = fsPromises.readFile;
+  try {
+    const fd = fakeDownloader();
+    const rt = createRuntime(home, baseDeps(fd.downloader));
+    await rt.install('1.0.167');
+    await rt.install('1.0.166');
+    assert.equal((await rt.status()).settings.runtimeVersion, '1.0.166');
+
+    const bin167 = path.resolve(path.join(home, 'runtime', '1.0.167', 'officecli.exe'));
+    const abortC = new AbortController();
+    const readMock = mock.method(fsPromises, 'readFile', async (target, ...rest) => {
+      if (path.resolve(String(target)) === bin167) abortC.abort();
+      return originalReadFile(target, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(rt.install('1.0.167', abortC.signal), (e) => e.code === 'aborted');
+    } finally {
+      readMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal((await rt.status()).settings.runtimeVersion, '1.0.166');
+    assert.equal((await rt.resolve('dsh')).version, '1.0.166');
   } finally {
     await rm(home, { recursive: true, force: true });
   }

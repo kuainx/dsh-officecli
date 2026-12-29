@@ -3,6 +3,37 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { control } from '../lib/src/core/control.js';
 import { OfficeCliError } from '../lib/src/core/errors.js';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { createRuntime } from '../lib/src/core/runtime.js';
+
+const BINARY = Buffer.alloc(2048, 0x5a);
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+
+function runtimeDownloader({ version = '1.0.167' } = {}) {
+  const state = { downloads: [] };
+  const downloader = {
+    async latest() {
+      return version;
+    },
+    async download(source, ver, asset, dir) {
+      state.downloads.push({ version: ver, dir });
+      await mkdir(dir, { recursive: true });
+      const tempPath = path.join(dir, `.part.control-test.${state.downloads.length}`);
+      await writeFile(tempPath, BINARY);
+      return {
+        tempPath,
+        source: source || 'https://www.example.test',
+        asset,
+        sha256: sha(BINARY),
+        size: BINARY.length,
+      };
+    },
+  };
+  return { downloader, state };
+}
 
 const BACKENDS = [
   {
@@ -533,4 +564,33 @@ test('下载暂停/继续/取消动作：映射运行时、返回最新状态并
     false,
     '暂停/继续/取消之外的副作用不得因 pause/resume/cancel 或伪造请求发生',
   );
+});
+
+test('真实运行时回退后经控制面更新最新版并激活，不重复下载', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'dsh-control-runtime-test-'));
+  try {
+    const { downloader, state } = runtimeDownloader({ version: '1.0.167' });
+    const rt = createRuntime(home, {
+      downloader,
+      platform: 'win32',
+      arch: 'x64',
+      env: {},
+      now: () => new Date('2026-12-26T10:00:00Z'),
+      runVersion: async (bin, ver) => ({ ok: true, output: `officecli ${ver}` }),
+    });
+    await rt.install('1.0.166');
+    await rt.install('1.0.167');
+    assert.equal(state.downloads.length, 2);
+    await rt.rollback('1.0.166');
+    assert.equal((await rt.resolve('dsh')).version, '1.0.166');
+
+    const res = await control(rt, { action: 'update' });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.updated, true);
+    assert.equal(res.data.version, '1.0.167');
+    assert.equal((await rt.resolve('dsh')).version, '1.0.167');
+    assert.equal(state.downloads.length, 2, '更新已安装版本不得重复下载');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
