@@ -94,24 +94,46 @@
 
 ### #6 P2｜按真实同级顺序预测异名插入 · `b10-6`
 
-- [ ] RED「末尾分节属性前插普通段」：在 `/document` 的 `/w:document/w:body/w:sectPr[1]` 前插入 `w:p`，断言 `assert.equal(res.exitCode, 0)`，已有公式 XPath 和 OMML 不变。旧版误报 `write-unverified`。再测居中异名锚点前插、后插和异名替换，仅位于插入点之后的同名兄弟位移。
-- [ ] GREEN：写前在 `indexDocx` 已解析的目标部件 DOM 中定位父节点和唯一锚点，不用逻辑段号或写后结果倒推。为 `predictRawSetXpath` 提供插入节点在该父节点下的同名序号（插入点前同名元素数加一）；替换分别处理移除和插入。保持 `exec` 对外接口及现有 XML 安全限制，不给每个公式重新解包。
-- [ ] 复验错误重定向及锚点不唯一仍拒绝，发生写入则草稿哈希回滚；核对部件、顺序、位置及完整 OMML，不降级成仅比较集合。普通文字错位但不影响任何公式不在本项承诺内。
+- [x] RED「末尾分节属性前插普通段」：在 `/document` 的 `/w:document/w:body/w:sectPr[1]` 前插入 `w:p`，断言 `assert.equal(res.exitCode, 0)`，已有公式 XPath 和 OMML 不变。旧版误报 `write-unverified`。再测居中异名锚点前插、后插和异名替换，仅位于插入点之后的同名兄弟位移。
+- [x] GREEN：写前在 `indexDocx` 已解析的目标部件 DOM 中定位父节点和唯一锚点，不用逻辑段号或写后结果倒推。为 `predictRawSetXpath` 提供插入节点在该父节点下的同名序号（插入点前同名元素数加一）；替换分别处理移除和插入。保持 `exec` 对外接口及现有 XML 安全限制，不给每个公式重新解包。
+- [x] 复验错误重定向及锚点不唯一仍拒绝，发生写入则草稿哈希回滚；核对部件、顺序、位置及完整 OMML，不降级成仅比较集合。普通文字错位但不影响任何公式不在本项承诺内。
 
 ### #7 P2｜写回校验不能忽略书签 · `b10-7`
 
-- [ ] RED「写回丢失书签」：让替身对含空书签的显式 OMML 写入返回成功但删除、改名、改 ID 或移动起止锚点；断言 `await assert.rejects(write, { code: 'write-unverified' })`，回滚后哈希等于写前值。仅确认通用比较器会忽略书签，不宣称真实 OfficeCLI 已发生丢失。
-- [ ] GREEN：`sameOmmlTree(expected: string, actual: string): boolean` 的写后保留校验除数学语义外，按命名空间 URI 与本地名、属性键值、父节点及相对顺序核对书签。保留相同文本快路径；区分 `present` 与删除检查，不能让仅去书签的残留公式冒充删除成功。不要改变 `compareFormula` 的 LaTeX 往返规则。
-- [ ] 复验命名空间前缀或属性顺序变化仍通过；结构化添加、修改、删除、批量回滚以及已有 LaTeX 覆盖限制不回退。
+- [x] RED「写回丢失书签」：让替身对含空书签的显式 OMML 写入返回成功但删除、改名、改 ID 或移动起止锚点；断言 `await assert.rejects(write, { code: 'write-unverified' })`，回滚后哈希等于写前值。仅确认通用比较器会忽略书签，不宣称真实 OfficeCLI 已发生丢失。
+- [x] GREEN：`sameOmmlTree(expected: string, actual: string): boolean` 的写后保留校验除数学语义外，按命名空间 URI 与本地名、属性键值、父节点及相对顺序核对书签。保留相同文本快路径；区分 `present` 与删除检查，不能让仅去书签的残留公式冒充删除成功。不要改变 `compareFormula` 的 LaTeX 往返规则。
+- [x] 复验命名空间前缀或属性顺序变化仍通过；结构化添加、修改、删除、批量回滚以及已有 LaTeX 覆盖限制不回退。
 
 ### #8 P3｜HTML 截图覆盖 TMPDIR · `b10-8`
 
-- [ ] RED「截图忽略父进程临时目录」：让父环境 `TMPDIR` 指向受控哨兵目录，捕获假进程环境，断言 `assert.equal(env.TMPDIR, env.TEMP)`、`assert.equal(env.TMP, env.TEMP)`，用实际捕获值核查派生文件位置。旧版仅覆盖后两项。
-- [ ] GREEN：在 `spawnCapture` 为 HTML 截图创建 `shotTemp` 时，子进程 `TMPDIR` 与规范化后的 `TEMP`、`TMP` 一致；不修改父环境、不改变普通命令行为，复用现有退出与清理逻辑。
-- [ ] 复验成功、失败和取消后的目录归属，哨兵及其他调用的文件不变。替身只能证明传参和清理，不代表非 Windows 原生截图已实测。
+- [x] RED「截图忽略父进程临时目录」：让父环境 `TMPDIR` 指向受控哨兵目录，捕获假进程环境，断言 `assert.equal(env.TMPDIR, env.TEMP)`、`assert.equal(env.TMP, env.TEMP)`，用实际捕获值核查派生文件位置。旧版仅覆盖后两项。
+- [x] GREEN：在 `spawnCapture` 为 HTML 截图创建 `shotTemp` 时，子进程 `TMPDIR` 与规范化后的 `TEMP`、`TMP` 一致；不修改父环境、不改变普通命令行为，复用现有退出与清理逻辑。
+- [x] 复验成功、失败和取消后的目录归属，哨兵及其他调用的文件不变。替身只能证明传参和清理，不代表非 Windows 原生截图已实测。
+
+### 总审查追加：清理前完整核验 · `b10-bound`
+
+用户选定单文件 16 MiB 限额，适用于编辑工作区清理，不限制文档打开与交付。范围为 `src/core/cleanup.ts`、必要时 `src/core/ledger.ts`、`test/cleanup.test.mjs` 与使用说明。
+
+- [x] RED：固定最终元数据，交付件仅改中段一个字节、草稿读流关闭后等长改写、台账同长度失效均须保留；覆盖父目录重定向、恰好 16 MiB 及超出一字节。
+- [x] GREEN：保留隔离与授权顺序。最后异步读取后，同步核对真实路径、目录清单与文件身份；草稿和交付件完整内容均须匹配已验草稿哈希，台账对应实际解析的字节。任一文件超限或无法确认内容时，保留并说明原因和位置。显式放弃仍不读取交付件。
+- [x] 复验两档清理、替换后关闭、拒权、持句柄及正常交付。记录慢盘阻塞与非原子删除限制。
+
+### 限额复审补充 · `b10-last`
+
+- [x] 首份过期交付件超过上限时，不读取该件，继续检查下一份；全部无效则保留并说明超限。隔离后仍只接受选定证据。
+- [x] 最终读取句柄关闭失败时，返回保留结果和实际路径，不重复关闭。对照普通 Windows 与沙箱创建的目录联接，在读取内容前用原生接口核对最终路径。
+
+**编辑和预览复验：** 七文件专项 94/94，独立合成验证 35/35、7/7、3/3。两版原生 OfficeCLI（1.0.166、1.0.167）各通过插段、修改和添加书签公式。真实运行时未观察到书签丢失，破坏性写回由替身模拟。未改 LaTeX 比较规则，不保证识别不影响公式的普通文字错位。
 
 ### 验收与总审查 · `b10-gate`
 
-- [ ] 主代理复跑专项及全局检查，另跑 `python -m unittest discover -s test -p test_word_preview.py`。在有隔离运行时的环境按[验收记录](../../acceptance.md)复跑 `npm run smoke:stdio`、`npm run smoke:office`；记录实际版本、后端与跳过原因，不安装或切换用户运行时。
-- [ ] 用 `git diff ae260fc` 覆盖前两批提交和本批待提交差异，独立总审查逐项对照 8 个反例、正常路径与剩余风险。记录证据后本地提交 `fix: 修正异名锚点位移与书签校验并隔离截图临时目录`。
-- [ ] 用 `git log --reverse --oneline ae260fc..HEAD` 与 `git status -sb` 核对提交和工作树。回报每批提交、测试结果、未验证平台和需人工处理的残留风险；时间线结案，不启动二期。
+- [x] 主代理复跑专项及全局检查，另跑 `python -m unittest discover -s test -p test_word_preview.py`。在有隔离运行时的环境按[验收记录](../../acceptance.md)复跑 `npm run smoke:stdio`、`npm run smoke:office`；记录实际版本、后端与跳过原因，不安装或切换用户运行时。
+- [x] 用 `git diff ae260fc` 覆盖前两批提交和本批待提交差异，独立总审查逐项对照 8 个反例、正常路径与剩余风险。记录证据后本地提交 `fix: 修正异名锚点位移与书签校验并隔离截图临时目录`。
+- [x] 用 `git log --reverse --oneline ae260fc..HEAD` 与 `git status -sb` 核对提交和工作树。回报每批提交、测试结果、未验证平台和需人工处理的残留风险；时间线结案，不启动二期。
+
+**验收记录（2026-12-30，Windows x64，Node 24.22.1）：**
+
+- `npm run check` 沙箱内 351/356，四项进程启动及一项打包受限，获准外跑同命令 356/356、零跳过；`npm run lint -- --deny-warnings` 零错误和告警，`npm run fmt:check` 76 文件通过。
+- `python -m unittest discover -s test -p test_word_preview.py` 替身 26/26。`npm run smoke:stdio` 使用本地构建入口而非已安装包，10 个工具、HTML 两页、默认拒绝替换、正常退出。`npm run smoke:office` 在 1.0.166 与 1.0.167 分别通过 DOCX、PPTX、XLSX 编辑、交付、回读和关闭；原件哈希未变。
+- 独立清理验证：交付失效与台账变化 14/14，替换后关闭与嵌套目录 14/14，历史 48/48 和 9/9，中段等长改写 8/8，大小边界 14/14。过期候选、关闭失败、目录联接在沙箱与普通 Windows 各 10/10。总审查及增量复审无剩余阻断。
+- 未实测非 Windows、Word COM、LibreOffice 或真实回收站。最终同步核对最多读取三份各 16 MiB 的内容，慢盘可能阻塞宿主，核验与删除并非原子操作。异常残锁、部分恢复、目录身份不明或超限保留均需人工确认。超大检查点版本的安全整数限制未纳入本次修复。

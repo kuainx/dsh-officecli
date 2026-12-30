@@ -210,7 +210,7 @@ export class StatelessCliExecutor {
     mkdirSync(this.tempDir, { recursive: true });
   }
 
-  private env(tempRoot = this.tempDir): NodeJS.ProcessEnv {
+  private env(tempRoot = this.tempDir, includeTmpdir = false): NodeJS.ProcessEnv {
     const temp = process.platform === 'win32' ? path.win32.normalize(tempRoot) : tempRoot;
     return {
       ...process.env,
@@ -219,6 +219,7 @@ export class StatelessCliExecutor {
       OFFICECLI_NO_AUTO_INSTALL: '1',
       TEMP: temp,
       TMP: temp,
+      ...(includeTmpdir ? { TMPDIR: temp } : {}),
     };
   }
 
@@ -246,7 +247,7 @@ export class StatelessCliExecutor {
       const options: SpawnOptions = {
         shell: false,
         windowsHide: true,
-        env: this.env(shotTemp),
+        env: this.env(shotTemp, shotTemp !== undefined),
         stdio: ['ignore', 'pipe', 'pipe'],
       };
       let settled = false;

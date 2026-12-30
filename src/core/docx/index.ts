@@ -78,6 +78,8 @@ export interface DocIndex {
   blocks: Block[];
   equations: Location[];
   parts: Record<string, Block[]>;
+  /** 仅 raw-set 写前请求时返回的小型锚点定位结果。 */
+  rawSetAnchor?: RawSetAnchorInfo | null;
 }
 
 /* ------------------------------ ZIP 安全读取 ------------------------------ */
@@ -367,6 +369,149 @@ function childNodesList(node: XmlNodeLike): XmlNodeLike[] {
   const list = node.childNodes;
   if (list) for (let i = 0; i < list.length; i += 1) out.push(list[i] as XmlNodeLike);
   return out;
+}
+
+/** raw-set 锚点定位结果：目标在父节点下的同名序号，以及插入节点在父节点下的同名序号。 */
+interface RawSetAnchorInfo {
+  parentPath: string;
+  targetQName: string;
+  targetOrdinal: number;
+  insertedQName?: string;
+  insertedOrdinal?: number;
+}
+
+function qnameOf(node: XmlNodeLike): string {
+  return elName(nsOf(node), node.prefix, localOf(node));
+}
+
+function resolveLiteralXpathInDoc(
+  doc: XmlNodeLike,
+  segments: LiteralXpathSegment[],
+): XmlNodeLike | null {
+  const root = doc.documentElement;
+  const first = segments[0];
+  if (!root || !first || first.ordinal !== 1 || qnameOf(root) !== first.qname) return null;
+  let current = root;
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i] as LiteralXpathSegment;
+    const matches = childEls(current).filter((child) => qnameOf(child) === seg.qname);
+    // 文档根下未编号的 w:body 只在唯一时才有明确目标；重复 body 必须拒绝。
+    if (i === 1 && segments[0]?.qname === 'w:document' && seg.qname === 'w:body') {
+      if (matches.length !== 1) return null;
+      current = matches[0] as XmlNodeLike;
+      continue;
+    }
+    const next = matches[seg.ordinal - 1];
+    if (!next) return null;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * 在已解析的目标部件 DOM 中定位 raw-set 的父节点与唯一锚点，并一次遍历父节点子元素，
+ * 同时计算插入节点在父节点下的同名序号（插入点前同名元素数加一；替换先排除锚点自身）。
+ */
+function rawSetAnchorInfo(
+  docs: XmlNodeLike[],
+  xpath: string,
+  action: string,
+  xml: string | undefined,
+): RawSetAnchorInfo | null {
+  let insertedRoot: XmlNodeLike | undefined;
+  let insertedQName: string | undefined;
+  if (
+    xml !== undefined &&
+    (action === 'insertbefore' || action === 'insertafter' || action === 'replace')
+  ) {
+    const inserted = parseXmlStrict(Buffer.from(xml, 'utf8'), 'raw-set xml');
+    insertedRoot = inserted.documentElement as XmlNodeLike;
+    insertedQName = qnameOf(insertedRoot);
+  }
+  const segments = parseLiteralXpath(xpath);
+  if (!segments || segments.length === 0) return null;
+  const targetSeg = segments[segments.length - 1] as LiteralXpathSegment;
+  if (segments.length === 1) {
+    if (action !== 'replace' || insertedQName !== targetSeg.qname) return null;
+    let rootHits = 0;
+    for (const doc of docs) {
+      const root = doc.documentElement;
+      if (root && targetSeg.ordinal === 1 && qnameOf(root) === targetSeg.qname) rootHits += 1;
+    }
+    if (rootHits !== 1) return null;
+    if (
+      insertedRoot &&
+      nsOf(insertedRoot) === W_NS &&
+      localOf(insertedRoot) === 'document' &&
+      childEls(insertedRoot).filter((child) => nsOf(child) === W_NS && localOf(child) === 'body')
+        .length > 1
+    ) {
+      return null;
+    }
+    return {
+      parentPath: '/',
+      targetQName: targetSeg.qname,
+      targetOrdinal: 1,
+      ...(insertedQName !== undefined ? { insertedQName } : {}),
+      ...(insertedQName !== undefined ? { insertedOrdinal: 1 } : {}),
+    };
+  }
+  const parentSegments = segments.slice(0, -1);
+  let chosen: { parent: XmlNodeLike; anchor: XmlNodeLike; before: number } | undefined;
+  for (const doc of docs) {
+    if (!resolveLiteralXpathInDoc(doc, segments)) continue;
+    const parent = resolveLiteralXpathInDoc(doc, parentSegments);
+    if (!parent) continue;
+    let count = 0;
+    let before = 0;
+    let anchor: XmlNodeLike | undefined;
+    for (const child of childEls(parent)) {
+      const qname = qnameOf(child);
+      if (qname === targetSeg.qname) {
+        count += 1;
+        if (count === targetSeg.ordinal) {
+          anchor = child;
+          if (action === 'insertafter' && insertedQName !== undefined && qname === insertedQName)
+            before += 1;
+          break;
+        }
+      }
+      if (insertedQName !== undefined && qname === insertedQName) before += 1;
+    }
+    if (!anchor) continue;
+    if (
+      insertedRoot &&
+      nsOf(parent) === W_NS &&
+      localOf(parent) === 'document' &&
+      nsOf(insertedRoot) === W_NS &&
+      localOf(insertedRoot) === 'body'
+    ) {
+      const existing = childEls(parent).filter(
+        (child) => nsOf(child) === W_NS && localOf(child) === 'body',
+      ).length;
+      const replaced =
+        action === 'replace' && nsOf(anchor) === W_NS && localOf(anchor) === 'body' ? 1 : 0;
+      if (existing - replaced + 1 > 1) return null;
+    }
+    if (chosen) return null;
+    chosen = { parent, anchor, before };
+  }
+  if (!chosen) return null;
+  const { before } = chosen;
+  let insertedOrdinal: number | undefined;
+  if (
+    insertedQName !== undefined &&
+    (action === 'insertbefore' || action === 'insertafter' || action === 'replace')
+  ) {
+    insertedOrdinal = before + 1;
+  }
+  return {
+    parentPath: `/${formatLiteralXpath(parentSegments)}`,
+    targetQName: targetSeg.qname,
+    targetOrdinal: targetSeg.ordinal,
+    ...(insertedQName !== undefined ? { insertedQName } : {}),
+    ...(insertedOrdinal !== undefined ? { insertedOrdinal } : {}),
+  };
 }
 
 function attr(node: XmlNodeLike, local: string, ns = W_NS): string | undefined {
@@ -1238,7 +1383,10 @@ function naturalCompare(a: string, b: string): number {
   return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
 }
 
-export async function indexDocx(t: Task): Promise<DocIndex> {
+export async function indexDocx(
+  t: Task,
+  rawSet?: { part: string; xpath: string; action: string; xml?: string },
+): Promise<DocIndex> {
   const zip = await readZipXmlEntries(t.workFile);
   const getEntry = (name: string): Buffer => {
     const b = zip.entries.get(name.toLowerCase());
@@ -1256,6 +1404,8 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
   const mainPart = officeRel.target;
 
   const mainDoc = parseXmlStrict(getEntry(mainPart), mainPart);
+  let rawSetDocs: XmlNodeLike[] | undefined;
+  if (rawSet?.part === '/document') rawSetDocs = [mainDoc];
   const mainRoot = mainDoc.documentElement as XmlNodeLike;
   if (!(nsOf(mainRoot) === W_NS && localOf(mainRoot) === 'document'))
     throw fail('invalid-docx', '主文档根元素不是 w:document');
@@ -1295,6 +1445,7 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
     builder.equations.push(...partBuilder.equations);
+    if (rawSet?.part === label) rawSetDocs = [doc];
   }
   for (const [idx, target] of dedupe(byKind.footer).entries()) {
     const label = `/footer[${idx + 1}]`;
@@ -1304,22 +1455,27 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
     builder.equations.push(...partBuilder.equations);
+    if (rawSet?.part === label) rawSetDocs = [doc];
   }
   for (const kind of ['footnotes', 'endnotes'] as const) {
     const targets = dedupe(byKind[kind]);
     // 同一脚注部件可能被多个关系引用：只索引一次。
     if (targets.length === 0) continue;
+    const captureDocs = rawSet?.part === `/${kind}`;
     let mergedBlocks: Block[] = [];
     let mergedEqs: Location[] = [];
+    const mergedDocs: XmlNodeLike[] = [];
     for (const target of targets) {
       const doc = parseXmlStrict(getEntry(target), target);
       const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`);
       const partBlocks = partBuilder.processFootnoteRoot(doc.documentElement as XmlNodeLike, kind);
       mergedBlocks = mergedBlocks.concat(partBlocks);
       mergedEqs = mergedEqs.concat(partBuilder.equations);
+      if (captureDocs) mergedDocs.push(doc);
     }
     builder.partsOut[`/${kind}`] = mergedBlocks;
     builder.equations.push(...mergedEqs);
+    if (captureDocs) rawSetDocs = mergedDocs;
   }
 
   // 检查公式 id 全局唯一（部件不同自动不同）。
@@ -1329,11 +1485,15 @@ export async function indexDocx(t: Task): Promise<DocIndex> {
     idSeen.add(eq.id);
   }
   const sha256 = await sha256File(t.workFile);
+  const rawSetAnchor = rawSet
+    ? rawSetAnchorInfo(rawSetDocs ?? [], rawSet.xpath, rawSet.action, rawSet.xml)
+    : undefined;
   return {
     sha256,
     blocks,
     equations: builder.equations,
     parts: builder.partsOut,
+    ...(rawSet ? { rawSetAnchor: rawSetAnchor ?? null } : {}),
   };
 }
 

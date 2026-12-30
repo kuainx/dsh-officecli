@@ -15,6 +15,7 @@ import {
   rm,
   rmdir,
   symlink,
+  truncate,
   writeFile,
   mkdir,
 } from 'node:fs/promises';
@@ -102,6 +103,18 @@ function patchFs(method, impl) {
 function patchCreateReadStream(impl) {
   const orig = fs.createReadStream;
   const spy = mock.method(fs, 'createReadStream', function (...args) {
+    return impl(orig, ...args);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+function patchLstatSync(impl) {
+  const orig = fs.lstatSync;
+  const spy = mock.method(fs, 'lstatSync', function (...args) {
     return impl(orig, ...args);
   });
   syncBuiltinESMExports();
@@ -1518,6 +1531,512 @@ test('告警输出失败不改变 closeSession 的返回结果', async () => {
     assert.deepEqual(logs, []);
   } finally {
     tr.restore();
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('隔离后交付、清单与台账的二次变更均在最终同步复核中保留', async (t) => {
+  for (const mode of ['on', 'auto']) {
+    for (const what of [
+      'deliveryClose',
+      'changed',
+      'gone',
+      'replaced',
+      'newfile-root',
+      'newfile-nested',
+      'ledger',
+      'ledger-same-size',
+    ]) {
+      await t.test(`${mode}/${what}`, async () => {
+        const s = await setup(mode);
+        try {
+          await writeFile(s.t.workFile, 'draft-1');
+          const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+          const tr = trackCleanup(s, { delivery: d });
+          let restoreFrozen = () => {};
+          let frozenLedger = null;
+          let ledgerPath = '';
+          let ledgerExpected = '{}';
+          if (what === 'deliveryClose' || what === 'ledger-same-size') {
+            const frozenDelivery =
+              what === 'deliveryClose' ? fs.lstatSync(d.path, { bigint: true }) : null;
+            restoreFrozen = patchLstatSync((orig, p, ...args) => {
+              if (what === 'deliveryClose' && sameAbs(p, d.path)) return frozenDelivery;
+              if (what === 'ledger-same-size' && frozenLedger && sameAbs(p, ledgerPath))
+                return frozenLedger;
+              return orig(p, ...args);
+            });
+          }
+          let changed = false;
+          let deliveryReads = 0;
+          const mutate = (isolated) => {
+            if (what === 'deliveryClose') {
+              fs.writeFileSync(d.path, 'draft-2');
+            } else if (what === 'changed') {
+              fs.writeFileSync(d.path, 'delivery-2');
+            } else if (what === 'gone') {
+              fs.unlinkSync(d.path);
+            } else if (what === 'replaced') {
+              fs.renameSync(d.path, `${d.path}.moved`);
+              fs.writeFileSync(d.path, 'delivery-2');
+            } else if (what === 'newfile-root') {
+              fs.writeFileSync(path.join(isolated, 'extra.txt'), 'important');
+            } else if (what === 'newfile-nested') {
+              fs.writeFileSync(path.join(isolated, 'draft', 'extra.txt'), 'important');
+            } else if (what === 'ledger') {
+              fs.writeFileSync(path.join(isolated, '.officecli-task.json'), '{}');
+            } else {
+              ledgerPath = path.join(isolated, '.officecli-task.json');
+              const original = fs.readFileSync(ledgerPath, 'utf8');
+              frozenLedger = fs.lstatSync(ledgerPath, { bigint: true });
+              ledgerExpected = ' '.repeat(original.length);
+              fs.writeFileSync(ledgerPath, ledgerExpected);
+            }
+            changed = true;
+          };
+          const restoreStream = patchCreateReadStream((orig, p, ...rest) => {
+            const stream = orig(p, ...rest);
+            if (what === 'deliveryClose') {
+              if (sameAbs(p, d.path)) {
+                deliveryReads += 1;
+                if (deliveryReads === 2) {
+                  stream.once('close', () => {
+                    if (!changed) mutate(null);
+                  });
+                }
+              }
+            } else {
+              const isolated = tr.isolatedPath;
+              const draft = isolated && path.join(isolated, 'draft', path.basename(s.t.workFile));
+              if (draft && sameAbs(p, draft)) {
+                stream.once('readable', () => {
+                  if (!changed) mutate(isolated);
+                });
+              }
+            }
+            return stream;
+          });
+          let res;
+          try {
+            res = await s.tasks.close(s.ctx, s.t.taskId);
+          } finally {
+            restoreStream();
+            restoreFrozen();
+            tr.restore();
+          }
+          assert.equal(changed, true, `${what}: 注入变更必须实际触发`);
+          assert.equal(res.retained, true, `${what}: ${res.reason}`);
+          assert.ok(res.workspaceDir, `${what}: 必须报告可找回位置`);
+          const draftPath = path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile));
+          assert.equal(await readFile(draftPath, 'utf8'), 'draft-1');
+          if (what === 'newfile-root') {
+            assert.equal(
+              await readFile(path.join(res.workspaceDir, 'extra.txt'), 'utf8'),
+              'important',
+            );
+          }
+          if (what === 'newfile-nested') {
+            assert.equal(
+              await readFile(path.join(res.workspaceDir, 'draft', 'extra.txt'), 'utf8'),
+              'important',
+            );
+          }
+          if (what === 'ledger' || what === 'ledger-same-size') {
+            assert.equal(
+              await readFile(path.join(res.workspaceDir, '.officecli-task.json'), 'utf8'),
+              ledgerExpected,
+            );
+          }
+          if (what === 'deliveryClose') {
+            assert.equal(await readFile(d.path, 'utf8'), 'draft-2');
+          }
+          if (what === 'changed' || what === 'replaced') {
+            assert.equal(await readFile(d.path, 'utf8'), 'delivery-2');
+          }
+          if (what === 'gone') assert.equal(await exists(d.path), false);
+        } finally {
+          await rm(s.base, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+});
+
+test('discard 不读取或修改外部交付', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-1');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    const tr = trackCleanup(s, { delivery: d });
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId, { discard: true });
+    } finally {
+      tr.restore();
+    }
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(tr.readAuthCount, 0, 'discard 不得读取外部交付');
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-1');
+    assert.equal(await exists(s.t.workspaceDir), false);
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+});
+
+test('最终同步按完整内容核验交付、隔离草稿与台账的中段等长改写', async (t) => {
+  for (const mode of ['on', 'auto']) {
+    for (const what of ['delivery', 'draft', 'ledger']) {
+      await t.test(`${mode}/${what}`, async () => {
+        const s = await setup(mode);
+        try {
+          const draft = Buffer.alloc(65536, 97);
+          await writeFile(s.t.workFile, draft);
+          const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+          const tr = trackCleanup(s, { delivery: d });
+          if (what === 'ledger') {
+            const ledgerPath = path.join(s.t.workspaceDir, '.officecli-task.json');
+            const current = await readFile(ledgerPath);
+            await writeFile(
+              ledgerPath,
+              Buffer.concat([current, Buffer.alloc(65536 - current.length, 32)]),
+            );
+          }
+          let changed = false;
+          let changedPath = null;
+          let frozen = null;
+          let deliveryReads = 0;
+          const restoreFrozen = patchLstatSync((orig, p, ...args) => {
+            if (changedPath && sameAbs(p, changedPath)) return frozen;
+            return orig(p, ...args);
+          });
+          const restoreStream = patchCreateReadStream((orig, p, ...rest) => {
+            const stream = orig(p, ...rest);
+            const isolated = tr.isolatedPath;
+            const isolatedDraft =
+              isolated && path.join(isolated, 'draft', path.basename(s.t.workFile));
+            const mutate = (target) => {
+              if (changed) return;
+              frozen = fs.lstatSync(target, { bigint: true });
+              changed = true;
+              changedPath = target;
+              const fd = fs.openSync(target, 'r+');
+              try {
+                fs.writeSync(fd, Buffer.from('b'), 0, 1, 32768);
+              } finally {
+                fs.closeSync(fd);
+              }
+            };
+            if (what === 'delivery' && sameAbs(p, d.path)) {
+              deliveryReads += 1;
+              if (deliveryReads === 2) stream.once('close', () => mutate(d.path));
+            } else if (what !== 'delivery' && isolatedDraft && sameAbs(p, isolatedDraft)) {
+              stream.once('close', () => {
+                mutate(
+                  what === 'draft' ? isolatedDraft : path.join(isolated, '.officecli-task.json'),
+                );
+              });
+            }
+            return stream;
+          });
+          let res;
+          try {
+            res = await s.tasks.close(s.ctx, s.t.taskId);
+          } finally {
+            restoreStream();
+            restoreFrozen();
+            tr.restore();
+          }
+          assert.equal(changed, true, `${what}: 注入变更必须实际触发`);
+          assert.equal(res.retained, true, `${what}: ${res.reason}`);
+          assert.ok(res.workspaceDir, `${what}: 必须报告可找回位置`);
+          const retainedDraft = path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile));
+          if (what === 'draft') {
+            const expected = Buffer.from(draft);
+            expected[32768] = 98;
+            assert.deepEqual(await readFile(retainedDraft), expected);
+            assert.match(res.reason, /内容/, res.reason);
+          } else {
+            assert.deepEqual(await readFile(retainedDraft), draft);
+          }
+          if (what === 'delivery') {
+            assert.equal((await readFile(d.path))[32768], 98);
+            assert.match(res.reason, /内容/, res.reason);
+          }
+          if (what === 'ledger') {
+            const retainedLedger = await readFile(
+              path.join(res.workspaceDir, '.officecli-task.json'),
+            );
+            assert.equal(retainedLedger[32768], 98);
+            assert.match(res.reason, /内容/, res.reason);
+          }
+        } finally {
+          await rm(s.base, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+});
+
+test('16 MiB 清理核验边界：超限保留并说明位置，恰好 16 MiB 可通过', async (t) => {
+  const limit = 16 * 1024 * 1024;
+  for (const mode of ['on', 'auto']) {
+    await t.test(`${mode}/draft-over`, async () => {
+      const s = await setup(mode);
+      try {
+        await writeFile(s.t.workFile, Buffer.alloc(limit + 1, 97));
+        const res = await s.tasks.close(s.ctx, s.t.taskId, { discard: true });
+        assert.equal(res.retained, true, res.reason);
+        assert.match(res.reason, /16\s*MiB/);
+        assert.ok(res.reason.includes(s.t.workFile), res.reason);
+        assert.ok(res.workspaceDir);
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+
+    await t.test(`${mode}/draft-exact`, async () => {
+      const s = await setup(mode);
+      try {
+        await writeFile(s.t.workFile, Buffer.alloc(limit, 97));
+        await deliver(s.ctx, s.t, { task: s.t.taskId });
+        const res = await s.tasks.close(s.ctx, s.t.taskId);
+        assert.equal(res.retained, false, res.reason);
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+
+    await t.test(`${mode}/ledger-over`, async () => {
+      const s = await setup(mode);
+      try {
+        await writeFile(s.t.workFile, Buffer.alloc(65536, 97));
+        const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+        const tr = trackCleanup(s, { delivery: d });
+        try {
+          const ledgerPath = path.join(s.t.workspaceDir, '.officecli-task.json');
+          const current = await readFile(ledgerPath);
+          await writeFile(
+            ledgerPath,
+            Buffer.concat([current, Buffer.alloc(limit + 1 - current.length, 32)]),
+          );
+          const res = await s.tasks.close(s.ctx, s.t.taskId);
+          assert.equal(res.retained, true, res.reason);
+          assert.match(res.reason, /16\s*MiB/);
+          assert.ok(res.reason.includes(ledgerPath), res.reason);
+        } finally {
+          tr.restore();
+        }
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+
+    await t.test(`${mode}/ledger-exact`, async () => {
+      const s = await setup(mode);
+      try {
+        await writeFile(s.t.workFile, Buffer.alloc(65536, 97));
+        await deliver(s.ctx, s.t, { task: s.t.taskId });
+        const ledgerPath = path.join(s.t.workspaceDir, '.officecli-task.json');
+        const current = await readFile(ledgerPath);
+        await writeFile(
+          ledgerPath,
+          Buffer.concat([current, Buffer.alloc(limit - current.length, 32)]),
+        );
+        const res = await s.tasks.close(s.ctx, s.t.taskId);
+        assert.equal(res.retained, false, res.reason);
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('两次 deliver 同一稿不同名：首件超限继续寻找有效交付，隔离后仍绑定已选路径', async (t) => {
+  const limit = 16 * 1024 * 1024;
+  for (const mode of ['on', 'auto']) {
+    await t.test(`${mode}/首件超限`, async () => {
+      const s = await setup(mode);
+      try {
+        await writeFile(s.t.workFile, Buffer.alloc(65536, 97));
+        const first = await deliver(s.ctx, s.t, { task: s.t.taskId, fileName: 'first.docx' });
+        const second = await deliver(s.ctx, s.t, { task: s.t.taskId, fileName: 'second.docx' });
+        await truncate(first.path, limit + 1);
+        const res = await s.tasks.close(s.ctx, s.t.taskId);
+        assert.equal(res.retained, false, res.reason);
+        assert.equal((await readFile(first.path)).length, limit + 1);
+        assert.equal((await readFile(second.path)).length, 65536);
+        assert.equal(await exists(s.t.workspaceDir), false);
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+  }
+
+  await t.test('on/隔离后不改选', async () => {
+    const s = await setup('on');
+    try {
+      await writeFile(s.t.workFile, 'draft-two-delivery');
+      const first = await deliver(s.ctx, s.t, { task: s.t.taskId, fileName: 'first.docx' });
+      const second = await deliver(s.ctx, s.t, { task: s.t.taskId, fileName: 'second.docx' });
+      const tr = trackCleanup(s, {
+        delivery: first,
+        onSecondRead: async () => {
+          await truncate(first.path, limit + 1);
+        },
+      });
+      let res;
+      try {
+        res = await s.tasks.close(s.ctx, s.t.taskId);
+      } finally {
+        tr.restore();
+      }
+      assert.equal(tr.readAuthCount, 2);
+      assert.equal(res.retained, true, res.reason);
+      assert.match(res.reason, /16\s*MiB/);
+      assert.ok(res.reason.includes(first.path), res.reason);
+      assert.equal(await readFile(second.path, 'utf8'), 'draft-two-delivery');
+      assert.ok(await exists(res.workspaceDir));
+    } finally {
+      await rm(s.base, { recursive: true, force: true });
+    }
+  });
+});
+
+test('最终交付或草稿关闭失败时保留目录并报告实际位置，不重试关闭', async (t) => {
+  for (const what of ['draft', 'delivery']) {
+    await t.test(what, async () => {
+      const s = await setup('on');
+      try {
+        await writeFile(s.t.workFile, 'draft-close-failure');
+        const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+        let isolatedDraft = null;
+        const tr = trackCleanup(s, {
+          delivery: d,
+          onMoved: (to) => {
+            isolatedDraft = path.join(to, 'draft', path.basename(s.t.workFile));
+          },
+        });
+        const fdPaths = new Map();
+        const closeAttempts = new Map();
+        let injectedFd;
+        const origOpen = fs.openSync;
+        const origClose = fs.closeSync;
+        const openSpy = mock.method(fs, 'openSync', function (p, ...rest) {
+          const fd = origOpen(p, ...rest);
+          fdPaths.set(fd, String(p));
+          return fd;
+        });
+        const closeSpy = mock.method(fs, 'closeSync', function (fd) {
+          const p = fdPaths.get(fd);
+          const target =
+            what === 'draft'
+              ? isolatedDraft && p && sameAbs(p, isolatedDraft)
+              : p && sameAbs(p, d.path);
+          if (target) {
+            closeAttempts.set(fd, (closeAttempts.get(fd) ?? 0) + 1);
+            origClose(fd);
+            injectedFd = fd;
+            throw new Error('注入 closeSync 失败');
+          }
+          return origClose(fd);
+        });
+        syncBuiltinESMExports();
+        let res;
+        try {
+          res = await s.tasks.close(s.ctx, s.t.taskId);
+        } finally {
+          closeSpy.mock.restore();
+          openSpy.mock.restore();
+          syncBuiltinESMExports();
+          tr.restore();
+        }
+        assert.notEqual(injectedFd, undefined, '必须触发最终关闭失败');
+        assert.equal(closeAttempts.get(injectedFd), 1, '不得重试关闭');
+        assert.equal(res.retained, true, res.reason);
+        assert.ok(res.workspaceDir);
+        assert.match(res.reason, what === 'draft' ? /隔离草稿关闭失败/ : /交付文件关闭失败/);
+        assert.ok(res.reason.includes(what === 'draft' ? isolatedDraft : d.path), res.reason);
+        assert.equal(
+          await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+          'draft-close-failure',
+        );
+        assert.equal(await readFile(d.path, 'utf8'), 'draft-close-failure');
+      } finally {
+        await rm(s.base, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test('最终同步真实路径使用 native：普通 realpathSync 返回原地址、native 返回重定向时保留且不读取', async () => {
+  const s = await setup('on');
+  try {
+    await writeFile(s.t.workFile, 'draft-native-path');
+    const d = await deliver(s.ctx, s.t, { task: s.t.taskId });
+    let isolatedDraft = null;
+    const tr = trackCleanup(s, {
+      delivery: d,
+      onMoved: (to) => {
+        isolatedDraft = path.join(to, 'draft', path.basename(s.t.workFile));
+      },
+    });
+    let redirected = false;
+    let deliveryOpens = 0;
+    let nativeCalls = 0;
+    const redirectedTarget = `${d.path}.redirected`;
+    const origRealpath = fs.realpathSync;
+    const origNative = origRealpath.native;
+    const realpathMock = function (p, ...rest) {
+      if (redirected && sameAbs(p, d.path)) return d.path;
+      return origRealpath(p, ...rest);
+    };
+    realpathMock.native = function (p, ...rest) {
+      if (redirected && sameAbs(p, d.path)) {
+        nativeCalls += 1;
+        return redirectedTarget;
+      }
+      return origNative.call(origRealpath, p, ...rest);
+    };
+    fs.realpathSync = realpathMock;
+    const fdPaths = new Map();
+    const origOpen = fs.openSync;
+    const origClose = fs.closeSync;
+    const openSpy = mock.method(fs, 'openSync', function (p, ...rest) {
+      if (redirected && sameAbs(p, d.path)) deliveryOpens += 1;
+      const fd = origOpen(p, ...rest);
+      fdPaths.set(fd, String(p));
+      return fd;
+    });
+    const closeSpy = mock.method(fs, 'closeSync', function (fd) {
+      const p = fdPaths.get(fd);
+      const wasDraft = isolatedDraft && p && sameAbs(p, isolatedDraft);
+      origClose(fd);
+      if (wasDraft) redirected = true;
+    });
+    syncBuiltinESMExports();
+    let res;
+    try {
+      res = await s.tasks.close(s.ctx, s.t.taskId);
+    } finally {
+      closeSpy.mock.restore();
+      openSpy.mock.restore();
+      fs.realpathSync = origRealpath;
+      syncBuiltinESMExports();
+      tr.restore();
+    }
+    assert.equal(redirected, true, '必须在最终草稿关闭后模拟重定向');
+    assert.equal(deliveryOpens, 0, 'native 发现重定向后不得打开或读取交付');
+    assert.equal(res.retained, true, res.reason);
+    assert.ok(nativeCalls >= 1, '最终同步必须调用 native realpath');
+    assert.match(res.reason, /真实路径已重定向/);
+    assert.ok(res.reason.includes(d.path), res.reason);
+    assert.ok(await exists(res.workspaceDir));
+    assert.equal(await readFile(d.path, 'utf8'), 'draft-native-path');
+    assert.equal(
+      await readFile(path.join(res.workspaceDir, 'draft', path.basename(s.t.workFile)), 'utf8'),
+      'draft-native-path',
+    );
+  } finally {
     await rm(s.base, { recursive: true, force: true });
   }
 });

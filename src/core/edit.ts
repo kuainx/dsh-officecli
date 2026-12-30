@@ -9,19 +9,19 @@
  *   公式总数变化符合预期；不以 `validate` 单独判定保真。
  */
 import type { BatchItem, CliResult } from './cli.js';
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import type {
+  Attr as XmlDomAttr,
+  Document as XmlDomDocument,
+  Element as XmlDomElement,
+  Node as XmlDomNode,
+} from '@xmldom/xmldom';
 import { fail } from './errors.js';
 import { mutate } from './mutation.js';
 import { planEdit, planExec, type Intent } from './policy.js';
 import type { Operation, Req } from './requests.js';
 import type { Context, Task } from './tasks.js';
-import {
-  formatLiteralXpath,
-  indexDocx,
-  parseLiteralXpath,
-  type DocIndex,
-  type LiteralXpathSegment,
-  type Location,
-} from './docx/index.js';
+import { indexDocx, type DocIndex, type Location } from './docx/index.js';
 import { compareFormula } from './docx/compare.js';
 import { assertRawSetAllowed, planWrite, type WriteCheck, type WritePlan } from './docx/write.js';
 
@@ -75,8 +75,187 @@ function rawSetArgs(intent: Extract<Intent, { kind: 'raw' }>): string[] {
   return args;
 }
 
-function sameOmmlTree(expected: string, actual: string): boolean {
-  if (expected.trim() === actual.trim()) return true;
+const MATH_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+function isElement(node: XmlDomNode): node is XmlDomElement {
+  return node.nodeType === 1;
+}
+
+function domNs(node: XmlDomNode): string {
+  return node.namespaceURI ?? '';
+}
+
+function domLocal(node: XmlDomNode): string {
+  return (
+    node.localName ??
+    String(node.nodeName ?? '')
+      .split(':')
+      .pop() ??
+    ''
+  );
+}
+
+function parseXmlDom(xml: string): XmlDomDocument | undefined {
+  const text = xml.replace(/^\uFEFF/, '');
+  if (/<!DOCTYPE|<!ENTITY/i.test(text)) return undefined;
+  let parseError: Error | undefined;
+  const parser = new DOMParser({
+    onError: (level: string, msg: string) => {
+      if (level === 'error' || level === 'fatalError') parseError = new Error(msg);
+    },
+  } as never);
+  try {
+    const doc = parser.parseFromString(text, 'text/xml');
+    return parseError ? undefined : doc;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasBookmarkMarker(xml: string | undefined): boolean {
+  if (typeof xml !== 'string') return false;
+  if (!xml.includes('bookmarkStart') && !xml.includes('bookmarkEnd')) return false;
+  const doc = parseXmlDom(xml);
+  // 解析失败时按含书签处理，避免校验被畸形 XML 绕过。
+  if (!doc) return true;
+  const root = doc.documentElement;
+  if (!root) return true;
+  let found = false;
+  const walk = (node: XmlDomNode): void => {
+    if (found) return;
+    if (isElement(node)) {
+      const local = domLocal(node);
+      if (local === 'bookmarkStart' || local === 'bookmarkEnd') {
+        found = true;
+        return;
+      }
+    }
+    const kids = node.childNodes;
+    for (let i = 0; i < kids.length; i += 1) {
+      const child = kids[i];
+      if (child) walk(child);
+    }
+  };
+  walk(root);
+  return found;
+}
+
+function serializeDomNode(node: XmlDomNode): string {
+  return new XMLSerializer().serializeToString(node as never);
+}
+
+function bookmarkFormulaRoots(xml: string): string[] | null {
+  if (!hasBookmarkMarker(xml)) return [];
+  const doc = parseXmlDom(xml);
+  const root = doc?.documentElement;
+  if (!root) return null;
+  const roots: XmlDomNode[] = [];
+  const walk = (node: XmlDomNode, inside: boolean): void => {
+    let nextInside = inside;
+    if (isElement(node)) {
+      const ns = domNs(node);
+      const local = domLocal(node);
+      const isMath = ns === MATH_NS && (local === 'oMath' || local === 'oMathPara');
+      if (isMath && !inside) {
+        roots.push(node);
+        nextInside = true;
+      }
+    }
+    const kids = node.childNodes;
+    if (!kids) return;
+    for (let i = 0; i < kids.length; i += 1) {
+      const child = kids[i];
+      if (child) walk(child, nextInside);
+    }
+  };
+  walk(root, false);
+  return roots.map(serializeDomNode).filter((formula) => hasBookmarkMarker(formula));
+}
+
+interface BookmarkPathEntry {
+  ns: string;
+  local: string;
+  /** 同父元素中忽略 w:proofErr 后的元素序号。 */
+  position: number;
+}
+
+function bookmarkSignature(xml: string): string | null {
+  const doc = parseXmlDom(xml);
+  const root = doc?.documentElement;
+  if (!root) return null;
+  const signatures: string[] = [];
+  const walk = (node: XmlDomNode, ancestors: BookmarkPathEntry[], position: number): void => {
+    if (isElement(node)) {
+      const entry: BookmarkPathEntry = {
+        ns: domNs(node),
+        local: domLocal(node),
+        position,
+      };
+      if (entry.local === 'bookmarkStart' || entry.local === 'bookmarkEnd') {
+        const formulaIndex = ancestors.findIndex(
+          (ancestor) =>
+            ancestor.ns === MATH_NS &&
+            (ancestor.local === 'oMath' || ancestor.local === 'oMathPara'),
+        );
+        const chain =
+          formulaIndex >= 0
+            ? ancestors
+                .slice(formulaIndex)
+                .map((ancestor) => `${ancestor.ns}|${ancestor.local}[${ancestor.position}]`)
+            : [];
+        const attrs: Array<[string, string]> = [];
+        const list = node.attributes;
+        if (list) {
+          for (let i = 0; i < list.length; i += 1) {
+            const attr = list[i] as XmlDomAttr | undefined;
+            if (!attr) continue;
+            const rawName = attr.name ?? attr.localName ?? '';
+            if (rawName === 'xmlns' || rawName.startsWith('xmlns:')) continue;
+            const local = attr.localName ?? rawName.split(':').pop() ?? rawName;
+            attrs.push([`${attr.namespaceURI ?? ''}|${local}`, attr.value ?? '']);
+          }
+        }
+        attrs.sort((a, b) =>
+          a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
+        );
+        signatures.push(
+          JSON.stringify({
+            tag: `${entry.ns}|${entry.local}`,
+            chain,
+            siblingIndex: position,
+            attrs,
+          }),
+        );
+      }
+      const path = ancestors.concat(entry);
+      const children = node.childNodes;
+      let ordinal = 0;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!child) continue;
+        if (isElement(child)) {
+          const ignored = domNs(child) === W_NS && domLocal(child) === 'proofErr';
+          if (!ignored) ordinal += 1;
+          walk(child, path, ordinal);
+        } else {
+          walk(child, path, ordinal + 1);
+        }
+      }
+      return;
+    }
+    const children = node.childNodes;
+    if (!children) return;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child) walk(child, ancestors, position);
+    }
+  };
+  walk(root, [], 1);
+  return JSON.stringify(signatures);
+}
+
+function sameOmmlMath(expected: string, actual: string): boolean {
   if (actual.trim() === '') return false;
   try {
     const verdict = compareFormula(
@@ -90,6 +269,90 @@ function sameOmmlTree(expected: string, actual: string): boolean {
     return verdict.lossless;
   } catch {
     return false;
+  }
+}
+
+function sameOmmlTree(expected: string, actual: string): boolean {
+  if (expected.trim() === actual.trim()) return true;
+  if (!sameOmmlMath(expected, actual)) return false;
+  if (!hasBookmarkMarker(expected) && !hasBookmarkMarker(actual)) return true;
+  const expectedSignature = bookmarkSignature(expected);
+  const actualSignature = bookmarkSignature(actual);
+  return (
+    expectedSignature !== null && actualSignature !== null && expectedSignature === actualSignature
+  );
+}
+
+interface BookmarkWrite {
+  part: string;
+  xml: string;
+}
+
+function bookmarkWrites(plan: WritePlan): BookmarkWrite[] {
+  const out: BookmarkWrite[] = [];
+  for (const item of plan.items) {
+    const command = String(item.command ?? '');
+    let xml: string | undefined;
+    let part = '/document';
+    if (command === 'raw-set') {
+      xml = typeof item.xml === 'string' ? item.xml : undefined;
+      part = typeof item.part === 'string' ? item.part : '/document';
+    } else if (command === 'add') {
+      const props = item.props as Record<string, unknown> | undefined;
+      xml = typeof props?.xml === 'string' ? props.xml : undefined;
+      part = partForLogical(item.parent);
+    } else {
+      continue;
+    }
+    if (!xml || !hasBookmarkMarker(xml)) continue;
+    if (
+      command === 'raw-set' &&
+      plan.checks.some(
+        (check) =>
+          check.kind === 'present' &&
+          check.part === part &&
+          check.xpath === String(item.xpath ?? ''),
+      )
+    ) {
+      continue;
+    }
+    out.push({ part, xml });
+  }
+  return out;
+}
+
+function partForLogical(logical: unknown): string {
+  if (typeof logical !== 'string') return '/document';
+  const match = /^\/(header|footer)\[(\d+)\](?:\/|$)/.exec(logical);
+  if (match) return `/${match[1]}[${match[2]}]`;
+  const note = /^\/(footnotes|endnotes)(?:\/|$)/.exec(logical);
+  if (note) return `/${note[1]}`;
+  return '/document';
+}
+
+function verifyBookmarkXml(after: DocIndex, write: BookmarkWrite, consumed: Set<number>): void {
+  const expectedFormulas = bookmarkFormulaRoots(write.xml);
+  if (expectedFormulas === null) {
+    throw fail('write-unverified', `写入回读校验失败：含书签写入内容无法解析（${write.part}）`);
+  }
+  for (const expected of expectedFormulas) {
+    let found = -1;
+    for (let i = 0; i < after.equations.length; i += 1) {
+      if (consumed.has(i)) continue;
+      const eq = after.equations[i];
+      if (!eq || eq.part !== write.part) continue;
+      if (sameOmmlTree(expected, eq.omml ?? '')) {
+        found = i;
+        break;
+      }
+    }
+    if (found < 0) {
+      throw fail(
+        'write-unverified',
+        `写入回读校验失败：含书签写入的公式未按原书签结构完整保留（${write.part}）`,
+      );
+    }
+    consumed.add(found);
   }
 }
 
@@ -111,6 +374,19 @@ async function verifyDocxWrite(
   }
   for (const check of plan.checks) {
     verifyCheck(after, check);
+  }
+  const writes = bookmarkWrites(plan);
+  if (writes.length === 0) return null;
+  const consumed = new Set<number>();
+  for (const check of plan.checks) {
+    if (check.kind !== 'present') continue;
+    const matched = after.equations.findIndex(
+      (eq, i) => !consumed.has(i) && eq.part === check.part && eq.xpath === check.xpath,
+    );
+    if (matched >= 0) consumed.add(matched);
+  }
+  for (const write of writes) {
+    verifyBookmarkXml(after, write, consumed);
   }
   return null;
 }
@@ -136,7 +412,7 @@ function verifyCheck(after: DocIndex, check: WriteCheck): void {
     return;
   }
   for (const match of matches) {
-    if (check.removedOmml.trim() !== '' && sameOmmlTree(check.removedOmml, match.omml ?? '')) {
+    if (check.removedOmml.trim() !== '' && sameOmmlMath(check.removedOmml, match.omml ?? '')) {
       throw fail(
         'write-unverified',
         `写入回读校验失败：${check.description}（${check.xpath} 仍存在被删除公式）`,
@@ -160,11 +436,6 @@ async function runDocxWrite(t: Task, ops: Operation[]): Promise<CliResult> {
   });
 }
 
-function insertedRootQName(xml: string | undefined): string | undefined {
-  const match = /^\s*<\s*([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)/.exec(xml ?? '');
-  return match ? (match[1] as string) : undefined;
-}
-
 /**
  * 预测一次 raw-set 对既有公式字面 XPath 的位移：
  * 只看公式路径在目标同父层上的那一段；父层不同直接原位不变。
@@ -174,9 +445,11 @@ function insertedRootQName(xml: string | undefined): string | undefined {
 function predictRawSetXpath(
   eqXpath: string,
   parentWithSlash: string,
-  targetLast: LiteralXpathSegment,
+  targetQName: string,
+  targetOrdinal: number,
   action: Extract<Intent, { kind: 'raw' }>['action'],
   insertedQName: string | undefined,
+  insertedOrdinal: number | undefined,
 ): string | null {
   if (action === 'setattr') return eqXpath;
   const parentSlash = parentWithSlash === '/' ? '/' : `${parentWithSlash}/`;
@@ -188,66 +461,61 @@ function predictRawSetXpath(
   const match = /^([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?:\[(\d+)\])?$/.exec(seg);
   if (!match) return null;
   const eqQName = match[1] as string;
-  const ord = match[2] === undefined ? 1 : Number(match[2]);
+  let ord = match[2] === undefined ? 1 : Number(match[2]);
   if (!Number.isInteger(ord) || ord < 1) return null;
-  if (eqQName !== targetLast.qname) {
-    const insertsHere =
-      action === 'insertbefore' || action === 'insertafter' || action === 'replace';
-    return insertsHere && insertedQName === eqQName ? null : eqXpath;
-  }
-  const tord = targetLast.ordinal;
-  let nextOrd: number;
+  const originalOrd = ord;
   if (action === 'insertbefore' || action === 'insertafter') {
-    if (!insertedQName) return null;
-    if (insertedQName !== targetLast.qname) return eqXpath;
-    const shifts = action === 'insertbefore' ? ord >= tord : ord > tord;
-    nextOrd = shifts ? ord + 1 : ord;
-  } else if (action === 'replace' && insertedQName === targetLast.qname) {
-    return eqXpath;
-  } else if (action === 'remove' || action === 'replace') {
-    if (action === 'replace' && !insertedQName) return null;
-    if (ord === tord) return null;
-    nextOrd = ord > tord ? ord - 1 : ord;
+    if (!insertedQName || insertedOrdinal === undefined) return null;
+    if (eqQName === insertedQName && ord >= insertedOrdinal) ord += 1;
+  } else if (action === 'remove') {
+    if (eqQName !== targetQName) return eqXpath;
+    if (ord === targetOrdinal) return null;
+    if (ord > targetOrdinal) ord -= 1;
+  } else if (action === 'replace') {
+    if (!insertedQName || insertedOrdinal === undefined) return null;
+    if (eqQName === targetQName) {
+      if (ord === targetOrdinal) return null;
+      if (ord > targetOrdinal) ord -= 1;
+    }
+    if (eqQName === insertedQName && ord >= insertedOrdinal) ord += 1;
   } else {
     return null;
   }
-  if (nextOrd === ord) return eqXpath;
+  if (ord === originalOrd) return eqXpath;
   const optionalOne = parentWithSlash === '/' || parentWithSlash === '/w:document';
-  const newSeg = optionalOne ? eqQName : `${eqQName}[${nextOrd}]`;
+  const newSeg = optionalOne ? eqQName : `${eqQName}[${ord}]`;
   return `${eqXpath.slice(0, restStart)}${newSeg}${eqXpath.slice(restStart + seg.length)}`;
 }
 
+interface RawSetExpectation {
+  eq: Location;
+  xpath: string;
+}
+
 /**
- * raw-set 写后回读校验：按部件、顺序、预测位置与完整 OMML 核对原有公式，
- * 不允许乱序/交换/错位/改写，也不接受多余位移（如误把前插改到别段）。
- * 可证明新增的公式（插在旁侧的新公式）允许存在，但原公式必须按原顺序完整保留。
+ * raw-set 写前预测：用目标部件 DOM 定位父节点与唯一锚点，按真实同级顺序预测原有公式位移。
  */
-async function verifyRawSetWrite(
-  t: Task,
+function predictRawSetWrite(
   before: DocIndex,
   intent: Extract<Intent, { kind: 'raw' }>,
-): Promise<void> {
-  const after = await indexDocx(t);
-  const targetSegments = parseLiteralXpath(intent.xpath);
-  if (!targetSegments || targetSegments.length === 0) {
+): RawSetExpectation[] {
+  const anchor = before.rawSetAnchor;
+  if (!anchor) {
     throw fail(
       'write-unverified',
-      `写入回读校验失败：raw-set 目标 XPath 无法规范化（${intent.xpath}）`,
+      `写入回读校验失败：raw-set 目标锚点无法唯一解析（${intent.part} ${intent.xpath}）`,
     );
   }
-  const lastIndex = targetSegments.length - 1;
-  const targetLast = targetSegments[lastIndex] as LiteralXpathSegment;
-  const parentWithSlash =
-    lastIndex === 0 ? '/' : `/${formatLiteralXpath(targetSegments.slice(0, lastIndex))}`;
-  const insertedQName = insertedRootQName(intent.xml);
-  const expected = before.equations.map((eq) => {
+  return before.equations.map((eq) => {
     if (eq.part !== intent.part) return { eq, xpath: eq.xpath };
     const next = predictRawSetXpath(
       eq.xpath,
-      parentWithSlash,
-      targetLast,
+      anchor.parentPath,
+      anchor.targetQName,
+      anchor.targetOrdinal,
       intent.action,
-      insertedQName,
+      anchor.insertedQName,
+      anchor.insertedOrdinal,
     );
     if (next === null) {
       throw fail(
@@ -257,7 +525,21 @@ async function verifyRawSetWrite(
     }
     return { eq, xpath: next };
   });
+}
+
+/**
+ * raw-set 写后回读校验：按部件、顺序、预测位置与完整 OMML 核对原有公式，
+ * 不允许乱序/交换/错位/改写，也不接受多余位移（如误把前插改到别段）。
+ * 可证明新增的公式（插在旁侧的新公式）允许存在，但原公式必须按原顺序完整保留。
+ */
+async function verifyRawSetWrite(
+  t: Task,
+  expected: RawSetExpectation[],
+  bookmark?: { part: string; xml?: string },
+): Promise<void> {
+  const after = await indexDocx(t);
   let cursor = 0;
+  const consumed = new Set<number>();
   for (const exp of expected) {
     let found = -1;
     for (let j = cursor; j < after.equations.length; j += 1) {
@@ -274,10 +556,14 @@ async function verifyRawSetWrite(
     if (found < 0) {
       throw fail(
         'write-unverified',
-        `写入回读校验失败：raw-set ${intent.action} 后原公式部件、顺序、位置或完整 OMML 被改动（${exp.eq.path}，期望位置 ${exp.xpath}）`,
+        `写入回读校验失败：raw-set 后原公式部件、顺序、位置或完整 OMML 被改动（${exp.eq.path}，期望位置 ${exp.xpath}）`,
       );
     }
     cursor = found + 1;
+    consumed.add(found);
+  }
+  if (bookmark?.xml && hasBookmarkMarker(bookmark.xml)) {
+    verifyBookmarkXml(after, { part: bookmark.part, xml: bookmark.xml }, consumed);
   }
 }
 
@@ -351,15 +637,23 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
 
   return await mutate(t, async () => {
     if (intent.kind === 'raw') {
-      const before = await indexDocx(t);
+      const before = await indexDocx(t, {
+        part: intent.part,
+        xpath: intent.xpath,
+        action: intent.action,
+        xml: intent.xml,
+      });
       assertRawSetAllowed({
         index: before,
         part: intent.part,
         xpath: intent.xpath,
         action: intent.action,
       });
+      const expected = predictRawSetWrite(before, intent);
       const res = await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent));
-      if (res.exitCode === 0) await verifyRawSetWrite(t, before, intent);
+      if (res.exitCode === 0) {
+        await verifyRawSetWrite(t, expected, { part: intent.part, xml: intent.xml });
+      }
       return res;
     }
     if (intent.kind === 'cli-write') {

@@ -328,14 +328,20 @@ test('仅 view screenshot --render html 走专属进程树隔离并完整携带�
 
 test('HTML 截图派生临时文件隔离到独占子目录，结束后清理且保留其他原有文件', async () => {
   const dir = await tempDir();
+  const previousTmpdir = process.env.TMPDIR;
+  const parentTmp = path.join(dir, 'parent-tmp');
+  const parentMarker = path.join(parentTmp, 'keep-parent.txt');
   try {
     const keepPath = path.join(dir, 'keep.txt');
     await writeFile(keepPath, '原有文件保持', 'utf8');
+    await mkdir(parentTmp);
+    await writeFile(parentMarker, '父进程哨兵文件', 'utf8');
+    process.env.TMPDIR = parentTmp;
     let shotTemp = '';
     let derivedPath = '';
     const fake = createFakeSpawn(async (call) => {
       shotTemp = call.options.env.TEMP;
-      derivedPath = path.join(shotTemp, '.internal', 'html-shot.tmp');
+      derivedPath = path.join(call.options.env.TMPDIR, '.internal', 'html-shot.tmp');
       await mkdir(path.dirname(derivedPath), { recursive: true });
       await writeFile(derivedPath, '截图派生文件', 'utf8');
       return { code: 0, stdout: ['{"success":true}'] };
@@ -344,6 +350,11 @@ test('HTML 截图派生临时文件隔离到独占子目录，结束后清理且
     const result = await ex.runCommand('a.docx', 'view', ['screenshot', '--render', 'html']);
     assert.equal(result.exitCode, 0);
     assert.equal(fake.calls[0].options.env.TMP, shotTemp, 'TEMP 与 TMP 必须指向同一隔离目录');
+    assert.equal(
+      fake.calls[0].options.env.TMPDIR,
+      shotTemp,
+      'TEMP、TMP 与 TMPDIR 必须指向同一隔离目录',
+    );
     assert.equal(
       path.dirname(shotTemp),
       path.resolve(dir),
@@ -356,7 +367,7 @@ test('HTML 截图派生临时文件隔离到独占子目录，结束后清理且
     let failTemp = '';
     const failFake = createFakeSpawn(async (call) => {
       failTemp = call.options.env.TEMP;
-      await writeFile(path.join(failTemp, 'derived.tmp'), 'x', 'utf8');
+      await writeFile(path.join(call.options.env.TMPDIR, 'derived.tmp'), 'x', 'utf8');
       return { code: 1, stderr: ['boom\n'] };
     });
     const exFail = new StatelessCliExecutor(binary, dir, { spawn: failFake.spawn });
@@ -367,10 +378,50 @@ test('HTML 截图派生临时文件隔离到独占子目录，结束后清理且
         return true;
       },
     );
+    assert.equal(failFake.calls[0].options.env.TMPDIR, failTemp);
     assert.equal(existsSync(failTemp), false, '失败结束后也必须清理隔离目录');
+
+    let cancelTemp = '';
+    let cancelPath = '';
+    const cancelCtrl = new AbortController();
+    const cancelFake = createFakeSpawn(async (call) => {
+      cancelTemp = call.options.env.TEMP;
+      cancelPath = path.join(call.options.env.TMPDIR, 'derived.tmp');
+      await writeFile(cancelPath, 'x', 'utf8');
+      cancelCtrl.abort();
+      return { code: 0, delayMs: 5000, stdout: ['{"success":true}'] };
+    });
+    const exCancel = new StatelessCliExecutor(binary, dir, { spawn: cancelFake.spawn });
+    await assert.rejects(
+      exCancel.runCommand('a.docx', 'view', ['screenshot', '--render', 'html'], cancelCtrl.signal),
+      (err) => {
+        assert.equal(err.code, 'aborted');
+        return true;
+      },
+    );
+    assert.equal(cancelFake.calls[0].options.env.TMPDIR, cancelTemp);
+    assert.equal(existsSync(cancelTemp), false, '取消结束后也必须清理隔离目录');
+
+    let normalEnv;
+    const normalFake = createFakeSpawn((call) => {
+      normalEnv = call.options.env;
+      return { code: 0, stdout: ['[]'] };
+    });
+    const exNormal = new StatelessCliExecutor(binary, dir, { spawn: normalFake.spawn });
+    await exNormal.runCommand('a.docx', 'get', ['/body']);
+    assert.equal(normalEnv.TMPDIR, parentTmp, '普通命令不得改变父进程 TMPDIR');
+
     assert.equal(existsSync(keepPath), true, '其他原有文件必须保留');
     assert.equal(await readFile(keepPath, 'utf8'), '原有文件保持');
+    assert.equal(await readFile(parentMarker, 'utf8'), '父进程哨兵文件');
+    assert.deepEqual(
+      await readdir(parentTmp),
+      ['keep-parent.txt'],
+      '父进程临时目录不得出现派生文件',
+    );
   } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
     await rm(dir, { recursive: true, force: true });
   }
 });

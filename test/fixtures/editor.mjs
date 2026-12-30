@@ -198,16 +198,27 @@ function findBlockInTree(blocks, target) {
   return undefined;
 }
 
+function findBlockInIndex(index, target) {
+  const bodyHit = findBlockInTree(index.blocks, target);
+  if (bodyHit) return bodyHit;
+  for (const blocks of Object.values(index.parts ?? {})) {
+    if (!Array.isArray(blocks)) continue;
+    const hit = findBlockInTree(blocks, target);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 function resolveLogical(index, logical) {
   if (logical === '/body') return '/w:document/w:body';
   if (logical === '/document') return '/w:document';
-  const block = findBlockInTree(index.blocks, logical);
+  const block = findBlockInIndex(index, logical);
   if (block) return block.xpath;
   const eq = index.equations.find((e) => e.path === logical);
   if (eq) return eq.xpath;
   const runMatch = /^(.*\/p\[\d+\])\/r\[(\d+)\]$/.exec(logical);
   if (runMatch) {
-    const parentBlock = findBlockInTree(index.blocks, runMatch[1]);
+    const parentBlock = findBlockInIndex(index, runMatch[1]);
     if (parentBlock) return `${parentBlock.xpath}/w:r[${runMatch[2]}]`;
   }
   const eqMatch = /^(.*\/p\[\d+\]\/oMath\[\d+\])$/.exec(logical);
@@ -219,7 +230,15 @@ function resolveLogical(index, logical) {
 }
 
 function findBlockByPath(index, logical) {
-  return findBlockInTree(index.blocks, logical);
+  return findBlockInIndex(index, logical);
+}
+
+function partForLogical(logical) {
+  const match = /^\/(header|footer)\[(\d+)\](?:\/|$)/.exec(logical);
+  if (match) return `/${match[1]}[${match[2]}]`;
+  const note = /^\/(footnotes|endnotes)(?:\/|$)/.exec(logical);
+  if (note) return `/${note[1]}`;
+  return '/document';
 }
 
 /* ------------------------------ 批量写入动作 ------------------------------ */
@@ -369,7 +388,9 @@ async function applySingleItem(file, item) {
     return;
   }
   const index = await indexDocx({ workFile: file });
-  await updatePart(file, '/document', (doc) => applyItemToDoc(doc, index, item));
+  const logical = item.command === 'add' ? item.parent : item.path;
+  const part = partForLogical(String(logical ?? ''));
+  await updatePart(file, part, (doc) => applyItemToDoc(doc, index, item));
 }
 
 /* ------------------------------ 假执行器 ------------------------------ */
@@ -531,7 +552,8 @@ export function createFakeEditorCli(options = {}) {
           throw fail('cli-exit', `模拟写入失败（第 ${i + 1} 项）`);
         }
         if (options.noopWrites) continue;
-        await applySingleItem(file, items[i]);
+        const applied = options.mutateItem ? options.mutateItem(items[i], i) : items[i];
+        await applySingleItem(file, applied);
       }
       return defaultBatchResult(items, []);
     },

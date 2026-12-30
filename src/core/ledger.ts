@@ -1,5 +1,6 @@
 /** 编辑任务台账与原子读写：`.officecli-task.json` 是清理/恢复的所有权凭据。 */
-import { open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
 
@@ -35,6 +36,11 @@ export interface Ledger {
   status: 'open' | 'closed';
   checkpoints: Checkpoint[];
   deliveries: Delivery[];
+}
+
+export interface LedgerRead {
+  ledger: Ledger;
+  sha256: string;
 }
 
 export async function writeLedgerAtomic(ledger: Ledger): Promise<void> {
@@ -80,17 +86,51 @@ function isValidFileEntry(value: unknown, checkpoint: boolean): boolean {
   );
 }
 
-export async function readLedger(workspaceDir: string): Promise<Ledger> {
+export async function readLedgerSnapshot(
+  workspaceDir: string,
+  maxBytes?: number,
+): Promise<LedgerRead> {
   const file = path.join(workspaceDir, LEDGER_NAME);
-  let raw: string;
+  let handle: FileHandle;
   try {
-    raw = await readFile(file, 'utf8');
+    handle = await open(file, 'r');
   } catch {
     throw fail('ledger-missing', `工作目录缺少任务台账：${file}`);
   }
+  const tooLarge = (limit: number): Error =>
+    fail('ledger-too-large', `任务台账超过 ${limit / (1024 * 1024)} MiB 清理核验上限：${file}`);
+  let raw: Buffer;
+  try {
+    const info = await handle.stat({ bigint: true });
+    if (maxBytes !== undefined && info.size > BigInt(maxBytes)) throw tooLarge(maxBytes);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      let want = 64 * 1024;
+      if (maxBytes !== undefined) {
+        const remaining = maxBytes + 1 - total;
+        if (remaining <= 0) break;
+        want = Math.min(want, remaining);
+      }
+      const chunk = Buffer.allocUnsafe(want);
+      const { bytesRead } = await handle.read(chunk, 0, want, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (maxBytes !== undefined && total > maxBytes) throw tooLarge(maxBytes);
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    raw = Buffer.concat(chunks);
+  } catch (err) {
+    if (err instanceof Error && (err as { code?: unknown }).code === 'ledger-too-large') throw err;
+    throw fail('ledger-missing', `工作目录缺少任务台账：${file}`);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const sha256 = createHash('sha256').update(raw).digest('hex');
+  const text = raw.toString('utf8');
   let data: Ledger;
   try {
-    data = JSON.parse(raw) as Ledger;
+    data = JSON.parse(text) as Ledger;
   } catch {
     throw fail('ledger-invalid', `任务台账不是合法 JSON：${file}`);
   }
@@ -113,5 +153,9 @@ export async function readLedger(workspaceDir: string): Promise<Ledger> {
   ) {
     throw fail('ledger-invalid', `任务台账数组元素非法：${file}`);
   }
-  return data;
+  return { ledger: data, sha256 };
+}
+
+export async function readLedger(workspaceDir: string): Promise<Ledger> {
+  return (await readLedgerSnapshot(workspaceDir)).ledger;
 }

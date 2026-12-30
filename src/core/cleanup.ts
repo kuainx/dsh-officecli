@@ -3,11 +3,20 @@
  * 三道闸门：① 台账证明目录由本插件创建；② 最新草稿已有工作目录外哈希一致的交付，或显式 discard；
  * ③ 目录内无未登记文件、无符号链接/目录联接。任一不满足即保留并给出原因。
  */
-import { randomBytes } from 'node:crypto';
-import { lstatSync, realpathSync, type BigIntStats } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  type BigIntStats,
+} from 'node:fs';
 import { lstat, mkdir, readdir, realpath, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
-import { readLedger, LEDGER_NAME, type Ledger } from './ledger.js';
+import { readLedgerSnapshot, LEDGER_NAME, type Ledger } from './ledger.js';
 import { assertRealPath, assertTaskPaths, isWithinRoot, sha256File } from './paths.js';
 import type { CloseOptions, CloseResult, Context, Task } from './tasks.js';
 
@@ -19,12 +28,190 @@ function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
-async function lstatOrNull(p: string) {
+async function lstatOrNull(p: string): Promise<BigIntStats | null> {
   try {
-    return await lstat(p);
+    return await lstat(p, { bigint: true });
   } catch {
     return null;
   }
+}
+
+type EntryKind = 'file' | 'directory' | 'symlink' | 'other';
+
+interface EntrySnapshot {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  nlink: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  kind: EntryKind;
+  entries?: string[];
+  contentHash?: string;
+}
+
+type SnapshotMap = Map<string, EntrySnapshot>;
+
+const MAX_VERIFY_BYTES = 16 * 1024 * 1024;
+
+function overLimitReason(label: string, p: string): string {
+  return `${label}超过 16 MiB 清理核验上限：${p}`;
+}
+
+function entryKind(info: BigIntStats): EntryKind {
+  if (info.isFile()) return 'file';
+  if (info.isDirectory()) return 'directory';
+  if (info.isSymbolicLink()) return 'symlink';
+  return 'other';
+}
+
+type FileHashResult = { ok: true; hash: string } | { ok: false; reason: string };
+
+/**
+ * 同步完整读取单个文件并核对真实路径、文件身份与大小上限。
+ * 超过 16 MiB 时在读取前明确拒绝，避免清理收尾段把大文件整个读入内存。
+ */
+function hashFileSync(p: string, label: string): FileHashResult {
+  let real: string;
+  try {
+    real = realpathSync.native(p);
+  } catch {
+    return { ok: false, reason: `${label}无法确认真实路径：${p}` };
+  }
+  if (!samePath(real, p)) return { ok: false, reason: `${label}真实路径已重定向：${p}` };
+  let info: BigIntStats;
+  try {
+    info = lstatSync(p, { bigint: true });
+  } catch {
+    return { ok: false, reason: `${label}无法检查：${p}` };
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    return { ok: false, reason: `${label}不是常规文件：${p}` };
+  }
+  if (info.size > BigInt(MAX_VERIFY_BYTES)) {
+    return { ok: false, reason: overLimitReason(label, p) };
+  }
+  let fd: number;
+  try {
+    fd = openSync(p, 'r');
+  } catch {
+    return { ok: false, reason: `${label}无法完整读取：${p}` };
+  }
+  let result: FileHashResult;
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.dev !== info.dev ||
+      opened.ino !== info.ino ||
+      opened.size !== info.size
+    ) {
+      result = { ok: false, reason: `${label}读取前身份或大小已变化：${p}` };
+    } else {
+      const buffer = Buffer.allocUnsafe(Number(info.size));
+      let offset = 0;
+      let complete = true;
+      while (offset < buffer.length) {
+        const read = readSync(fd, buffer, offset, buffer.length - offset, offset);
+        if (read <= 0) {
+          complete = false;
+          break;
+        }
+        offset += read;
+      }
+      if (!complete) {
+        result = { ok: false, reason: `${label}无法完整读取：${p}` };
+      } else {
+        const after = fstatSync(fd, { bigint: true });
+        if (
+          !after.isFile() ||
+          after.dev !== info.dev ||
+          after.ino !== info.ino ||
+          after.size !== info.size
+        ) {
+          result = { ok: false, reason: `${label}读取期间已变化：${p}` };
+        } else {
+          result = { ok: true, hash: createHash('sha256').update(buffer).digest('hex') };
+        }
+      }
+    }
+  } catch {
+    result = { ok: false, reason: `${label}无法完整读取：${p}` };
+  }
+  try {
+    closeSync(fd);
+  } catch {
+    // 真实 close 可能已消耗 fd，重试会误关被复用的句柄；只转为可上报的失败结果。
+    return { ok: false, reason: `${label}关闭失败：${p}` };
+  }
+  return result;
+}
+
+function rememberSnapshot(map: SnapshotMap | undefined, p: string, info: BigIntStats): void {
+  if (!map || map.has(p)) return;
+  const kind = entryKind(info);
+  map.set(p, {
+    path: p,
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    nlink: info.nlink,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+    kind,
+  });
+}
+
+function rememberEntries(
+  map: SnapshotMap | undefined,
+  p: string,
+  entries: readonly string[],
+): void {
+  const snapshot = map?.get(p);
+  if (snapshot) snapshot.entries = [...entries].sort();
+}
+
+function sameEntrySnapshot(snapshot: EntrySnapshot, info: BigIntStats): boolean {
+  return (
+    info.dev === snapshot.dev &&
+    info.ino === snapshot.ino &&
+    info.size === snapshot.size &&
+    info.nlink === snapshot.nlink &&
+    info.mtimeNs === snapshot.mtimeNs &&
+    info.ctimeNs === snapshot.ctimeNs &&
+    entryKind(info) === snapshot.kind
+  );
+}
+
+function snapshotProblem(snapshots: SnapshotMap): string | null {
+  try {
+    for (const snapshot of snapshots.values()) {
+      const current = lstatSync(snapshot.path, { bigint: true });
+      if (!sameEntrySnapshot(snapshot, current)) {
+        return `隔离后最终清单元数据已变化：${snapshot.path}`;
+      }
+      if (snapshot.contentHash !== undefined) {
+        const currentContent = hashFileSync(snapshot.path, '隔离清单文件');
+        if (!currentContent.ok) return currentContent.reason;
+        if (currentContent.hash !== snapshot.contentHash) {
+          return `隔离后最终清单内容已变化：${snapshot.path}`;
+        }
+      }
+      if (snapshot.entries) {
+        const currentEntries = readdirSync(snapshot.path).sort();
+        if (
+          currentEntries.length !== snapshot.entries.length ||
+          currentEntries.some((name, index) => name !== snapshot.entries?.[index])
+        ) {
+          return `隔离后最终清单元数据已变化：${snapshot.path}`;
+        }
+      }
+    }
+  } catch {
+    return '隔离后最终清单无法复查';
+  }
+  return null;
 }
 
 export interface DirIdentity {
@@ -53,7 +240,7 @@ export async function dirIdentity(p: string): Promise<DirIdentity | null> {
 /** 同步版目录身份，用于最终哈希完成后的同步复核。 */
 function syncDirIdentity(p: string): DirIdentity | null {
   try {
-    if (!samePath(realpathSync(p), p)) return null;
+    if (!samePath(realpathSync.native(p), p)) return null;
     return toDirIdentity(lstatSync(p, { bigint: true }));
   } catch {
     return null;
@@ -80,6 +267,7 @@ async function verifyGate3(
   t: Task,
   ledger: Ledger,
   recordedWorkspace = rootDir,
+  snapshots?: SnapshotMap,
 ): Promise<GateResult> {
   const registeredCheckpoints = new Set<string>();
   const checkpointsDir = path.join(recordedWorkspace, 'checkpoints');
@@ -107,6 +295,10 @@ async function verifyGate3(
   const walk = async (dir: string, relDir: string): Promise<GateResult> => {
     const unchecked = await safeDir(dir, relDir ? `工作目录/${relDir}` : '工作目录');
     if (unchecked) return unchecked;
+    const dirInfo = await lstatOrNull(dir);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory())
+      return { ok: false, reason: `无法检查目录：${relDir || '工作目录'}` };
+    rememberSnapshot(snapshots, dir, dirInfo);
     let names: string[];
     try {
       names = await readdir(dir);
@@ -116,11 +308,13 @@ async function verifyGate3(
         reason: `无法读取工作目录内容：${err instanceof Error ? err.message : String(err)}`,
       };
     }
+    rememberEntries(snapshots, dir, names);
     for (const name of names.sort()) {
       const abs = path.join(dir, name);
       const rel = relDir ? `${relDir}/${name}` : name;
       const info = await lstatOrNull(abs);
       if (!info) return { ok: false, reason: `无法检查目录项：${rel}` };
+      rememberSnapshot(snapshots, abs, info);
       if (info.isSymbolicLink())
         return { ok: false, reason: `工作目录含符号链接/目录联接，拒绝递归删除：${rel}` };
       if (relDir === '') {
@@ -132,6 +326,7 @@ async function verifyGate3(
           if (!info.isDirectory()) return { ok: false, reason: 'draft 不是目录' };
           const unsafe = await safeDir(abs, '工作目录/draft');
           if (unsafe) return unsafe;
+          rememberSnapshot(snapshots, abs, info);
           // draft 仅允许唯一工作副本
           let draftNames: string[];
           try {
@@ -139,12 +334,14 @@ async function verifyGate3(
           } catch {
             return { ok: false, reason: '无法读取 draft 目录' };
           }
+          rememberEntries(snapshots, abs, draftNames);
           for (const dn of draftNames) {
             const dp = path.join(abs, dn);
             const di = await lstatOrNull(dp);
             if (!di || di.isSymbolicLink() || !di.isFile()) {
               return { ok: false, reason: `draft 中存在链接或非法项：${dn}` };
             }
+            rememberSnapshot(snapshots, dp, di);
             if (path.resolve(dp) !== expectedDraft) {
               return { ok: false, reason: `draft 中存在未登记文件：${dn}` };
             }
@@ -157,16 +354,20 @@ async function verifyGate3(
           if (!info.isDirectory()) return { ok: false, reason: 'checkpoints 不是目录' };
           const unsafe = await safeDir(abs, '工作目录/checkpoints');
           if (unsafe) return unsafe;
+          rememberSnapshot(snapshots, abs, info);
           let cpNames: string[];
           try {
             cpNames = await readdir(abs);
           } catch {
             return { ok: false, reason: '无法读取 checkpoints 目录' };
           }
+          rememberEntries(snapshots, abs, cpNames);
           for (const cn of cpNames) {
-            const ci = await lstatOrNull(path.join(abs, cn));
+            const cpPath = path.join(abs, cn);
+            const ci = await lstatOrNull(cpPath);
             if (!ci || ci.isSymbolicLink() || !ci.isFile())
               return { ok: false, reason: `检查点目录存在链接或非法项：${cn}` };
+            rememberSnapshot(snapshots, cpPath, ci);
             if (!registeredCheckpoints.has(cn))
               return { ok: false, reason: `checkpoints 中存在未登记文件：${cn}` };
           }
@@ -188,17 +389,23 @@ async function verifyGate3(
   const walkInternal = async (dir: string, relDir: string): Promise<GateResult> => {
     const unchecked = await safeDir(dir, relDir);
     if (unchecked) return unchecked;
+    const dirInfo = await lstatOrNull(dir);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory())
+      return { ok: false, reason: `无法检查 ${relDir}` };
+    rememberSnapshot(snapshots, dir, dirInfo);
     let names: string[];
     try {
       names = await readdir(dir);
     } catch {
       return { ok: false, reason: `无法读取 ${relDir}` };
     }
+    rememberEntries(snapshots, dir, names);
     for (const name of names.sort()) {
       const abs = path.join(dir, name);
       const rel = `${relDir}/${name}`;
       const info = await lstatOrNull(abs);
       if (!info) return { ok: false, reason: `无法检查 ${rel}` };
+      rememberSnapshot(snapshots, abs, info);
       if (info.isSymbolicLink()) return { ok: false, reason: `内部暂存区含链接：${rel}` };
       if (name === 'write-lock.json')
         return { ok: false, reason: '存在回滚失败写锁标记，保留工作目录待人工恢复' };
@@ -218,13 +425,19 @@ async function verifyGate3(
   const walkManaged = async (dir: string, relDir: string): Promise<GateResult> => {
     const unchecked = await safeDir(dir, relDir);
     if (unchecked) return unchecked;
+    const dirInfo = await lstatOrNull(dir);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory())
+      return { ok: false, reason: `无法检查 ${relDir}` };
+    rememberSnapshot(snapshots, dir, dirInfo);
     const names = await readdir(dir).catch(() => null);
     if (names === null) return { ok: false, reason: `无法读取 ${relDir}` };
+    rememberEntries(snapshots, dir, names);
     for (const name of names) {
       const abs = path.join(dir, name);
       const info = await lstatOrNull(abs);
       if (!info || info.isSymbolicLink())
         return { ok: false, reason: `${relDir} 含链接或无法检查项：${name}` };
+      rememberSnapshot(snapshots, abs, info);
       if (info.isDirectory()) {
         const sub = await walkManaged(abs, `${relDir}/${name}`);
         if (!sub.ok) return sub;
@@ -242,6 +455,7 @@ async function gate1(
   workspace: string,
   t: Task,
   recordedWorkspace = workspace,
+  snapshots?: SnapshotMap,
 ): Promise<{ ok: boolean; reason: string; ledger?: Ledger }> {
   const wsInfo = await lstatOrNull(workspace);
   if (!wsInfo) return { ok: false, reason: '工作目录已不存在' };
@@ -249,18 +463,28 @@ async function gate1(
     return { ok: false, reason: '工作目录被替换为链接或非常规目录' };
   if (!path.basename(workspace).startsWith('dsh-'))
     return { ok: false, reason: '目录名不符合本插件工作目录前缀' };
-  const ledgerInfo = await lstatOrNull(path.join(workspace, LEDGER_NAME));
+  const ledgerPath = path.join(workspace, LEDGER_NAME);
+  const ledgerInfo = await lstatOrNull(ledgerPath);
   if (!ledgerInfo || ledgerInfo.isSymbolicLink() || !ledgerInfo.isFile())
     return { ok: false, reason: '缺少任务台账或其不是常规文件' };
+  if (ledgerInfo.size > BigInt(MAX_VERIFY_BYTES)) {
+    return { ok: false, reason: overLimitReason('任务台账', ledgerPath) };
+  }
+  rememberSnapshot(snapshots, ledgerPath, ledgerInfo);
   let ledger: Ledger;
+  let ledgerHash: string;
   try {
-    ledger = await readLedger(workspace);
+    const read = await readLedgerSnapshot(workspace, MAX_VERIFY_BYTES);
+    ledger = read.ledger;
+    ledgerHash = read.sha256;
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : '台账无效' };
   }
   if (!ledgerMatchesTask(ledger, t, recordedWorkspace)) {
     return { ok: false, reason: '台账身份与当前任务/目录不一致（可能被污染）' };
   }
+  const snapshot = snapshots?.get(ledgerPath);
+  if (snapshot) snapshot.contentHash = ledgerHash;
   return { ok: true, reason: '', ledger };
 }
 
@@ -288,8 +512,10 @@ async function findDeliveryEvidence(
   draftHash: string,
   ledger: Ledger,
   expectedPath?: string,
-): Promise<string | null> {
+  onSnapshot?: (p: string, info: BigIntStats) => void,
+): Promise<{ path: string | null; reason?: string }> {
   const realWorkspace = await realpath(workspace).catch(() => path.resolve(workspace));
+  let firstReason: string | undefined;
   for (const delivery of ledger.deliveries) {
     if (delivery.sha256.toLowerCase() !== draftHash.toLowerCase()) continue;
     const absDelivery = path.resolve(delivery.path);
@@ -307,10 +533,15 @@ async function findDeliveryEvidence(
     if (isWithinRoot(realDelivery, workspace) || isWithinRoot(realDelivery, realWorkspace)) {
       continue;
     }
+    if (info.size > BigInt(MAX_VERIFY_BYTES)) {
+      firstReason ??= overLimitReason('交付文件', absDelivery);
+      continue;
+    }
+    onSnapshot?.(absDelivery, info);
     const actual = await sha256File(absDelivery).catch(() => null);
-    if (actual && actual.toLowerCase() === draftHash.toLowerCase()) return absDelivery;
+    if (actual && actual.toLowerCase() === draftHash.toLowerCase()) return { path: absDelivery };
   }
-  return null;
+  return { path: null, reason: firstReason };
 }
 
 async function gate2(
@@ -320,6 +551,13 @@ async function gate2(
   ledger: Ledger,
   options: CloseOptions,
 ): Promise<Gate2Result> {
+  const draftInfo = await lstatOrNull(t.workFile);
+  if (!draftInfo || draftInfo.isSymbolicLink() || !draftInfo.isFile()) {
+    return { ok: false, reason: `当前草稿不是常规文件：${t.workFile}` };
+  }
+  if (draftInfo.size > BigInt(MAX_VERIFY_BYTES)) {
+    return { ok: false, reason: overLimitReason('当前草稿', t.workFile) };
+  }
   let draftHash: string;
   try {
     draftHash = await sha256File(t.workFile);
@@ -329,18 +567,20 @@ async function gate2(
   if (options.discard === true) {
     return { ok: true, reason: '调用方显式 discard=true', draftHash, discarded: true };
   }
-  const deliveryPath = await findDeliveryEvidence(ctx, workspace, draftHash, ledger);
-  if (!deliveryPath) {
+  const delivery = await findDeliveryEvidence(ctx, workspace, draftHash, ledger);
+  if (!delivery.path) {
     return {
       ok: false,
-      reason: '最新草稿没有工作目录外的有效交付，或交付文件已丢失/被改动；拒绝删除唯一新稿',
+      reason:
+        delivery.reason ??
+        '最新草稿没有工作目录外的有效交付，或交付文件已丢失/被改动；拒绝删除唯一新稿',
     };
   }
   return {
     ok: true,
     reason: '最新草稿已有落盘且哈希一致的交付',
     draftHash,
-    deliveryPath,
+    deliveryPath: delivery.path,
   };
 }
 
@@ -479,6 +719,23 @@ export async function closeTask(
     return { taskId: t.taskId, retained: true, reason: g3.reason, workspaceDir: workspace };
 
   // 第三道闸门后先比对草稿：已变则原地保留，不进入隔离。
+  const draftAfterInfo = await lstatOrNull(t.workFile);
+  if (!draftAfterInfo || draftAfterInfo.isSymbolicLink() || !draftAfterInfo.isFile()) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: `第三道闸门后草稿无法检查：${t.workFile}`,
+      workspaceDir: workspace,
+    };
+  }
+  if (draftAfterInfo.size > BigInt(MAX_VERIFY_BYTES)) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: overLimitReason('当前草稿', t.workFile),
+      workspaceDir: workspace,
+    };
+  }
   const draftAfterGate3 = await sha256File(t.workFile).catch(() => null);
   if (!draftAfterGate3 || draftAfterGate3.toLowerCase() !== verifiedDraftHash.toLowerCase()) {
     return {
@@ -582,6 +839,7 @@ export async function closeTask(
   }
 
   const isolatedDraft = path.join(isolatedWs, 'draft', path.basename(t.source.name));
+  const isolatedSnapshots: SnapshotMap = new Map();
   // 隔离后先复核交付凭据与容器/工作目录身份，再核对台账、最终清单与草稿。
   const verifyIsolated = async (): Promise<string | null> => {
     if (!g2.discarded) {
@@ -592,14 +850,17 @@ export async function closeTask(
         verifiedDraftHash,
         originalLedger,
         g2.deliveryPath,
+        (p, info) => rememberSnapshot(isolatedSnapshots, p, info),
       );
-      if (!evidence) return '隔离后重新授权交付证据失败，不能作为删除依据';
+      if (!evidence.path) {
+        return evidence.reason ?? '隔离后重新授权交付证据失败，不能作为删除依据';
+      }
     }
     if (!sameIdentity(await dirIdentity(containerDir), containerIdentity))
       return '隔离容器已被移走或替换';
     if (!sameIdentity(await dirIdentity(isolatedWs), originalIdentity))
       return '隔离工作目录已被移走或替换';
-    const isolatedGate1 = await gate1(isolatedWs, t, workspace);
+    const isolatedGate1 = await gate1(isolatedWs, t, workspace, isolatedSnapshots);
     if (!isolatedGate1.ok || !isolatedGate1.ledger) return isolatedGate1.reason;
     const isolatedLedger = isolatedGate1.ledger;
     if (
@@ -608,10 +869,21 @@ export async function closeTask(
     ) {
       return '隔离后台账不再登记已验证的交付凭据';
     }
+    const containerInfo = await lstatOrNull(containerDir);
+    if (!containerInfo || containerInfo.isSymbolicLink() || !containerInfo.isDirectory())
+      return '隔离容器已无法检查';
+    rememberSnapshot(isolatedSnapshots, containerDir, containerInfo);
     const containerNames = await readdir(containerDir).catch(() => null);
     if (!containerNames || containerNames.length !== 1 || containerNames[0] !== baseName)
       return '隔离容器内出现非本任务内容，拒绝递归清理';
-    const finalGate3 = await verifyGate3(isolatedWs, t, isolatedLedger, workspace);
+    rememberEntries(isolatedSnapshots, containerDir, containerNames);
+    const finalGate3 = await verifyGate3(
+      isolatedWs,
+      t,
+      isolatedLedger,
+      workspace,
+      isolatedSnapshots,
+    );
     if (!finalGate3.ok) return finalGate3.reason;
     try {
       await assertTaskPaths(isolatedWs, isolatedDraft);
@@ -677,8 +949,12 @@ export async function closeTask(
   ) {
     return failIsolated('隔离后草稿不是唯一常规文件（存在硬链接别名或链接风险）');
   }
+  if (draftSnapshot.size > BigInt(MAX_VERIFY_BYTES)) {
+    return failIsolated(overLimitReason('隔离草稿', isolatedDraft));
+  }
   const hashAfter = await sha256File(isolatedDraft).catch(() => null);
-  // 最终异步哈希之后、直接发起 rm 之前，同一同步片段复核元数据，不再插入 await。
+  // 最终异步哈希之后、直接发起 rm 之前，同一同步片段复核真实路径、清单、元数据
+  // 与草稿/交付/台账完整内容，不再插入 await；超限文件在读取前明确保留。
   // 这不是平台原子操作，不对同权限外部进程在最后系统调用之间的写入作保证。
   const finalProblem = (() => {
     if (!hashAfter || hashAfter.toLowerCase() !== verifiedDraftHash.toLowerCase())
@@ -706,6 +982,21 @@ export async function closeTask(
       current.ctimeNs !== draftSnapshot.ctimeNs
     ) {
       return '隔离后最终草稿元数据已变化';
+    }
+    const snapshotFailure = snapshotProblem(isolatedSnapshots);
+    if (snapshotFailure) return snapshotFailure;
+    const draftContent = hashFileSync(isolatedDraft, '隔离草稿');
+    if (!draftContent.ok) return draftContent.reason;
+    if (draftContent.hash.toLowerCase() !== verifiedDraftHash.toLowerCase()) {
+      return `隔离后草稿完整内容与已验草稿不一致：${isolatedDraft}`;
+    }
+    if (!g2.discarded) {
+      if (!g2.deliveryPath) return '隔离后缺少已验证的交付路径';
+      const deliveryContent = hashFileSync(g2.deliveryPath, '交付文件');
+      if (!deliveryContent.ok) return deliveryContent.reason;
+      if (deliveryContent.hash.toLowerCase() !== verifiedDraftHash.toLowerCase()) {
+        return `交付文件完整内容与已验草稿不一致：${g2.deliveryPath}`;
+      }
     }
     return null;
   })();
