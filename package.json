@@ -7,7 +7,7 @@
   },
   "files": [
     "lib/src",
-    "client.js",
+    "client/client.js",
     "cordis.patch.yml",
     "scripts/docx_preview.py",
     "scripts/html_screenshot_guard.ps1",
@@ -22,7 +22,7 @@
       "types": "./lib/src/index.d.ts",
       "default": "./lib/src/index.js"
     },
-    "./client": "./client.js",
+    "./client": "./client/client.js",
     "./package.json": "./package.json"
   },
   "scripts": {

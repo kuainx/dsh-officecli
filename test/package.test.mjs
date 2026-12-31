@@ -11,7 +11,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REQUIRED_FILES = [
   'LICENSE',
   'README.md',
-  'client.js',
+  'client/client.js',
   'cordis.patch.yml',
   'package.json',
   'scripts/docx_preview.py',
@@ -27,7 +27,7 @@ const REQUIRED_FILES = [
 const EXPECTED_PACK_FILES = [
   'README.md',
   'assets/empty.docx',
-  'client.js',
+  'client/client.js',
   'cordis.patch.yml',
   'lib/src',
   'scripts/docx_preview.py',
@@ -84,7 +84,7 @@ test('发布清单包含所有运行资产且不含测试文档', async () => {
   assert.deepEqual(pkg.bin, { 'dsh-officecli': 'lib/src/bin/officecli-plugin.js' });
   assert.equal(pkg.exports['.'].default, './lib/src/index.js');
   assert.equal(pkg.exports['.'].types, './lib/src/index.d.ts');
-  assert.equal(pkg.exports['./client'], './client.js');
+  assert.equal(pkg.exports['./client'], './client/client.js');
 
   // 独立入口不引入 DSH 模块；bin 仅依赖核心与独立 MCP 服务端。
   const binPath = 'lib/src/bin/officecli-plugin.js';

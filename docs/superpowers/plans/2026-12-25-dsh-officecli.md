@@ -8,7 +8,7 @@
 
 **Tech Stack:** Node.js `>=22.12.0`、TypeScript 5.9 / ESM、`node:test`、OfficeCLI 原生程序、轻量 ZIP/XML 解析、DSH Cordis、MCP stdio；可选 Python + pywin32、LibreOffice、Poppler。二期才引入 Haskell/Cabal 构建。
 
-**Spec:** [技术设计（执行前与本计划一起阅读）](../specs/2026-12-24-dsh-officecli-design.md)；[OfficeCLI 1.0.166 实测报告](../../../report.md)。§ 号指设计稿；报告是版本样本，不是未来版本保证。
+**Spec:** [技术设计（执行前与本计划一起阅读）](../specs/2026-12-24-dsh-officecli-design.md)；[OfficeCLI 1.0.166 实测报告](../../reference/officecli-report.md)。§ 号指设计稿；报告是版本样本，不是未来版本保证。
 
 ## Global Constraints（全局约束）
 

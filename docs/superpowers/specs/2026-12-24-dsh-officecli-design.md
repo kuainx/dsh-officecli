@@ -1,7 +1,7 @@
 # dsh-officecli 技术设计文档
 
 - **日期**：2026-12-24
-- **参考基线**：`dsh-betteroffice` 安全架构与配置卡片实现、[report.md](../../../report.md)（`@officecli/officecli@1.0.166` 能力边界实测报告）
+- **参考基线**：`dsh-betteroffice` 安全架构与配置卡片实现、[officecli-report.md](../../reference/officecli-report.md)（`@officecli/officecli@1.0.166` 能力边界实测报告）
 - **定位**：面向编码 Agent 的完整架构与规格说明（聚焦边界、契约、数据流与判定规则，不包含具体实现代码）
 
 ---
@@ -10,7 +10,7 @@
 
 `dsh-betteroffice` 已经验证了一套成熟的办公文档安全操作模型：按任务隔离副本、工作文件夹与检查点台账、默认另存不覆盖原件、Windows 回收站事务替换，以及 DSH 插件详情页自绘配置卡片。但 BetterOffice 对 `.docx` 的结构化支持不足（公式、图片与复杂混排容易丢失信息，编辑仅停留在文本级）。
 
-[report.md](../../../report.md) 对 `@officecli/officecli@1.0.166` 的实测与源码核查表明，`officecli` 具备真正的 OOXML DOM 读写能力（含原生 `m:oMath` / `m:oMathPara` 公式、样式、主题、表格、图片、批注与 `batch` 原子批处理），但直接裸露给 Agent 存在四处关键短板：
+[officecli-report.md](../../reference/officecli-report.md) 对 `@officecli/officecli@1.0.166` 的实测与源码核查表明，`officecli` 具备真正的 OOXML DOM 读写能力（含原生 `m:oMath` / `m:oMathPara` 公式、样式、主题、表格、图片、批注与 `batch` 原子批处理），但直接裸露给 Agent 存在四处关键短板：
 
 1. **无安全根目录与文件锁风险**：`officecli` 没有任何 `--root` 或只读限制，任意命令可读写宿主机路径；默认会自动拉起 60 秒驻留进程持有写锁，且后台存在自动更新检查。
 2. **混排与行内公式易漏检**：`view text` 与 `view outline` 不标记行内公式；`view annotated` 会把行内公式挪到段末并丢掉文字颜色与底纹；`get <段落> --json` 的聚合文本会压平公式，且行内公式节点不返回原始 OMML XML。
@@ -196,7 +196,7 @@ dsh-年度报告.docx-261224-153000-a1b2c3d4/
 
 ### 6.1 混排段落保序读取与公式精准发现
 
-基于 [report.md](../../../report.md) 第 3、6、7 节结论与 `officecli` 源码（`OutputFormatter.cs` 会剥离 `_omathXml` 内部字段），`officecli_read` 对 `.docx` **不依赖** `view text`、`view outline`、`view annotated` 或段落顶层扁平化 `text`，而是采用**「`officecli` 结构化节点 + 部件原始 XML 树对齐」**的双源合并策略：
+基于 [officecli-report.md](../../reference/officecli-report.md) 第 3、6、7 节结论与 `officecli` 源码（`OutputFormatter.cs` 会剥离 `_omathXml` 内部字段），`officecli_read` 对 `.docx` **不依赖** `view text`、`view outline`、`view annotated` 或段落顶层扁平化 `text`，而是采用**「`officecli` 结构化节点 + 部件原始 XML 树对齐」**的双源合并策略：
 
 1. **读取范围覆盖全部公式宿主部件**：不仅扫描正文 `/document`（`word/document.xml`），还按需扫描页眉 `/header[N]`、页脚 `/footer[N]`、脚注 `/footnotes`、尾注 `/endnotes` 以及表格单元格内的段落。
 2. **逻辑路径与字面 XML XPath 双向对齐规则（关键防坑契约）**：
@@ -293,7 +293,7 @@ dsh-年度报告.docx-261224-153000-a1b2c3d4/
 
 ### 7.2 Word COM 与 LibreOffice「零弹窗、零残留」硬约束
 
-为彻底避免 [report.md](../../../report.md) 第 9、10 节记录的弹窗、卡死与孤儿进程问题，实现必须严格遵守以下红线：
+为彻底避免 [officecli-report.md](../../reference/officecli-report.md) 第 9、10 节记录的弹窗、卡死与孤儿进程问题，实现必须严格遵守以下红线：
 
 1. **绝不通过 `officecli --render auto/native` 或 PowerShell 调 Word 导出**：`officecli` 调用截图时永远显式带 `--render html`；Word 导出仅走插件随包分发的 `scripts/docx_preview.py`（`python` + `pywin32`）。
 2. **Word COM 隔离与静默参数**：

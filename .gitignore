@@ -5,3 +5,6 @@ test/.tmp/
 .codebuddy/
 .workbuddy/
 .scratch/
+.superpowers/
+__pycache__/
+*.pyc

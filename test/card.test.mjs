@@ -523,7 +523,7 @@ function createMiniReact() {
 }
 
 function loadClientModule(options = {}) {
-  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   const registrations = [];
   const document = options.document ?? createFakeDocument();
   const timers = [];
@@ -561,7 +561,7 @@ function loadClientModule(options = {}) {
     setTimeout: setTimeoutImpl,
     clearTimeout: clearTimeoutImpl,
   });
-  vm.runInContext(source, context, { filename: 'client.js' });
+  vm.runInContext(source, context, { filename: 'client/client.js' });
   assert.equal(registrations.length, 1, 'client.js 必须通过 __ModuleLoader__ 注册一次');
   return {
     registration: registrations[0],
