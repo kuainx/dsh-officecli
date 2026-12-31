@@ -278,3 +278,244 @@ test('取消信号转交监护进程并等待其回收结果', async () => {
     assert.equal(calls, 1);
   });
 });
+
+test('外层超时先给 Python 正常清理宽限，回传的 word-timeout 结果不被清理风险覆盖', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const out = path.join(root, 'out', 'late-cleanup.pdf');
+    let cancelSeen = false;
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        child.stdin.on('data', (chunk) => {
+          if (!chunk.toString('utf8').includes('cancel') || cancelSeen) return;
+          cancelSeen = true;
+          child.stdout.write(
+            JSON.stringify({
+              ok: false,
+              code: 'word-timeout',
+              error: 'Word 导出超时（20ms）；已按已确认归属清理本次自有实例',
+              cleanupRisk: false,
+            }) + '\n',
+          );
+          child.stdout.end();
+          setTimeout(() => child.emit('close', 1, null), 5);
+        });
+        return 'hang';
+      },
+    });
+    await assert.rejects(
+      wordPdf(task, out, undefined, {
+        spawn: fake.spawn,
+        pythonPath: 'fake-python',
+        scriptPath: '/fake/docx_preview.py',
+        timeoutMs: 20,
+        cancelGraceMs: 60,
+      }),
+      (e) => {
+        assert.equal(e.code, 'word-timeout');
+        assert.match(e.message, /超时/);
+        assert.equal(e.hint, undefined);
+        return true;
+      },
+    );
+    assert.equal(cancelSeen, true);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].child.killed, false);
+    await absent(out);
+    const tempOut = flagValue(fake.calls[0].args, '--out');
+    await absent(tempOut);
+  });
+});
+
+test('外层超时后 Python 回传取消且无法确认清理：同时保留超时原因与核查提示', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        child.stdin.once('data', () => {
+          child.stdout.end(
+            JSON.stringify({
+              ok: false,
+              code: 'aborted',
+              error: 'Word 导出已取消',
+              cleanupRisk: true,
+            }),
+          );
+          setImmediate(() => child.emit('close', 1, null));
+        });
+        return 'hang';
+      },
+    });
+    await assert.rejects(
+      wordPdf(task, path.join(root, 'out.pdf'), undefined, {
+        spawn: fake.spawn,
+        pythonPath: 'fake-python',
+        scriptPath: '/fake/docx_preview.py',
+        timeoutMs: 20,
+        cancelGraceMs: 60,
+      }),
+      { code: 'word-timeout', message: /超时/, hint: /WINWORD\.EXE/, cleanupRisk: true },
+    );
+  });
+});
+
+test('外层超时且监护进程无退出事件时有限等待并报告 word-cleanup-risk', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const out = path.join(root, 'out', 'stuck.pdf');
+    let cancelSeen = false;
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        child.stdin.on('data', (chunk) => {
+          if (chunk.toString('utf8').includes('cancel')) cancelSeen = true;
+        });
+        child.kill = () => {
+          child.killed = true;
+          return true;
+        };
+        return 'hang';
+      },
+    });
+    const started = Date.now();
+    await assert.rejects(
+      wordPdf(task, out, undefined, {
+        spawn: fake.spawn,
+        pythonPath: 'fake-python',
+        scriptPath: '/fake/docx_preview.py',
+        timeoutMs: 20,
+        cancelGraceMs: 30,
+      }),
+      (e) => {
+        assert.equal(e.code, 'word-cleanup-risk');
+        assert.match(e.message, /超时|清理/);
+        assert.match(e.hint ?? '', /WINWORD\.EXE/);
+        return true;
+      },
+    );
+    assert.equal(cancelSeen, true);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].command, 'fake-python');
+    assert.equal(fake.calls[0].child.killed, true);
+    assert.ok(Date.now() - started < 2000, '外层等待必须有界');
+    await absent(out);
+    const tempOut = flagValue(fake.calls[0].args, '--out');
+    await absent(tempOut);
+  });
+});
+
+test('取消后监护进程不退出：有限等待后仅终止本次监护进程并报告 word-cleanup-risk', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const out = path.join(root, 'out', 'cancel-stuck.pdf');
+    let cancelSeen = false;
+    let calls = 0;
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        calls += 1;
+        child.stdin.on('data', (chunk) => {
+          if (chunk.toString('utf8').includes('cancel')) cancelSeen = true;
+        });
+        return 'hang';
+      },
+    });
+    const controller = new AbortController();
+    const pending = wordPdf(task, out, controller.signal, {
+      spawn: fake.spawn,
+      pythonPath: 'fake-python',
+      scriptPath: '/fake/docx_preview.py',
+      timeoutMs: 5000,
+      cancelGraceMs: 30,
+    });
+    while (calls === 0) await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(pending, (e) => {
+      assert.equal(e.code, 'word-cleanup-risk');
+      assert.match(e.message, /取消|清理/);
+      assert.match(e.hint ?? '', /WINWORD\.EXE/);
+      return true;
+    });
+    assert.equal(cancelSeen, true);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].command, 'fake-python');
+    assert.equal(fake.calls[0].child.killed, true);
+    await absent(out);
+  });
+});
+
+test('取消后监护进程退出但未返回清理结果仍报告 word-cleanup-risk', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const out = path.join(root, 'out', 'cancel-no-json.pdf');
+    let calls = 0;
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        calls += 1;
+        child.stdin.on('data', (chunk) => {
+          if (chunk.toString('utf8').includes('cancel')) {
+            setImmediate(() => child.emit('close', 1, null));
+          }
+        });
+        return 'hang';
+      },
+    });
+    const controller = new AbortController();
+    const pending = wordPdf(task, out, controller.signal, {
+      spawn: fake.spawn,
+      pythonPath: 'fake-python',
+      scriptPath: '/fake/docx_preview.py',
+      timeoutMs: 5000,
+      cancelGraceMs: 1000,
+    });
+    while (calls === 0) await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(pending, (e) => {
+      assert.equal(e.code, 'word-cleanup-risk');
+      assert.match(e.message, /取消|清理/);
+      assert.match(e.hint ?? '', /WINWORD\.EXE/);
+      return true;
+    });
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].child.killed, false);
+    await absent(out);
+  });
+});
+
+test('监护进程强杀失败时不误报已终止并释放子进程句柄', async () => {
+  await withRoot(async (root) => {
+    const { task } = makeTask(root);
+    const out = path.join(root, 'out', 'cancel-kill-failed.pdf');
+    let calls = 0;
+    let unrefCalled = false;
+    const fake = createFakeSpawn({
+      'fake-python': ({ child }) => {
+        calls += 1;
+        child.kill = () => false;
+        child.unref = () => {
+          unrefCalled = true;
+        };
+        return 'hang';
+      },
+    });
+    const controller = new AbortController();
+    const pending = wordPdf(task, out, controller.signal, {
+      spawn: fake.spawn,
+      pythonPath: 'fake-python',
+      scriptPath: '/fake/docx_preview.py',
+      timeoutMs: 5000,
+      cancelGraceMs: 30,
+    });
+    while (calls === 0) await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(pending, (e) => {
+      assert.equal(e.code, 'word-cleanup-risk');
+      assert.match(e.message, /终止监护进程失败/);
+      assert.doesNotMatch(e.message, /已终止监护进程/);
+      assert.match(e.hint ?? '', /WINWORD\.EXE/);
+      return true;
+    });
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].child.killed, false);
+    assert.equal(unrefCalled, true);
+    await absent(out);
+  });
+});

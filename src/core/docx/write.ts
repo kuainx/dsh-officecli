@@ -559,10 +559,11 @@ async function isLosslessFormula(
   t: Task,
   index: DocIndex,
   loc: Location,
+  signal?: AbortSignal,
 ): Promise<{ lossless: boolean; reasons: string[] }> {
   let trips: Map<string, import('./converter.js').RoundTrip>;
   try {
-    trips = await roundTrip(t, index, new OfficeCliFormulaConverter(t));
+    trips = await roundTrip(t, index, new OfficeCliFormulaConverter(t, signal));
   } catch (err) {
     if (isAbortError(err)) throw err;
     return {
@@ -588,8 +589,13 @@ async function isLosslessFormula(
   return { lossless: true, reasons: [] };
 }
 
-async function assertMayOverwriteLossy(t: Task, index: DocIndex, loc: Location): Promise<void> {
-  const status = await isLosslessFormula(t, index, loc);
+async function assertMayOverwriteLossy(
+  t: Task,
+  index: DocIndex,
+  loc: Location,
+  signal?: AbortSignal,
+): Promise<void> {
+  const status = await isLosslessFormula(t, index, loc, signal);
   if (status.lossless) return;
   const reasons = status.reasons.length > 0 ? status.reasons.join('; ') : 'lossy-unknown';
   throw fail(
@@ -601,10 +607,11 @@ async function assertMayOverwriteLossy(t: Task, index: DocIndex, loc: Location):
 async function convertLatexBatch(
   t: Task,
   requests: Array<{ id: string; mode: 'inline' | 'display'; value: string }>,
+  signal?: AbortSignal,
 ): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (requests.length === 0) return out;
-  const converter = new OfficeCliFormulaConverter(t);
+  const converter = new OfficeCliFormulaConverter(t, signal);
   let raw: unknown;
   try {
     raw = await converter.latexToOmmlBatch(
@@ -1036,7 +1043,12 @@ export function assertRawSetAllowed(input: {
 
 /* ------------------------------ 主规划流程 ------------------------------ */
 
-export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Promise<WritePlan> {
+export async function planWrite(
+  t: Task,
+  index: DocIndex,
+  ops: Operation[],
+  signal?: AbortSignal,
+): Promise<WritePlan> {
   const effective = normalizeOperationList(ops, index);
   const validated = new Map<number, FormulaPlanState>();
 
@@ -1065,7 +1077,7 @@ export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Pro
     if (op.latex === undefined) continue;
     if (op.allowLossyOverwrite === true) continue;
     const state = validated.get(item.originalIndex)!;
-    await assertMayOverwriteLossy(t, index, state.loc!);
+    await assertMayOverwriteLossy(t, index, state.loc!, signal);
   }
 
   // 收集所有 LaTeX 新内容，经当前转换器一次性批量生成 OMML。
@@ -1092,6 +1104,7 @@ export async function planWrite(t: Task, index: DocIndex, ops: Operation[]): Pro
     converted = await convertLatexBatch(
       t,
       convertRequests.map((r) => ({ id: r.id, mode: r.mode, value: r.value })),
+      signal,
     );
     for (const req of convertRequests) {
       const xml = converted.get(req.id);

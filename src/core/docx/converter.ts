@@ -13,7 +13,7 @@ import { copyFile, mkdir, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isAbortError } from '../errors.js';
+import { isAbortError, throwIfAborted } from '../errors.js';
 import type { Task } from '../tasks.js';
 import { indexDocx, readDocxParaIds, type DocIndex, type EquationMode } from './index.js';
 
@@ -131,7 +131,10 @@ export class OfficeCliFormulaConverter implements FormulaConverter {
   private readonly task: Task;
   private paraIdsPromise?: Promise<Record<string, string>>;
 
-  constructor(task: Task) {
+  constructor(
+    task: Task,
+    private readonly signal?: AbortSignal,
+  ) {
     this.task = task;
     this.id = `officecli:${task.binary.version}`;
   }
@@ -169,7 +172,14 @@ export class OfficeCliFormulaConverter implements FormulaConverter {
 
     let queryMap: Map<string, NodeHit>;
     try {
-      const res = await this.task.cli.runCommand(this.task.workFile, 'query', ['equation']);
+      throwIfAborted(this.signal);
+      const res = await this.task.cli.runCommand(
+        this.task.workFile,
+        'query',
+        ['equation'],
+        this.signal,
+      );
+      throwIfAborted(this.signal);
       queryMap = extractFormulaMap(res.data);
       await this.normalizeHitMap(queryMap);
     } catch (err) {
@@ -199,7 +209,14 @@ export class OfficeCliFormulaConverter implements FormulaConverter {
           let cached = getCache.get(parent);
           if (!cached) {
             try {
-              const res = await this.task.cli.runCommand(this.task.workFile, 'get', [parent]);
+              throwIfAborted(this.signal);
+              const res = await this.task.cli.runCommand(
+                this.task.workFile,
+                'get',
+                [parent],
+                this.signal,
+              );
+              throwIfAborted(this.signal);
               const fetched = extractFormulaMap(res.data);
               await this.normalizeHitMap(fetched);
               cached = { map: fetched };
@@ -281,6 +298,7 @@ export class OfficeCliFormulaConverter implements FormulaConverter {
 
     let tmpFile: string | undefined;
     try {
+      throwIfAborted(this.signal);
       await mkdir(this.task.internal, { recursive: true });
       tmpFile = path.join(
         this.task.internal,
@@ -298,7 +316,9 @@ export class OfficeCliFormulaConverter implements FormulaConverter {
 
       let batchRes;
       try {
-        batchRes = await this.task.cli.runBatch(tmpFile, batchItems);
+        throwIfAborted(this.signal);
+        batchRes = await this.task.cli.runBatch(tmpFile, batchItems, this.signal);
+        throwIfAborted(this.signal);
       } catch (err) {
         if (isAbortError(err)) throw err;
         const detail = errorMessage(err);

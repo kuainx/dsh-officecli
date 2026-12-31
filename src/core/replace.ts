@@ -21,7 +21,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { fail } from './errors.js';
+import { fail, isAbortError, throwIfAborted } from './errors.js';
 import { sha256Bytes } from './hash.js';
 import { readTaskLedger, type Delivery, type DeliveryRecovery } from './ledger.js';
 import { recordDelivery, unrecorded, verifyPublication } from './publication.js';
@@ -371,6 +371,8 @@ async function cleanupTx(txDir: string): Promise<boolean> {
 }
 
 export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<Delivery> {
+  const signal = ctx.signal;
+  throwIfAborted(signal, '替换已取消');
   const workspaceDir = t.workspaceDir;
   if (t.mode !== 'edit' || !workspaceDir) throw fail('tool-denied', '只有编辑任务可以替换原件');
   if (confirm !== true)
@@ -392,11 +394,14 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
   const sourcePath = t.source.path;
   // 替换路径授权先于审批哈希与宿主审批回调，避免未授权时读取文档或弹审批。
   await ctx.authorize(sourcePath, 'replace');
+  throwIfAborted(signal, '替换已取消');
   // 发布前先读取并核验台账身份：台账缺失、损坏或身份不符时，在审批、回收与落盘前拒绝。
   await readTaskLedger(t);
+  throwIfAborted(signal, '替换已取消');
   // 审批前固定候选哈希：审批、校验、备份与发布必须针对同一份候选字节，
   // 不能在校验后重新选择候选（防止审批消费后换稿绕过审批）。
   const approvedCandidateHash = await sha256File(t.workFile);
+  throwIfAborted(signal, '替换已取消');
   let approved = false;
   try {
     approved = (await ctx.approveReplace(t, approvedCandidateHash)) === true;
@@ -404,13 +409,17 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     approved = false;
   }
   if (!approved) throw fail('approval-denied', '用户未批准替换原件，操作已取消');
+  throwIfAborted(signal, '替换已取消');
 
   const lock = await acquireLock(ctx, sourcePath);
   let txDir: string | undefined;
   let journalWritten = false;
+  let commitStarted = false;
   try {
+    throwIfAborted(signal, '替换已取消');
     // 重新核验原件身份与基准哈希，防止外部修改被覆盖。
     const fresh = await resolveDocument(sourcePath, path.dirname(sourcePath));
+    throwIfAborted(signal, '替换已取消');
     if (fresh.sha256 !== t.source.sha256) {
       throw fail('source-changed', '打开后源文件被外部修改，拒绝替换以避免覆盖他人改动');
     }
@@ -421,22 +430,29 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     await mkdir(createdTxDir);
     // 仅 mkdir 成功后登记清理归属，失败时不得清理他人同名目录。
     txDir = createdTxDir;
+    throwIfAborted(signal, '替换已取消');
     const backupPath = path.join(txDir, `backup${path.extname(sourcePath)}`);
     const candidatePath = path.join(txDir, `candidate${path.extname(sourcePath)}`);
     await copyFile(sourcePath, backupPath, fsConstants.COPYFILE_EXCL);
+    throwIfAborted(signal, '替换已取消');
     if ((await sha256File(backupPath)) !== originalHash) {
       throw fail('backup-failed', '原件恢复备份哈希校验失败，已中止替换');
     }
+    throwIfAborted(signal, '替换已取消');
     await copyFile(t.workFile, candidatePath, fsConstants.COPYFILE_EXCL);
+    throwIfAborted(signal, '替换已取消');
     if ((await sha256File(candidatePath)) !== candidateHash) {
       throw fail('candidate-changed', '候选草稿在审批后发生变化，已中止替换');
     }
+    throwIfAborted(signal, '替换已取消');
     // 校验候选快照本身，避免校验工作稿却发布另一份字节。
-    const validationWarnings = await validateDraft({ ...t, workFile: candidatePath });
+    const validationWarnings = await validateDraft({ ...t, workFile: candidatePath }, signal);
+    throwIfAborted(signal, '替换已取消');
     // 审批消费后校验期间工作稿若被改写，仍须在回收前拒绝。
     if ((await hashIfFile(t.workFile)) !== candidateHash) {
       throw fail('candidate-changed', '审批后候选草稿发生变化，原批准已失效，未执行替换');
     }
+    throwIfAborted(signal, '替换已取消');
     const now = new Date().toISOString();
     const journal: CommitJournal = {
       txId,
@@ -452,6 +468,7 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     await writeJournal(txDir, journal);
     journalWritten = true;
     await ctx.onReplaceStage?.('prepared', journal);
+    throwIfAborted(signal, '替换已取消');
 
     // 回收前最后复核：源、草稿和备份仍是审批时绑定的字节。
     if ((await hashIfFile(sourcePath)) !== originalHash) {
@@ -463,6 +480,7 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     if ((await hashIfFile(backupPath)) !== originalHash) {
       throw fail('backup-failed', '替换准备期间恢复备份发生变化，已中止');
     }
+    throwIfAborted(signal, '替换已取消');
     // 回收前把候选快照读入内存并核哈希；发布只写这份已验字节，避免按路径二次读取。
     let candidateBuffer: Buffer;
     try {
@@ -473,8 +491,12 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     if (sha256Bytes(candidateBuffer) !== candidateHash) {
       throw fail('candidate-changed', '替换准备期间候选快照发生变化，已中止');
     }
+    throwIfAborted(signal, '替换已取消');
     await readTaskLedger(t);
+    throwIfAborted(signal, '替换已取消');
     const recycleFn = ctx.recycle ?? systemRecycle;
+    // 即将回收原件：此后进入不可逆提交，必须完成发布、校验、记账与日志收尾，不再响应取消。
+    commitStarted = true;
     try {
       await recycleFn(sourcePath, { expectedHash: originalHash });
     } catch (err) {
@@ -560,6 +582,12 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     }
     txDir = undefined;
     return delivery;
+  } catch (err) {
+    if (isAbortError(err) && !commitStarted && txDir) {
+      // 取消只清理尚未进入回收提交的事务；清理失败则保留现场供恢复流程识别。
+      if (await cleanupTx(txDir)) txDir = undefined;
+    }
+    throw err;
   } finally {
     await releaseLock(lock);
     if (txDir && !journalWritten) {

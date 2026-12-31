@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
 import { closeTask, dirIdentity, sameIdentity, type DirIdentity } from './cleanup.js';
-import { fail } from './errors.js';
+import { fail, isAbortError, throwIfAborted } from './errors.js';
 import { readTaskLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
 import {
   assertRealPath,
@@ -93,10 +93,17 @@ export interface CloseResult {
 export interface CloseOptions {
   discard?: boolean;
   keepWorkspace?: boolean;
+  /** 仅显式关闭请求可取消；会话收尾与打开失败的清理不沿用请求信号。 */
+  signal?: AbortSignal;
 }
 
 export interface Tasks {
-  open(ctx: Context, filePath: string, mode?: 'read' | 'edit'): Promise<Task>;
+  open(
+    ctx: Context,
+    filePath: string,
+    mode?: 'read' | 'edit',
+    afterOpen?: (task: Task) => Promise<void>,
+  ): Promise<Task>;
   list(sessionId: string): TaskView[];
   use<T>(
     ctx: Context,
@@ -215,11 +222,15 @@ export function createTasks(): Tasks {
   }
 
   async function openTask(ctx: Context, filePath: string, mode: 'read' | 'edit'): Promise<Task> {
+    throwIfAborted(ctx.signal, '打开任务已取消');
     const absPath = normalizeDocumentPath(filePath, ctx.cwd);
     await ctx.authorize(absPath, 'read');
+    throwIfAborted(ctx.signal, '打开任务已取消');
     if (mode === 'edit') await ctx.authorize(absPath, 'write');
+    throwIfAborted(ctx.signal, '打开任务已取消');
     const doc = await resolveDocument(absPath, ctx.cwd);
     const binary = await ctx.runtime.resolve(ctx.entry, undefined);
+    throwIfAborted(ctx.signal, '打开任务已取消');
     const taskId = newId(sessions.get(ctx.sessionId));
     const at = ctx.now ? ctx.now() : new Date();
 
@@ -243,6 +254,7 @@ export function createTasks(): Tasks {
         const workFile = path.join(dir, doc.name);
         await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
         await verifyCopy(doc, workFile);
+        throwIfAborted(ctx.signal, '打开任务已取消');
         const internal = path.join(dir, '.internal');
         await mkdir(internal, { recursive: true });
         const cli = ctx.makeExecutor
@@ -279,8 +291,6 @@ export function createTasks(): Tasks {
           closed: false,
           closing: false,
         };
-        // 提交时重新取得当前会话表，避免并发关闭最后一个任务后写入已移除的旧表。
-        sessionMap(ctx.sessionId).set(taskId, task);
         return task;
       } catch (err) {
         if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -297,7 +307,9 @@ export function createTasks(): Tasks {
         const name = workspaceDirName(doc.name, taskId, at);
         const candidate = path.join(doc.dir, name);
         await ctx.authorize(candidate, 'write');
+        throwIfAborted(ctx.signal, '打开任务已取消');
         await assertRealPath(doc.dir, '源文件父目录');
+        throwIfAborted(ctx.signal, '打开任务已取消');
         try {
           await mkdir(candidate);
           const identity = await dirIdentity(candidate);
@@ -332,6 +344,7 @@ export function createTasks(): Tasks {
       const workFile = path.join(draftDir, doc.name);
       await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
       await verifyCopy(doc, workFile);
+      throwIfAborted(ctx.signal, '打开任务已取消');
       const cli = ctx.makeExecutor
         ? ctx.makeExecutor(binary, internal)
         : new StatelessCliExecutor(binary, internal);
@@ -349,6 +362,7 @@ export function createTasks(): Tasks {
         checkpoints: [],
         deliveries: [],
       };
+      throwIfAborted(ctx.signal, '打开任务已取消');
       await writeLedgerExclusive(ledger);
       const task: Task = {
         taskId,
@@ -367,8 +381,6 @@ export function createTasks(): Tasks {
         closed: false,
         closing: false,
       };
-      // 提交时重新取得当前会话表，避免并发关闭最后一个任务后写入已移除的旧表。
-      sessionMap(ctx.sessionId).set(taskId, task);
       return task;
     } catch (err) {
       if (workspace && sameIdentity(await dirIdentity(workspace), workspaceIdentity)) {
@@ -378,12 +390,36 @@ export function createTasks(): Tasks {
     }
   }
 
-  async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
+  async function open(
+    ctx: Context,
+    filePath: string,
+    modeInput?: 'read' | 'edit',
+    afterOpen?: (task: Task) => Promise<void>,
+  ): Promise<Task> {
     const mode = validateMode(modeInput);
+    throwIfAborted(ctx.signal, '打开任务已取消');
     const gate = sessionGate(ctx.sessionId);
     if (gate.closingAll) throw fail('session-closing', '当前会话正在关闭，拒绝新打开任务');
     // 先登记再进入可重入的授权回调。
-    const run = Promise.resolve().then(() => openTask(ctx, filePath, mode));
+    const run = Promise.resolve().then(async () => {
+      throwIfAborted(ctx.signal, '打开任务已取消');
+      const task = await openTask(ctx, filePath, mode);
+      try {
+        // 概览等后续初始化仍计入 open gate，closeSession 必须等待它们结束。
+        throwIfAborted(ctx.signal, '打开任务已取消');
+        if (afterOpen) await afterOpen(task);
+        throwIfAborted(ctx.signal, '打开任务已取消');
+        // 初始化完成才对 list/use/close 可见；并发关闭最后一个任务可能已移除旧表。
+        const map = sessionMap(ctx.sessionId);
+        if (map.has(task.taskId)) throw fail('task-id-exhausted', '并发打开任务 ID 冲突');
+        map.set(task.taskId, task);
+        return task;
+      } catch (err) {
+        // 未发布任务无法通过 close 查找；仍走正常清理闸门，禁止丢弃发生变化的草稿。
+        await closeTask(ctx, task, { failedOpen: true }).catch(() => undefined);
+        throw err;
+      }
+    });
     gate.opens.add(run);
     try {
       return await run;
@@ -417,6 +453,7 @@ export function createTasks(): Tasks {
     write: boolean | 'cache',
     fn: (task: Task) => Promise<T>,
   ): Promise<T> {
+    throwIfAborted(ctx.signal, '操作已取消');
     const task = findTask(ctx, id);
     if (task.closed || task.closing) throw fail('task-closed', `任务 ${id} 正在关闭或已关闭`);
     if (write === true && task.mode !== 'edit') {
@@ -424,12 +461,14 @@ export function createTasks(): Tasks {
     }
     const prev = queues.get(task) ?? Promise.resolve();
     const run = prev.then(async () => {
+      throwIfAborted(ctx.signal, '操作已取消');
       // 关闭前已入队的操作必须完成；关闭开始后的新请求已在入口拒绝。
       if (task.closed) throw fail('task-closed', `任务 ${id} 已关闭`);
       if (task.mode === 'edit' && task.workspaceDir) {
         await ctx.authorize(task.workspaceDir, write ? 'write' : 'read');
         await assertTaskPaths(task.workspaceDir, task.workFile);
       }
+      throwIfAborted(ctx.signal, '操作已取消');
       return fn(task);
     });
     queues.set(
@@ -443,14 +482,17 @@ export function createTasks(): Tasks {
   }
 
   async function close(ctx: Context, id: string, options: CloseOptions = {}): Promise<CloseResult> {
+    throwIfAborted(options.signal);
     const task = findTask(ctx, id);
-    const inflight = closePromises.get(task);
-    if (inflight) return inflight;
+    // 独立请求不能共用对方的取消信号、丢弃授权或保留选项。会话收尾单独等待在途关闭。
+    if (closePromises.has(task))
+      throw fail('task-closing', `任务 ${id} 正在关闭，请稍后核对任务列表`);
     task.closing = true;
     const run = (async (): Promise<CloseResult> => {
       try {
         // 等待已排队操作结束；之后不再接受新操作。
         await queues.get(task);
+        throwIfAborted(options.signal);
         const result = await closeTask(ctx, task, options);
         task.closed = true;
         map_delete(ctx.sessionId, id);
@@ -488,7 +530,16 @@ export function createTasks(): Tasks {
           const id = task.taskId;
           let result: CloseResult;
           try {
-            result = await (closePromises.get(task) ?? close(ctx, id));
+            const pendingClose = closePromises.get(task);
+            if (pendingClose) {
+              result = await pendingClose.catch((err: unknown) => {
+                // 显式关闭在排队或清理授权时被取消，会话仍须按默认策略收尾，不能继承 discard。
+                if (isAbortError(err) && !task.closed) return close(ctx, id);
+                throw err;
+              });
+            } else {
+              result = await close(ctx, id);
+            }
           } catch (err) {
             result = {
               taskId: id,

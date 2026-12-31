@@ -755,7 +755,7 @@ async function createClientHarness(options = {}) {
         });
       });
     }
-    return jsonResponse(snapshotBody);
+    return jsonResponse(await snapshotBody);
   };
   const requireFn = makeRequire({ react, withoutPrimitives: options.withoutPrimitives });
   const client = loadClientModule({ document, fetch: fetchImpl });
@@ -1474,6 +1474,57 @@ test('安装期间才轮询，完成或卸载时停止', async () => {
   unmounting.react.unmount();
   assert.equal(unmounting.timers[0].cleared, true, '卸载后必须清除轮询定时器');
   assert.equal(unmounting.statusRequests().length, requestsBeforeUnmount);
+});
+
+test('安装轮询连续失败保留进度，成功后消除临时错误并停止轮询', async () => {
+  const card = await createClientHarness({
+    snapshot: statusSnapshot({ progress: { version: '1.0.167', active: true } }),
+  });
+  try {
+    card.setSnapshot({ ok: false, error: '服务暂时不可用' });
+    for (let i = 0; i < 2; i++) {
+      card.timers[i].fn();
+      await card.flush();
+      assert.match(textOf(card.tree), /服务暂时不可用/);
+      assert.match(textOf(card.tree), /正在安装 1\.0\.167/);
+      assert.equal(card.timers.filter((timer) => !timer.cleared).length, 1);
+    }
+    card.setSnapshot(statusSnapshot({ effective: null, guide: '请回退到可用版本' }));
+    card.timers[2].fn();
+    await card.flush();
+    assert.doesNotMatch(textOf(card.tree), /服务暂时不可用|尚未安装受管运行时/);
+    assert.match(textOf(card.tree), /配置版本 1\.0\.166 不可用/);
+    assert.equal(
+      card.timers.every((timer) => timer.cleared),
+      true,
+    );
+  } finally {
+    card.react.unmount();
+  }
+});
+
+test('取消安装后的状态刷新优先于更早发出但迟到的轮询', async () => {
+  const active = statusSnapshot({ progress: { version: '1.0.167', active: true } });
+  const card = await createClientHarness({ snapshot: active });
+  const stale = Promise.withResolvers();
+  try {
+    card.setSnapshot(stale.promise);
+    card.timers[0].fn();
+    findButton(card.tree, '取消安装').props.onClick();
+    card.setSnapshot(statusSnapshot());
+    card.resolveAction({ ok: true, text: '已取消安装' });
+    await card.flush();
+    stale.resolve(active);
+    await card.flush();
+    assert.equal(findButton(card.tree, '安装最新').props.disabled, false);
+    assert.doesNotMatch(textOf(card.tree), /正在安装/);
+    assert.equal(
+      card.timers.every((timer) => timer.cleared),
+      true,
+    );
+  } finally {
+    card.react.unmount();
+  }
 });
 
 test('安装卡片下载控制：暂停/继续/取消按钮随状态切换且请求期间禁用', async () => {

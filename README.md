@@ -43,6 +43,7 @@ dsh-officecli runtime probe
 
 - 仅由用户主动触发联网，通过纯 HTTP 下载官方发布资产；严格校验 `SHA256SUMS`、文件体积与原生可执行魔数，同目录原子落盘并执行 `--version` 冒烟，失败自动清理临时文件且不破坏旧版本；
 - 数据根默认取 `$DSH_HOME/officecli`，否则已有 `~/.dsh/officecli`，再否则 `~/.dsh-officecli`；
+- 检查更新时仅将通过校验的受管版本视为当前版本。配置版本缺失或损坏时，不指定版本的更新只安装确认更高的版本；否则请检查安装或回退到可用版本。安装期间卡片读取状态失败会保留上次进度并继续轮询；
 - 安装记录与偏好保存于 `<dataHome>/settings.json`（`runtimeVersion`、`cleanupMode`、`previewBackend`、`binarySource`）；`runtime probe` 与 `/officecli 检测预览` 等价，可就地重置 Word COM 熔断状态。
 
 ## 工具与推荐使用顺序
@@ -61,7 +62,9 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 - `officecli_list`、`officecli_exec`（受控 CLI 兜底）同样可用；
 - `officecli_replace` 是**额外的授权出口**，不在默认工作流内：需要 `confirm: true` 且宿主批准（独立 MCP 还需显式 `--allow-replace`），仅 Windows 回收站事务可用，非 Windows 或不支持回收站时返回 `recycle-unavailable`，绝不以永久删除兜底。
 
-### 哈希与交付结果
+### 取消请求与交付结果
+
+MCP 取消只影响对应请求。排队时取消不会执行该操作；编辑规划期间取消不会用旧快照覆盖草稿，开始写入后取消会尝试回滚。概览完成后任务才出现在列表中。正在关闭的任务拒绝重复关闭，不会沿用另一请求的丢弃选项。交付已开始独占复制、替换已开始回收原件时，取消不再打断后续校验和记账。客户端可能收不到结果，**重试前请先核对目标文件与任务台账**。
 
 每次 SHA-256 计算遇到异常时最多尝试 **3 次**（首次加 2 次重试），成功即停止。取消或摘要不符不重试。重新计算只读取数据，不会重复编辑、下载、发布或回收原件。写后哈希仍失败时回滚草稿；无法确认回滚时锁定该任务的后续写入并保留备份。
 
@@ -84,7 +87,8 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 
 - `.docx` 自动模式优先级：**Word COM**（Windows + Python 3 + `pywin32` + Poppler `pdftoppm`，保真度 `native`）→ **LibreOffice**（`soffice --headless` + Poppler，保真度 `libreoffice`）→ **HTML 近似渲染**（仅需 officecli 自身，保真度 `approximate-html`）；
 - `auto` 模式下不可用后端自动降级并在结果中标注 `degradedFrom` 与 `reason`；显式指定 `backend` 不可用或失败时直接报错，不拿近似图冒充；
-- Word COM 使用独立隐藏进程并禁用宏/弹窗，异常后熔断 10 分钟，只清理本次创建的专属 PID，绝不误杀用户自己的 Word；
+- Word COM 使用独立隐藏进程并禁用宏/弹窗，异常后熔断 10 分钟。Python 仅清理能确认归属的实例；若无法确认清理，即使请求已取消，也会熔断并向标准错误写入 `word-cleanup-risk` 告警，请先人工核对残留进程。正常取消不熔断，Node 不会按进程名结束 Word；
+- 预览只接受非交错 PNG，须通过体积、尺寸、块校验、压缩流完整性和像素解码检查。损坏的缓存会重新生成，渲染器返回的截断图片不会当成成功结果；
 - `pages` 支持 `"1"`、`"1,3-4"`、`"1-6"` 或数组，`mode: "grid"` 生成联系表，`mode: "range"` 裁剪指定元素；`dpi` 范围 72–200（默认 120）；单次预览最多 8 张、联系表最多 36 页；
 - 图片只按需返回：DSH 视觉模型得到原生附件引用，纯文本模型得到元数据与诊断；独立 MCP 返回标准 `image/png` 内容块。
 

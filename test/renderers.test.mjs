@@ -5,13 +5,15 @@ import { mkdtemp, writeFile, readFile, readdir, stat, rm } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
 import { PNG } from 'pngjs';
 import { buildDocx } from './fixtures/docx.mjs';
-import { htmlShot } from '../lib/src/core/preview/html.js';
+import { htmlShot, parsePngHeader } from '../lib/src/core/preview/html.js';
 import { librePdf, pageCount, raster, grid, MAX_GRID_PIXELS } from '../lib/src/core/preview/pdf.js';
 import {
   createHtmlCli,
   createFakeSpawn,
+  makePngBuffer,
   writePng,
   makeRenderTask,
   flagValue,
@@ -580,5 +582,117 @@ test('联系表合成网格、标注页码并校验输入与像素上限', async
       (await readdir(outDir)).filter((n) => n.includes('.tmp')),
       [],
     );
+  });
+});
+
+test('PNG 块 CRC 正确也必须验证完整 zlib、扫描行长度和调色板上限', () => {
+  const chunk = (type, data) => {
+    const bytes = Buffer.alloc(12 + data.length);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(type, 4);
+    data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  const header = makePngBuffer(1, 1, [1, 2, 3]).subarray(0, 33);
+  const compressed = deflateSync(Buffer.alloc(5));
+  const png = (...parts) => Buffer.concat([header, ...parts, chunk('IEND', Buffer.alloc(0))]);
+  const idat = chunk('IDAT', compressed);
+  const palette = chunk('PLTE', Buffer.alloc(3));
+  assert.deepEqual(
+    parsePngHeader(
+      png(chunk('IDAT', compressed.subarray(0, 3)), chunk('IDAT', compressed.subarray(3))),
+      '分块',
+    ),
+    { width: 1, height: 1 },
+  );
+  for (const bytes of [
+    png(chunk('IDAT', compressed.subarray(0, -4))),
+    png(chunk('IDAT', deflateSync(Buffer.alloc(105)))),
+    png(chunk('IDAT', Buffer.concat([compressed, Buffer.alloc(1)]))),
+    png(chunk('PLTE', Buffer.alloc(257 * 3)), idat),
+    png(palette, palette, idat),
+    png(chunk('PLTE', Buffer.alloc(4)), idat),
+  ])
+    assert.throws(() => parsePngHeader(bytes, '坏图'), { code: 'invalid-png' });
+});
+
+test('PNG 完整校验：拒绝仅 IHDR、缺 IEND 与损坏不能解码的图片', async () => {
+  await withRoot(async (root) => {
+    const valid = makePngBuffer(60, 40, [255, 0, 0]);
+    const corrupt = Buffer.from(valid);
+    corrupt[50] ^= 0xff;
+    const interlaced = Buffer.from(valid);
+    interlaced[28] = 1;
+    const dupIhdr = Buffer.concat([
+      valid.subarray(0, 33),
+      valid.subarray(8, 33),
+      valid.subarray(33),
+    ]);
+    const cases = [
+      ['only-ihdr', valid.subarray(0, 33)],
+      ['no-iend', valid.subarray(0, valid.length - 12)],
+      ['corrupt', corrupt],
+      ['interlaced', interlaced],
+      ['dup-ihdr', dupIhdr],
+    ];
+    const base = {
+      mode: 'pages',
+      pages: [1],
+      pageSpec: '1',
+      range: null,
+      dpi: 120,
+      backend: 'html',
+    };
+    for (const [name, bytes] of cases) {
+      const { cli } = createHtmlCli(async (call) => {
+        const target = flagValue(call.args, '-o');
+        await writeFile(target, bytes);
+        return { exitCode: 0, data: null, warnings: [], items: [] };
+      });
+      const task = makeRenderTask({
+        format: 'docx',
+        workFile: path.join(root, 'doc.docx'),
+        cli,
+        root,
+      });
+      const out = path.join(root, 'out', `${name}.png`);
+      await assert.rejects(htmlShot(task, base, out), (e) => {
+        assert.equal(e.code, 'invalid-png', name);
+        assert.match(e.message, /IEND|IHDR|解码|PNG/, name);
+        return true;
+      });
+      await checkedNoDir(out);
+      assert.deepEqual(
+        (await readdir(path.dirname(out)).catch(() => [])).filter((n) => n.includes('.shot-')),
+        [],
+        name,
+      );
+    }
+
+    for (const [name, bytes] of cases) {
+      const badIn = path.join(root, `bad-${name}.png`);
+      await writeFile(badIn, bytes);
+      const out = path.join(root, 'out', `grid-${name}.png`);
+      await assert.rejects(grid([{ page: 1, path: badIn }], out), (e) => {
+        assert.equal(e.code, 'invalid-png', name);
+        return true;
+      });
+      await checkedNoDir(out);
+      assert.deepEqual(
+        (await readdir(path.dirname(out)).catch(() => [])).filter((n) => n.includes('.tmp')),
+        [],
+        name,
+      );
+    }
+
+    // 合法 PNG 的尾部附加数据不影响解码；体积与像素限制仍由统一校验执行。
+    const padded = Buffer.concat([valid, Buffer.alloc(32)]);
+    const paddedPath = path.join(root, 'padded.png');
+    await writeFile(paddedPath, padded);
+    const out = path.join(root, 'out', 'padded-grid.png');
+    const size = await grid([{ page: 1, path: paddedPath }], out);
+    assert.equal(size.width > 0 && size.height > 0, true);
+    assert.equal((await readFile(out)).subarray(0, 8).equals(valid.subarray(0, 8)), true);
   });
 });

@@ -7,7 +7,7 @@
  * - PPTX/XLSX 只提供 officecli 原生 outline/node/query；PPTX content 按幻灯片分页，
  *   XLSX content 明确拒绝并引导改用 node/query，不套用 DOCX 公式语义。
  */
-import { fail } from './errors.js';
+import { fail, throwIfAborted } from './errors.js';
 import type { Json } from './cli.js';
 import type { ReadScope, Req } from './requests.js';
 import type { Task } from './tasks.js';
@@ -292,10 +292,14 @@ function stateFromRoundTrip(eq: Location, rt: RoundTrip | undefined): FormulaSta
   };
 }
 
-async function loadFormulaStates(t: Task, index: DocIndex): Promise<Map<string, FormulaState>> {
+async function loadFormulaStates(
+  t: Task,
+  index: DocIndex,
+  signal?: AbortSignal,
+): Promise<Map<string, FormulaState>> {
   const states = new Map<string, FormulaState>();
   if (index.equations.length === 0) return states;
-  const converter = new OfficeCliFormulaConverter(t);
+  const converter = new OfficeCliFormulaConverter(t, signal);
   const trips = await roundTrip(t, index, converter);
   for (const eq of index.equations) {
     states.set(eq.path, stateFromRoundTrip(eq, trips.get(eq.id)));
@@ -466,10 +470,12 @@ async function readDocxQuery(
   t: Task,
   selector: string,
   options: EnhanceOptions,
+  signal?: AbortSignal,
 ): Promise<ReadResult> {
   const index = await indexDocx(t);
-  const states = await loadFormulaStates(t, index);
-  const res = await t.cli.runCommand(t.workFile, 'query', [selector]);
+  const states = await loadFormulaStates(t, index, signal);
+  throwIfAborted(signal);
+  const res = await t.cli.runCommand(t.workFile, 'query', [selector], signal);
   const data = asRecord(res.data);
   const rawResults = Array.isArray(data.results) ? data.results : [];
   const hits = rawResults.filter(isRecord);
@@ -518,7 +524,12 @@ async function readDocxQuery(
   };
 }
 
-async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<ReadResult> {
+async function readDocx(
+  t: Task,
+  req: Req<'read'>,
+  scope: ReadScope,
+  signal?: AbortSignal,
+): Promise<ReadResult> {
   if (scope === 'outline') {
     const index = await indexDocx(t);
     return { scope: 'outline', format: 'docx', ...docxOutlineSummary(index) };
@@ -526,7 +537,7 @@ async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<Re
   if (scope === 'content') {
     const { start, limit } = parsePagination(req);
     const index = await indexDocx(t);
-    const states = await loadFormulaStates(t, index);
+    const states = await loadFormulaStates(t, index, signal);
     const all = enhanceBlocks(index.blocks, states, enhanceOptions(req));
     const startIndex = start - 1;
     const blocks = all.slice(startIndex, startIndex + limit);
@@ -547,13 +558,13 @@ async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<Re
     const rawBlocks = lookupBlocks(index, target);
     const options = enhanceOptions(req);
     if (rawBlocks) {
-      const states = await loadFormulaStates(t, index);
+      const states = await loadFormulaStates(t, index, signal);
       const blocks = enhanceBlocks(rawBlocks, states, options);
       return { scope: 'node', format: 'docx', path: target, blocks };
     }
     const equation = index.equations.find((eq) => eq.path === target);
     if (equation) {
-      const states = await loadFormulaStates(t, index);
+      const states = await loadFormulaStates(t, index, signal);
       const block: ReadBlock = {
         ...formulaFields(states.get(equation.path), equation.path, options.includeOmml),
         part: equation.part,
@@ -566,7 +577,7 @@ async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<Re
     const { start, limit } = parsePagination(req);
     const options = enhanceOptions(req);
     const index = await indexDocx(t);
-    const states = await loadFormulaStates(t, index);
+    const states = await loadFormulaStates(t, index, signal);
     const startIndex = start - 1;
     const page = index.equations.slice(startIndex, startIndex + limit);
     const equations: EquationView[] = page.map((loc) => ({
@@ -585,13 +596,15 @@ async function readDocx(t: Task, req: Req<'read'>, scope: ReadScope): Promise<Re
     };
   }
   const selector = requireSelector(req);
-  return await readDocxQuery(t, selector, enhanceOptions(req));
+  return await readDocxQuery(t, selector, enhanceOptions(req), signal);
 }
 
 /* ------------------------------ PPTX / XLSX 原生读取 ------------------------------ */
 
-async function nativeOutline(t: Task): Promise<Json> {
-  const res = await t.cli.runCommand(t.workFile, 'view', ['outline']);
+async function nativeOutline(t: Task, signal?: AbortSignal): Promise<Json> {
+  throwIfAborted(signal);
+  const res = await t.cli.runCommand(t.workFile, 'view', ['outline'], signal);
+  throwIfAborted(signal);
   return res.data ?? {};
 }
 
@@ -609,9 +622,10 @@ async function readNative(
   req: Req<'read'>,
   scope: ReadScope,
   format: string,
+  signal?: AbortSignal,
 ): Promise<ReadResult> {
   if (scope === 'outline') {
-    return { scope: 'outline', format, outline: await nativeOutline(t) };
+    return { scope: 'outline', format, outline: await nativeOutline(t, signal) };
   }
   if (scope === 'content') {
     if (format === 'xlsx') {
@@ -621,13 +635,14 @@ async function readNative(
       );
     }
     const { start, limit } = parsePagination(req);
-    const outline = await nativeOutline(t);
+    const outline = await nativeOutline(t, signal);
     const totalBlocks = totalSlideCount(outline);
     const startIndex = start - 1;
     const blocks: ReadBlock[] = [];
     for (let slide = start; slide <= totalBlocks && blocks.length < limit; slide += 1) {
       const path = `/slide[${slide}]`;
-      const res = await t.cli.runCommand(t.workFile, 'get', [path]);
+      const res = await t.cli.runCommand(t.workFile, 'get', [path], signal);
+      throwIfAborted(signal);
       blocks.push({ type: 'slide', path, data: res.data ?? {} });
     }
     return {
@@ -642,7 +657,7 @@ async function readNative(
   }
   if (scope === 'node') {
     const target = requirePath(req);
-    const res = await t.cli.runCommand(t.workFile, 'get', [target]);
+    const res = await t.cli.runCommand(t.workFile, 'get', [target], signal);
     return { scope: 'node', format, path: target, node: res.data ?? {} };
   }
   if (scope === 'equations') {
@@ -652,7 +667,7 @@ async function readNative(
     );
   }
   const selector = requireSelector(req);
-  const res = await t.cli.runCommand(t.workFile, 'query', [selector]);
+  const res = await t.cli.runCommand(t.workFile, 'query', [selector], signal);
   const data = asRecord(res.data);
   const rawResults = Array.isArray(data.results) ? data.results : [];
   const results = rawResults.filter(isRecord);
@@ -665,25 +680,32 @@ async function readNative(
 
 /* ------------------------------ 公开入口 ------------------------------ */
 
-export async function read(t: Task, req: Req<'read'>): Promise<ReadResult> {
+export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Promise<ReadResult> {
+  throwIfAborted(signal);
   const format = normalizeFormat(t);
   const scope = req.scope ?? 'outline';
   if (!VALID_SCOPES.includes(scope)) {
     throw fail('invalid-argument', `未知的阅读范围 scope：${String(scope)}`);
   }
-  if (format === 'docx') return await readDocx(t, req, scope);
-  if (format === 'pptx' || format === 'xlsx') return await readNative(t, req, scope, format);
-  throw fail('unsupported-format', `不支持的文档格式：${format || '未知'}`);
+  let result: ReadResult;
+  if (format === 'docx') result = await readDocx(t, req, scope, signal);
+  else if (format === 'pptx' || format === 'xlsx')
+    result = await readNative(t, req, scope, format, signal);
+  else throw fail('unsupported-format', `不支持的文档格式：${format || '未知'}`);
+  throwIfAborted(signal);
+  return result;
 }
 
-export async function overview(t: Task): Promise<Overview> {
+export async function overview(t: Task, signal?: AbortSignal): Promise<Overview> {
+  throwIfAborted(signal);
   const format = normalizeFormat(t);
   if (format === 'docx') {
     const index = await indexDocx(t);
+    throwIfAborted(signal);
     return { format, ...docxOutlineSummary(index) };
   }
   if (format === 'pptx' || format === 'xlsx') {
-    return { format, outline: await nativeOutline(t) };
+    return { format, outline: await nativeOutline(t, signal) };
   }
   throw fail('unsupported-format', `不支持的文档格式：${format || '未知'}`);
 }

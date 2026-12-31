@@ -13,7 +13,14 @@ import { abortError, fail, isAbortError } from '../errors.js';
 import { sha256Bytes, sha256File } from '../hash.js';
 import type { PreviewMode, Req } from '../requests.js';
 import type { Task } from '../tasks.js';
-import { assertPngFile, htmlShot, parsePngHeader, publishFile, writeFileAtomic } from './html.js';
+import {
+  assertPngFile,
+  htmlShot,
+  MAX_PNG_BYTES,
+  parsePngHeader,
+  publishFile,
+  writeFileAtomic,
+} from './html.js';
 import {
   findPreviewTool,
   grid,
@@ -32,7 +39,7 @@ import {
   type PreviewRequest,
   type Renderer,
 } from './request.js';
-import { wordPdf } from './word.js';
+import { hasWordCleanupRisk, WORD_CLEANUP_HINT, wordPdf } from './word.js';
 
 export type Fidelity = 'native' | 'libreoffice' | 'approximate-html';
 export type ProbeToolName = 'python' | 'soffice' | 'pdfinfo' | 'pdftoppm' | 'officecli';
@@ -198,16 +205,7 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 function cancellationError(err: unknown): Error {
-  if (err instanceof Error) {
-    const hint = errorHint(err);
-    if (
-      isAbortError(err) ||
-      errorCode(err) === 'word-cleanup-risk' ||
-      (hint !== undefined && hint.includes('WINWORD.EXE'))
-    ) {
-      return err;
-    }
-  }
+  if (err instanceof Error && (isAbortError(err) || hasWordCleanupRisk(err))) return err;
   return abortError('预览渲染已取消');
 }
 
@@ -689,6 +687,7 @@ async function readCachedArtifact(
     const artifactInfo = await lstat(paths.finalPath);
     if (artifactInfo.isSymbolicLink() || !artifactInfo.isFile()) return null;
     if (artifactInfo.size !== meta.bytes) return null;
+    if (ext === 'png' && artifactInfo.size > MAX_PNG_BYTES) return null;
     const buf = await readFile(paths.finalPath);
     if (buf.length !== meta.bytes) return null;
     if (sha256Bytes(buf) !== meta.sha256) return null;
@@ -976,9 +975,7 @@ async function ensurePdfGrid(
     }
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'grid.png');
-      await grid(images, staged);
-      throwIfAborted(deps.signal);
-      const size = await assertPngFile(staged, '联系表输出');
+      const size = await grid(images, staged);
       throwIfAborted(deps.signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
@@ -1080,9 +1077,7 @@ async function ensureHtmlGrid(
     throwIfAborted(signal);
     return withStageDir(cacheDir, async (stageDir) => {
       const staged = path.join(stageDir, 'grid.png');
-      await grid(images, staged);
-      throwIfAborted(signal);
-      const size = await assertPngFile(staged, '联系表输出');
+      const size = await grid(images, staged);
       throwIfAborted(signal);
       await publishArtifact(staged, paths, expected, {
         totalPages: null,
@@ -1293,6 +1288,28 @@ function isFallbackCandidateError(err: unknown): boolean {
   return code !== undefined && !NON_FALLBACK_CODES.has(code);
 }
 
+function handleBackendFailure(
+  backend: Renderer,
+  err: unknown,
+  signal: AbortSignal | undefined,
+  clock: () => number,
+): string {
+  const risk = backend === 'word-com' && hasWordCleanupRisk(err);
+  if (risk) {
+    tripWordCircuit(clock());
+    // MCP 不发送已取消请求的响应，标准错误只记录通用告警，不泄露文档信息。
+    try {
+      console.warn(`[officecli] word-cleanup-risk：${WORD_CLEANUP_HINT}`);
+    } catch {
+      /* 不覆盖原错误 */
+    }
+  }
+  if (signal?.aborted) throw cancellationError(err);
+  if (!isFallbackCandidateError(err)) throw err;
+  if (backend === 'word-com' && !risk) tripWordCircuit(clock());
+  return risk ? `${errorMessage(err)}；${WORD_CLEANUP_HINT}` : errorMessage(err);
+}
+
 interface Failure {
   backend: Renderer;
   reason: string;
@@ -1355,12 +1372,7 @@ export async function preview(
           reason: failures.map((item) => `${item.backend}: ${item.reason}`).join('；'),
         };
       } catch (err) {
-        if (deps.signal?.aborted) throw cancellationError(err);
-        if (backend === 'word-com' && isFallbackCandidateError(err)) {
-          tripWordCircuit(clock());
-        }
-        if (!isFallbackCandidateError(err)) throw err;
-        failures.push({ backend, reason: errorMessage(err) });
+        failures.push({ backend, reason: handleBackendFailure(backend, err, deps.signal, clock) });
       }
     }
     throw fail(
@@ -1413,11 +1425,7 @@ async function runExplicit(
     throwIfAborted(deps.signal);
     return result;
   } catch (err) {
-    if (deps.signal?.aborted) throw cancellationError(err);
-    if (backend === 'word-com' && isFallbackCandidateError(err)) {
-      tripWordCircuit(clock());
-    }
-    if (!isFallbackCandidateError(err)) throw err;
+    handleBackendFailure(backend, err, deps.signal, clock);
     const statuses = await probe(false, probeDeps);
     const available = availableBackends(statuses);
     const code = errorCode(err) ?? 'preview-render-failed';

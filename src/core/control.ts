@@ -265,10 +265,6 @@ async function runProbe(deps: ControlDeps, reset: boolean): Promise<BackendStatu
   return await probeFn(reset, deps.probeDeps ?? {});
 }
 
-async function currentVersion(status: RuntimeStatus): Promise<string | null> {
-  return status.effective?.version ?? (status.settings.runtimeVersion || null);
-}
-
 async function runControl(
   rt: Runtime,
   action: ControlAction,
@@ -331,13 +327,15 @@ async function runControl(
     case 'check': {
       const latest = await rt.check();
       const status = await rt.status();
-      const current = await currentVersion(status);
-      let text = `最新版本：${latest}；当前版本：${current ?? '未安装'}`;
+      const current = status.effective?.version ?? null;
+      let text = `最新版本：${latest}；当前版本：${current ?? '未就绪'}`;
       if (current) {
         const cmp = compareNumericVersion(latest, current);
         if (cmp !== null && cmp > 0) text += '；可执行更新';
         else if (cmp !== null && cmp === 0) text += '；已是最新版本';
         else if (cmp !== null) text += '；当前版本高于远端最新版，不自动降级';
+      } else if (status.settings.runtimeVersion) {
+        text += `；配置版本 ${status.settings.runtimeVersion} 不可用，请检查安装或回退到可用版本`;
       } else {
         text += '；尚未安装受管运行时，可执行安装';
       }
@@ -355,8 +353,16 @@ async function runControl(
       }
       const latest = await rt.check();
       const before = await rt.status();
-      const current = await currentVersion(before);
+      const current = before.effective?.version ?? null;
       if (current === null) {
+        // 失效配置不是当前版本，但仍须防止隐式降级或覆盖同版损坏文件。
+        const configured = before.settings.runtimeVersion;
+        if (configured && compareNumericVersion(latest, configured) !== 1) {
+          throw fail(
+            'runtime-unavailable',
+            `配置版本 ${configured} 不可用，远端版本 ${latest} 未确认更高，未执行更新。请检查安装或回退到可用版本。`,
+          );
+        }
         const binary = await rt.install(latest);
         const status = await rt.status();
         return {

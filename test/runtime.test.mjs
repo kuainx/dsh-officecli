@@ -98,6 +98,9 @@ test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被�
 
     // 篡改现有版本二进制后回退/解析必须拒绝
     await writeFile(first.path, Buffer.concat([PE_X64, Buffer.from('x')]));
+    const damaged = await rt.status();
+    assert.equal(damaged.effective, null);
+    assert.match(damaged.guide, /配置版本 1\.0\.166 不可用/);
     await assert.rejects(rt.resolve('dsh'), (e) => /哈希|校验|篡改/.test(e.message));
     await assert.rejects(rt.rollback('1.0.166'));
     assert.equal(SMOKE_TIMEOUT_MS, 5000);

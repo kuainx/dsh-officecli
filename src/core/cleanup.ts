@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import { lstat, mkdir, readdir, realpath, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
+import { throwIfAborted } from './errors.js';
 import { readLedgerSnapshot, LEDGER_NAME, type Ledger } from './ledger.js';
 import { sha256Bytes, sha256File } from './hash.js';
 import { hasInMemoryWriteLock } from './mutation.js';
@@ -551,7 +552,7 @@ async function gate2(
   workspace: string,
   t: Task,
   ledger: Ledger,
-  options: CloseOptions,
+  options: CloseOptions & { failedOpen?: boolean },
 ): Promise<Gate2Result> {
   const draftInfo = await lstatOrNull(t.workFile);
   if (!draftInfo || draftInfo.isSymbolicLink() || !draftInfo.isFile()) {
@@ -565,6 +566,12 @@ async function gate2(
     draftHash = await sha256File(t.workFile);
   } catch {
     return { ok: false, reason: '无法读取当前草稿，无法证明可安全删除' };
+  }
+  if (options.failedOpen) {
+    if (draftHash !== t.source.sha256 || ledger.checkpoints.length || ledger.deliveries.length) {
+      return { ok: false, reason: '打开失败但工作副本或台账已变化，保留不清理' };
+    }
+    return { ok: true, reason: '打开失败且新副本未变化', draftHash, discarded: true };
   }
   if (options.discard === true) {
     return { ok: true, reason: '调用方显式 discard=true', draftHash, discarded: true };
@@ -601,7 +608,23 @@ async function restoreIsolated(isolated: string, workspace: string): Promise<boo
 export async function closeTask(
   ctx: Context,
   t: Task,
-  options: CloseOptions = {},
+  options: CloseOptions & { failedOpen?: boolean } = {},
+): Promise<CloseResult> {
+  let committed = false;
+  const result = await cleanupTask(ctx, t, options, () => {
+    throwIfAborted(options.signal);
+    committed = true;
+  });
+  // 授权拒绝、检查失败、主动保留等提前返回也不能让已取消的请求注销任务。
+  if (!committed) throwIfAborted(options.signal);
+  return result;
+}
+
+async function cleanupTask(
+  ctx: Context,
+  t: Task,
+  options: CloseOptions & { failedOpen?: boolean },
+  beginCleanup: () => void,
 ): Promise<CloseResult> {
   try {
     await t.cli.disposeTask();
@@ -629,6 +652,7 @@ export async function closeTask(
         workspaceDir: null,
       };
     }
+    beginCleanup();
     try {
       await rm(tempDir, { recursive: true, force: true });
       return {
@@ -718,6 +742,7 @@ export async function closeTask(
       workspaceDir: workspace,
     };
   }
+  throwIfAborted(options.signal);
   const g2 = await gate2(ctx, workspace, t, originalLedger, options);
   if (!sameIdentity(await dirIdentity(workspace), originalIdentity)) {
     return unlocated('首次交付复核返回后发现工作目录已被移走或替换为同内容副本', workspace);
@@ -810,6 +835,8 @@ export async function closeTask(
       workspaceDir: workspace,
     };
   }
+  // 开始隔离后必须完成清理或还原，不能因请求取消中断。
+  beginCleanup();
   try {
     await mkdir(containerDir);
   } catch (err) {

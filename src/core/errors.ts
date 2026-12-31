@@ -26,3 +26,8 @@ export function abortError(message = '操作已取消', hint?: string): OfficeCl
   err.name = 'AbortError';
   return err;
 }
+
+/** 请求已取消时在安全点立即中断；未传入 signal 时保持原有同步行为。 */
+export function throwIfAborted(signal?: AbortSignal, message = '操作已取消'): void {
+  if (signal?.aborted) throw abortError(message);
+}

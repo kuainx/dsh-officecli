@@ -16,7 +16,7 @@ import type {
   Element as XmlDomElement,
   Node as XmlDomNode,
 } from '@xmldom/xmldom';
-import { fail } from './errors.js';
+import { fail, throwIfAborted } from './errors.js';
 import { mutate } from './mutation.js';
 import { planEdit, planExec, type Intent } from './policy.js';
 import type { Operation, Req } from './requests.js';
@@ -421,19 +421,25 @@ function verifyCheck(after: DocIndex, check: WriteCheck): void {
   }
 }
 
-async function runDocxWrite(t: Task, ops: Operation[]): Promise<CliResult> {
-  return await mutate(t, async () => {
-    const before = await indexDocx(t);
-    const plan = await planWrite(t, before, ops);
-    if (plan.items.length === 0) {
-      return { exitCode: 0, data: { ok: true }, warnings: [], items: [] };
-    }
-    const res = await t.cli.runBatch(t.workFile, plan.items);
-    if (res.exitCode === 0) {
-      await verifyDocxWrite(t, before, plan);
-    }
-    return res;
-  });
+async function runDocxWrite(t: Task, ops: Operation[], signal?: AbortSignal): Promise<CliResult> {
+  return await mutate<CliResult>(
+    t,
+    {
+      prepare: async () => {
+        const before = await indexDocx(t);
+        const plan = await planWrite(t, before, ops, signal);
+        return async () => {
+          if (plan.items.length === 0) {
+            return { exitCode: 0, data: { ok: true }, warnings: [], items: [] };
+          }
+          const res = await t.cli.runBatch(t.workFile, plan.items, signal);
+          if (res.exitCode === 0) await verifyDocxWrite(t, before, plan);
+          return res;
+        };
+      },
+    },
+    signal,
+  );
 }
 
 /**
@@ -585,7 +591,9 @@ function guardDirectDocxWriteArgs(index: DocIndex, verb: string, args: string[])
 }
 
 export async function edit(ctx: Context, t: Task, ops: Operation[]): Promise<CliResult> {
+  throwIfAborted(ctx.signal, '编辑已取消');
   const intents = await planEdit(ctx, t, ops);
+  throwIfAborted(ctx.signal, '编辑已取消');
   const format = taskFormat(t);
   if (format !== 'docx') {
     const items: BatchItem[] = [];
@@ -600,70 +608,97 @@ export async function edit(ctx: Context, t: Task, ops: Operation[]): Promise<Cli
     if (items.length === 0) {
       throw fail('invalid-argument', 'operations 未产生可执行的写入项');
     }
-    return await mutate(t, async () => await t.cli.runBatch(t.workFile, items));
+    return await mutate(
+      t,
+      async () => {
+        throwIfAborted(ctx.signal, '写操作已取消');
+        return await t.cli.runBatch(t.workFile, items, ctx.signal);
+      },
+      ctx.signal,
+    );
   }
   const ordered = intentsToOperations(intents);
-  return await runDocxWrite(t, ordered);
+  return await runDocxWrite(t, ordered, ctx.signal);
 }
 
 export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<CliResult> {
+  throwIfAborted(ctx.signal, '执行已取消');
   const intents = await planExec(ctx, t, req);
+  throwIfAborted(ctx.signal, '执行已取消');
   const intent = intents[0];
   if (!intent) throw fail('invalid-argument', 'exec 未产生可执行意图');
   if (intent.kind === 'cli-read') {
     // 只读执行绝不进入写事务，也不创建 last-good 快照或触发写后校验。
-    return await t.cli.runCommand(t.workFile, intent.verb, intent.args);
+    return await t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
   }
   const format = taskFormat(t);
   if (format !== 'docx') {
-    return await mutate(t, async () => {
-      if (intent.kind === 'batch') {
-        return await t.cli.runBatch(t.workFile, intent.items);
-      }
-      if (intent.kind === 'raw') {
-        return await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent));
-      }
-      if (intent.kind === 'cli-write') {
-        return await t.cli.runCommand(t.workFile, intent.verb, intent.args);
-      }
-      throw fail('unsupported-scope', `${format} 不支持该执行意图`);
-    });
+    return await mutate(
+      t,
+      async () => {
+        throwIfAborted(ctx.signal, '写操作已取消');
+        if (intent.kind === 'batch') {
+          return await t.cli.runBatch(t.workFile, intent.items, ctx.signal);
+        }
+        if (intent.kind === 'raw') {
+          return await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent), ctx.signal);
+        }
+        if (intent.kind === 'cli-write') {
+          return await t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
+        }
+        throw fail('unsupported-scope', `${format} 不支持该执行意图`);
+      },
+      ctx.signal,
+    );
   }
 
   if (intent.kind === 'batch') {
     const ops = intent.items.map(batchItemToOperation);
-    return await runDocxWrite(t, ops);
+    return await runDocxWrite(t, ops, ctx.signal);
   }
 
-  return await mutate(t, async () => {
-    if (intent.kind === 'raw') {
-      const before = await indexDocx(t, {
-        part: intent.part,
-        xpath: intent.xpath,
-        action: intent.action,
-        xml: intent.xml,
-      });
-      assertRawSetAllowed({
-        index: before,
-        part: intent.part,
-        xpath: intent.xpath,
-        action: intent.action,
-      });
-      const expected = predictRawSetWrite(before, intent);
-      const res = await t.cli.runCommand(t.workFile, 'raw-set', rawSetArgs(intent));
-      if (res.exitCode === 0) {
-        await verifyRawSetWrite(t, expected, { part: intent.part, xml: intent.xml });
-      }
-      return res;
-    }
-    if (intent.kind === 'cli-write') {
-      const index = await indexDocx(t);
-      guardDirectDocxWriteArgs(index, intent.verb, intent.args);
-      return await t.cli.runCommand(t.workFile, intent.verb, intent.args);
-    }
-    if (intent.kind === 'formula') {
-      throw fail('unsupported-scope', '公式结构化操作请使用 officecli_edit');
-    }
-    throw fail('unsupported-scope', '不支持的执行意图');
-  });
+  return await mutate<CliResult>(
+    t,
+    {
+      prepare: async () => {
+        if (intent.kind === 'raw') {
+          const before = await indexDocx(t, {
+            part: intent.part,
+            xpath: intent.xpath,
+            action: intent.action,
+            xml: intent.xml,
+          });
+          assertRawSetAllowed({
+            index: before,
+            part: intent.part,
+            xpath: intent.xpath,
+            action: intent.action,
+          });
+          const expected = predictRawSetWrite(before, intent);
+          return async () => {
+            const res = await t.cli.runCommand(
+              t.workFile,
+              'raw-set',
+              rawSetArgs(intent),
+              ctx.signal,
+            );
+            if (res.exitCode === 0) {
+              await verifyRawSetWrite(t, expected, { part: intent.part, xml: intent.xml });
+            }
+            return res;
+          };
+        }
+        if (intent.kind === 'cli-write') {
+          const index = await indexDocx(t);
+          guardDirectDocxWriteArgs(index, intent.verb, intent.args);
+          return () => t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
+        }
+        if (intent.kind === 'formula') {
+          throw fail('unsupported-scope', '公式结构化操作请使用 officecli_edit');
+        }
+        throw fail('unsupported-scope', '不支持的执行意图');
+      },
+    },
+    ctx.signal,
+  );
 }

@@ -1,12 +1,20 @@
 // T18：渲染调度、二级缓存、熔断与后端探测测试（假渲染进程 + 假 HTML 截图 CLI）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { PNG } from 'pngjs';
 import { preview, probe } from '../lib/src/core/preview/render.js';
 import { createFakeCli } from './fixtures/task.mjs';
-import { createFakeSpawn, flagValue, makeRenderTask, writePng } from './fixtures/render.mjs';
+import {
+  createFakeSpawn,
+  flagValue,
+  makePngBuffer,
+  makeRenderTask,
+  writePng,
+} from './fixtures/render.mjs';
 
 const PDF = Buffer.from('%PDF-1.4\n% fake preview pdf\n%%EOF\n', 'latin1');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -161,6 +169,17 @@ async function metaOf(imagePath) {
   return JSON.parse(await readFile(imagePath.replace(/\.(png|pdf)$/, '.json'), 'utf8'));
 }
 
+async function overwriteCachedPng(imagePath, bytes) {
+  await writeFile(imagePath, bytes);
+  const metaPath = imagePath.replace(/\.png$/, '.json');
+  const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+  meta.bytes = bytes.length;
+  meta.sha256 = createHash('sha256').update(bytes).digest('hex');
+  meta.width = bytes.readUInt32BE(16);
+  meta.height = bytes.readUInt32BE(20);
+  await writeFile(metaPath, JSON.stringify(meta));
+}
+
 test('首两页再取第三页仅导 PDF 一次，改稿后重新导出', async () => {
   await withSetup(async ({ task, state, workFile, internal, deps, html }) => {
     const r1 = await preview(task, { task: task.taskId, pages: '1-2' }, 'auto', deps);
@@ -240,6 +259,76 @@ test('缓存核对存在性与文件身份，篡改或缺失时重新生成', as
     assert.equal(state.rasterCalls, 3);
     assert.equal(r4.images[0].page, 2);
     assert.equal(r4.images[0].width, 60);
+  });
+});
+
+test('缓存 PNG 仅 IHDR、缺 IEND 或无法解码时即使元数据完全匹配也拒绝并重新生成', async () => {
+  await withSetup(async ({ task, state, deps }) => {
+    const req = { task: task.taskId, pages: '1' };
+    const first = await preview(task, req, 'auto', deps);
+    assert.equal(first.backend, 'word-com');
+    const pagePath = first.images[0].path;
+    const valid = makePngBuffer(60, 40, [255, 0, 0]);
+    const corrupt = Buffer.from(valid);
+    corrupt[50] ^= 0xff;
+    const malformed = [
+      ['only-ihdr', valid.subarray(0, 33)],
+      ['no-iend', valid.subarray(0, valid.length - 12)],
+      ['corrupt', corrupt],
+    ];
+    let expectedRaster = 1;
+    for (const [name, bytes] of malformed) {
+      await overwriteCachedPng(pagePath, bytes);
+      expectedRaster += 1;
+      const result = await preview(task, req, 'auto', deps);
+      assert.equal(result.images[0].path, pagePath, name);
+      assert.equal(state.rasterCalls, expectedRaster, name);
+      assert.equal(state.wordExports, 1, name);
+      const current = await readFile(pagePath);
+      assert.equal(current.equals(bytes), false, name);
+      const decoded = PNG.sync.read(current);
+      assert.equal(decoded.width, 60, name);
+      assert.equal(decoded.height, 40, name);
+      const meta = await metaOf(pagePath);
+      assert.equal(meta.sha256, createHash('sha256').update(current).digest('hex'), name);
+      assert.equal(meta.bytes, current.length, name);
+    }
+  });
+});
+
+test('联系表缓存 PNG 损坏且元数据匹配时拒绝并重新合成', async () => {
+  await withSetup(async ({ task, state, deps }) => {
+    const req = { task: task.taskId, mode: 'grid', pages: '1-2' };
+    const first = await preview(task, req, 'auto', deps);
+    assert.equal(first.backend, 'word-com');
+    const gridPath = first.images[0].path;
+    const rasters = state.rasterCalls;
+    const valid = await readFile(gridPath);
+    const malformed = [
+      ['only-ihdr', valid.subarray(0, 33)],
+      ['no-iend', valid.subarray(0, valid.length - 12)],
+      [
+        'corrupt',
+        (() => {
+          const bad = Buffer.from(valid);
+          bad[Math.min(50, bad.length - 13)] ^= 0xff;
+          return bad;
+        })(),
+      ],
+    ];
+    for (const [name, bytes] of malformed) {
+      await overwriteCachedPng(gridPath, bytes);
+      const result = await preview(task, req, 'auto', deps);
+      assert.equal(result.images[0].path, gridPath, name);
+      assert.equal(result.images[0].kind, 'grid', name);
+      assert.equal(state.rasterCalls, rasters, name);
+      const current = await readFile(gridPath);
+      assert.equal(current.equals(bytes), false, name);
+      const decoded = PNG.sync.read(current);
+      assert.equal(decoded.width, result.images[0].width, name);
+      assert.equal(decoded.height, result.images[0].height, name);
+      assert.ok(decoded.width * decoded.height <= 16_000_000, name);
+    }
   });
 });
 
@@ -874,14 +963,18 @@ test('取消不继续截图且忽略取消返回成功的命令不发布产物',
   });
 });
 
-test('Word 失败回调内取消：不降级、不熔断并保留取消提示（auto/显式）', async () => {
+test('取消不降级：仅 Word 清理风险触发熔断及无路径告警（auto/显式）', async (t) => {
+  const warnings = [];
+  t.mock.method(console, 'warn', (message) => warnings.push(message));
   for (const backend of ['auto', 'word-com']) {
-    for (const failureCode of [
-      'aborted',
-      'word-cleanup-risk',
-      'word-timeout',
-      'word-ownership-unverified',
+    for (const [failureCode, cleanupRisk] of [
+      ['aborted', false],
+      ['aborted', true],
+      ['word-cleanup-risk', true],
+      ['word-timeout', true],
+      ['word-ownership-unverified', true],
     ]) {
+      warnings.length = 0;
       await withSetup(async ({ task, state, deps }) => {
         const controller = new AbortController();
         const clock = 1_700_000_000_000;
@@ -894,8 +987,8 @@ test('Word 失败回调内取消：不降级、不熔断并保留取消提示（
               JSON.stringify({
                 ok: false,
                 code: failureCode,
-                error: 'Word 导出取消，清理状态未知',
-                cleanupRisk: true,
+                error: 'Word 导出取消 secret.docx',
+                cleanupRisk,
               }) + '\n',
           };
         };
@@ -909,7 +1002,7 @@ test('Word 失败回调内取消：不降级、不熔断并保留取消提示（
           (err) => {
             assert.equal(err.code, failureCode);
             assert.match(err.message, /取消|清理/);
-            assert.match(err.hint ?? '', /WINWORD\.EXE/);
+            if (cleanupRisk) assert.match(err.hint ?? '', /WINWORD\.EXE/);
             return true;
           },
         );
@@ -918,11 +1011,33 @@ test('Word 失败回调内取消：不降级、不熔断并保留取消提示（
         assert.equal(state.htmlShots, 0, `${backend}/${failureCode}`);
         const statuses = await probe(false, probeDepsFor(d));
         const word = statuses.find((item) => item.backend === 'word-com');
-        assert.equal(word.available, true, `${backend}/${failureCode}`);
-        assert.equal(word.cooldownRemainingMs, undefined);
+        assert.equal(word.available, !cleanupRisk, `${backend}/${failureCode}`);
+        assert.equal(word.cooldownRemainingMs, cleanupRisk ? 600000 : undefined);
+        assert.equal(warnings.length, cleanupRisk ? 1 : 0);
+        if (cleanupRisk) {
+          assert.match(warnings[0], /word-cleanup-risk.*WINWORD\.EXE/);
+          assert.doesNotMatch(warnings[0], /secret/);
+        }
       });
     }
   }
+});
+
+test('Word 清理风险在自动降级结果中保留人工核查提示', async () => {
+  await withSetup(async ({ task, state, deps }) => {
+    state.wordFail = () => ({
+      code: 1,
+      stdout: JSON.stringify({
+        ok: false,
+        code: 'word-timeout',
+        error: 'Word 导出超时',
+        cleanupRisk: true,
+      }),
+    });
+    const result = await preview(task, { task: task.taskId, pages: '1' }, 'auto', deps);
+    assert.equal(result.backend, 'libreoffice');
+    assert.match(result.reason, /超时.*WINWORD\.EXE/);
+  });
 });
 
 test('预热缓存后在读取版本时取消仍按 aborted 拒绝且不新增命令', async () => {

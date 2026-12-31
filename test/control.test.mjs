@@ -182,6 +182,30 @@ test('运维控制面不暴露为 Agent 工具且状态不触发下载', async (
   );
 });
 
+test('失效配置不算当前版本，不覆盖同版或降级，但允许升级和首次安装', async () => {
+  for (const latest of ['1.0.166', '1.0.99']) {
+    const { rt, state } = makeRuntime({ current: null, installed: [], latest });
+    const check = await control(rt, { action: 'check' });
+    assert.equal(check.data.current, null);
+    assert.match(check.text, /配置版本 1\.0\.166 不可用/);
+    assert.doesNotMatch(check.text, /已是最新/);
+    const update = await control(rt, { action: 'update' });
+    assert.equal(update.ok, false);
+    assert.equal(update.data.code, 'runtime-unavailable');
+    assert.equal(
+      state.calls.some((c) => c.op === 'install'),
+      false,
+    );
+  }
+  for (const runtimeVersion of ['', '1.0.166']) {
+    const { rt, state } = makeRuntime({ current: null, installed: [] });
+    state.settings.runtimeVersion = runtimeVersion;
+    const result = await control(rt, { action: 'update' });
+    assert.equal(result.data.updated, true);
+    assert.equal(state.current, '1.0.167');
+  }
+});
+
 test('install/check/update/rollback 共用运行时且 update 不自动降级', async () => {
   {
     const { rt, state } = makeRuntime();

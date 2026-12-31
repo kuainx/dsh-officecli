@@ -1,6 +1,7 @@
 // T14：编辑与执行主链路——有损覆盖所有入口门禁、整批事务/重定位、纯样式与三格式普通操作。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
 import { indexDocx } from '../lib/src/core/docx/index.js';
 import { edit, exec } from '../lib/src/core/edit.js';
 import { sha256File } from '../lib/src/core/paths.js';
@@ -37,6 +38,34 @@ async function setup(options = {}, envOptions = {}) {
 const lossyPath = '/body/p[2]/oMath[1]';
 const lossless1 = '/body/p[3]/oMath[1]';
 const lossless2 = '/body/p[3]/oMath[2]';
+
+test('公式重建期间外部保存草稿：取消或继续均不覆盖外部内容', async () => {
+  for (const cancel of [true, false]) {
+    const env = await setup();
+    const controller = new AbortController();
+    const batch = env.cli.runBatch;
+    try {
+      env.cli.runBatch = async (file, items, signal) => {
+        assert.notEqual(file, env.workFile);
+        assert.equal(signal, controller.signal);
+        const result = await batch(file, items, signal);
+        await writeFile(env.workFile, 'external-save');
+        if (cancel) controller.abort();
+        return result;
+      };
+      await assert.rejects(
+        edit({ ...env.ctx, signal: controller.signal }, env.task, [
+          { op: 'add_equation', parent: '/body/p[1]', latex: 'q=1' },
+        ]),
+        { code: cancel ? 'aborted' : 'draft-changed' },
+      );
+      assert.equal(env.state.targetBatches.length, 0);
+      assert.equal(await readFile(env.workFile, 'utf8'), 'external-save');
+    } finally {
+      await env.cleanup();
+    }
+  }
+});
 
 test('任何入口均不能静默覆盖有损公式', async () => {
   const env = await setup();

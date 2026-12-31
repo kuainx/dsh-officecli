@@ -26,7 +26,15 @@ import { PNG } from 'pngjs';
 import { fail } from '../errors.js';
 import type { Task } from '../tasks.js';
 import { MAX_GRID_PAGES_PER_CALL, MAX_PREVIEW_DPI, MIN_PREVIEW_DPI } from './request.js';
-import { assertPngFile, parsePngHeader, publishFile, writeFileAtomic } from './html.js';
+import {
+  assertPngFile,
+  decodePngBuffer,
+  inspectPngHeader,
+  MAX_PNG_BYTES,
+  publishFile,
+  writeFileAtomic,
+  type PngSize,
+} from './html.js';
 
 export interface PageImage {
   page: number;
@@ -520,35 +528,24 @@ async function decodeGridCell(file: string, page: number): Promise<GridCell> {
   }
   if (!info.isFile()) throw fail('preview-render-failed', `${label} 不是常规文件：${file}`);
   if (info.size <= 0) throw fail('invalid-png', `${label} 是空文件：${file}`);
-  if (info.size > 64 * 1024 * 1024) throw fail('invalid-png', `${label} 超过体积上限：${file}`);
+  if (info.size > MAX_PNG_BYTES) throw fail('invalid-png', `${label} 超过体积上限：${file}`);
   const buffer = await readFile(file);
-  const header = parsePngHeader(buffer, label);
-  let decoded: PNG;
-  try {
-    decoded = PNG.sync.read(buffer);
-  } catch (err) {
-    throw fail(
-      'invalid-png',
-      `${label} PNG 解码失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (decoded.width !== header.width || decoded.height !== header.height) {
-    throw fail('invalid-png', `${label} PNG 尺寸与 IHDR 不一致`);
-  }
+  // 一次完成完整校验（含 IEND）与实际解码，直接复用解码结果。
+  const decoded = decodePngBuffer(buffer, label);
   const scale = Math.min(
     1,
-    GRID_MAX_CELL_WIDTH / header.width,
-    GRID_MAX_CELL_HEIGHT / header.height,
+    GRID_MAX_CELL_WIDTH / decoded.width,
+    GRID_MAX_CELL_HEIGHT / decoded.height,
   );
-  const width = Math.max(1, Math.round(header.width * scale));
-  const height = Math.max(1, Math.round(header.height * scale));
+  const width = Math.max(1, Math.round(decoded.width * scale));
+  const height = Math.max(1, Math.round(decoded.height * scale));
   const pixels = new Uint8Array(width * height * 4);
   const src = decoded.data;
   for (let y = 0; y < height; y += 1) {
-    const sy = Math.min(header.height - 1, Math.floor((y * header.height) / height));
+    const sy = Math.min(decoded.height - 1, Math.floor((y * decoded.height) / height));
     for (let x = 0; x < width; x += 1) {
-      const sx = Math.min(header.width - 1, Math.floor((x * header.width) / width));
-      const s = (sy * header.width + sx) * 4;
+      const sx = Math.min(decoded.width - 1, Math.floor((x * decoded.width) / width));
+      const s = (sy * decoded.width + sx) * 4;
       const d = (y * width + x) * 4;
       pixels[d] = src[s] ?? 0;
       pixels[d + 1] = src[s + 1] ?? 0;
@@ -559,7 +556,7 @@ async function decodeGridCell(file: string, page: number): Promise<GridCell> {
   return { page, width, height, pixels, labelWidth: labelWidth(page) };
 }
 
-export async function grid(images: PageImage[], out: string): Promise<void> {
+export async function grid(images: PageImage[], out: string): Promise<PngSize> {
   if (!Array.isArray(images) || images.length === 0) {
     throw fail('invalid-argument', '联系表至少需要 1 页图片');
   }
@@ -646,9 +643,10 @@ export async function grid(images: PageImage[], out: string): Promise<void> {
   }
 
   const bytes = PNG.sync.write(canvas);
-  const check = parsePngHeader(bytes, '联系表输出');
+  const check = inspectPngHeader(bytes, '联系表输出');
   if (check.width !== width || check.height !== height) {
     throw fail('invalid-png', '联系表输出尺寸校验失败');
   }
   await writeFileAtomic(out, bytes);
+  return { width, height };
 }

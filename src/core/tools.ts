@@ -12,7 +12,6 @@ import { fail } from './errors.js';
 import { deliver } from './deliver.js';
 import { edit, exec } from './edit.js';
 import { execNeedsWrite } from './policy.js';
-import { sha256File } from './paths.js';
 import {
   parseRequest,
   REQUEST_SCHEMAS,
@@ -23,7 +22,7 @@ import {
 } from './requests.js';
 import { overview, read } from './read.js';
 import { replace } from './replace.js';
-import type { Context, Task, Tasks } from './tasks.js';
+import type { Context, Tasks } from './tasks.js';
 import { parsePngHeader } from './preview/html.js';
 import {
   preview as renderPreview,
@@ -81,20 +80,6 @@ const DESCRIPTIONS: Record<RequestKind, string> = {
 
 function asJson(value: unknown): Json {
   return value as unknown as Json;
-}
-
-async function rollbackFailedOpen(tasks: Tasks, ctx: Context, task: Task): Promise<void> {
-  try {
-    if (task.closed || task.closing) return;
-    if (task.ledger.checkpoints.length > 0 || task.ledger.deliveries.length > 0) return;
-    if (task.draftHash.toLowerCase() !== task.source.sha256.toLowerCase()) return;
-    // 仅回收确认未变动的新副本：逐字节哈希与源文件一致才关闭。
-    const current = await sha256File(task.workFile);
-    if (current.toLowerCase() !== task.source.sha256.toLowerCase()) return;
-    await tasks.close(ctx, task.taskId, { discard: true });
-  } catch {
-    // 清理失败不覆盖原始错误；保留现场供人工检查。
-  }
 }
 
 function previewMetadata(result: PreviewResult): Json {
@@ -196,23 +181,20 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
   return {
     open: async (ctx, args) => {
       const req = parseRequest('open', args);
-      const task = await tasks.open(ctx, req.path, req.mode);
-      try {
-        const summary = await overview(task);
-        return {
-          data: {
-            taskId: task.taskId,
-            format: task.source.format,
-            mode: task.mode,
-            workspaceDir: task.workspaceDir,
-            sourceSha256: task.source.sha256,
-            overview: asJson(summary),
-          },
-        };
-      } catch (err) {
-        await rollbackFailedOpen(tasks, ctx, task);
-        throw err;
-      }
+      let summary: Json;
+      const task = await tasks.open(ctx, req.path, req.mode, async (opened) => {
+        summary = asJson(await overview(opened, ctx.signal));
+      });
+      return {
+        data: {
+          taskId: task.taskId,
+          format: task.source.format,
+          mode: task.mode,
+          workspaceDir: task.workspaceDir,
+          sourceSha256: task.source.sha256,
+          overview: summary!,
+        },
+      };
     },
 
     list: async (ctx, args) => {
@@ -222,7 +204,7 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
 
     read: async (ctx, args) => {
       const req = parseRequest('read', args);
-      const result = await tasks.use(ctx, req.task, false, (task) => read(task, req));
+      const result = await tasks.use(ctx, req.task, false, (task) => read(task, req, ctx.signal));
       return { data: asJson(result) };
     },
 
@@ -248,8 +230,10 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
         if (resolvedDeps.platform === undefined && ctx.platform !== undefined) {
           resolvedDeps.platform = ctx.platform;
         }
-        if (resolvedDeps.signal === undefined && ctx.signal !== undefined) {
-          resolvedDeps.signal = ctx.signal;
+        if (ctx.signal) {
+          resolvedDeps.signal = resolvedDeps.signal
+            ? AbortSignal.any([ctx.signal, resolvedDeps.signal])
+            : ctx.signal;
         }
         const result = await renderPreview(task, req, preference, resolvedDeps);
         const images = await loadPreviewImages(result.images);
@@ -268,7 +252,9 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
 
     checkpoint: async (ctx, args) => {
       const req = parseRequest('checkpoint', args);
-      const list = await tasks.use(ctx, req.task, true, (task) => checkpoint(task, req));
+      const list = await tasks.use(ctx, req.task, true, (task) =>
+        checkpoint(task, req, ctx.signal),
+      );
       return { data: { checkpoints: asJson(list) } };
     },
 
@@ -296,6 +282,7 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
     close: async (ctx, args) => {
       const req = parseRequest('close', args);
       const result = await tasks.close(ctx, req.task, {
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
         ...(req.discard !== undefined ? { discard: req.discard } : {}),
         ...(req.keepWorkspace !== undefined ? { keepWorkspace: req.keepWorkspace } : {}),
       });

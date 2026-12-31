@@ -152,6 +152,25 @@ async function setupDocx(cliOptions = {}) {
   return { root, task, cli, state, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
+test('DOCX 读取在公式提取期间取消，不继续重建或读取下一项', async () => {
+  const env = await setupDocx();
+  const controller = new AbortController();
+  const calls = [];
+  try {
+    env.cli.runCommand = async (_file, verb, args, signal) => {
+      calls.push([verb, args, signal]);
+      controller.abort();
+      return { exitCode: 0, data: {}, warnings: [], items: [] };
+    };
+    await assert.rejects(read(env.task, { scope: 'content' }, controller.signal), {
+      code: 'aborted',
+    });
+    assert.deepEqual(calls, [['query', ['equation'], controller.signal]]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 function makeNativeTask(format, handlers) {
   const calls = [];
   const cli = {

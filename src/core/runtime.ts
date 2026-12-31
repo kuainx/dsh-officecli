@@ -715,8 +715,9 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       }
     }
     if (effective === null) {
-      guide =
-        '尚未安装受管 OfficeCLI 运行时。请执行 `dsh-officecli runtime install`，或在 DSH 中使用 `/officecli 安装` / 配置卡片安装。';
+      guide = settings.runtimeVersion
+        ? `配置版本 ${settings.runtimeVersion} 不可用，文件缺失或校验未通过。请检查安装，或回退到已通过校验的版本。`
+        : '尚未安装受管 OfficeCLI 运行时。请执行 `dsh-officecli runtime install`，或在 DSH 中使用 `/officecli 安装` / 配置卡片安装。';
     } else if (compareVersions(effective.version, BASELINE_VERSION) < 0) {
       guide = `当前版本 ${effective.version} 低于验证基线 ${BASELINE_VERSION}，建议升级：执行 \`dsh-officecli runtime update\` 或 /officecli 更新。`;
     } else {

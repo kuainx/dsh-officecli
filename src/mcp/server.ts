@@ -10,6 +10,7 @@ import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
@@ -30,6 +31,8 @@ export const SERVER_VERSION = '0.1.0';
 export interface ServeOptions extends ToolDeps {
   stdin?: Readable;
   stdout?: Writable;
+  /** 测试可注入 InMemoryTransport 等传输；注入后不监听 stdin。 */
+  transport?: Transport;
 }
 
 export type ServeContext = Omit<Context, 'authorize' | 'allowReplace'> & {
@@ -54,7 +57,7 @@ export async function serve(
   tasks: Tasks,
   options: ServeOptions = {},
 ): Promise<void> {
-  const { stdin, stdout, ...toolDeps } = options;
+  const { stdin, stdout, transport: injectedTransport, ...toolDeps } = options;
   const input = stdin ?? process.stdin;
   const output = stdout ?? process.stdout;
   const specs = createTools(tasks, toolDeps);
@@ -118,48 +121,60 @@ export async function serve(
     checkFinish();
   };
 
-  input.once('end', onEnd);
-  input.once('close', onEnd);
-  server.onclose = finish;
+  if (!injectedTransport) {
+    input.once('end', onEnd);
+    input.once('close', onEnd);
+  }
+  server.onclose = onEnd;
 
-  server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
-    active += 1;
-    try {
-      const spec = byName.get(request.params.name);
-      if (!spec) {
-        throw new McpError(ErrorCode.InvalidParams, `未知工具：${request.params.name}`);
-      }
-      const args = request.params.arguments ?? {};
+  server.setRequestHandler(
+    CallToolRequestSchema,
+    async (request, extra): Promise<CallToolResult> => {
+      active += 1;
       try {
-        const result = await spec.execute(safeCtx, args);
-        const content: CallToolResult['content'] = [
-          { type: 'text', text: JSON.stringify(result.data) },
-        ];
-        for (const image of result.images ?? []) {
-          content.push({
-            type: 'image',
-            data: image.data.toString('base64'),
-            mimeType: image.mimeType,
-          });
+        const spec = byName.get(request.params.name);
+        if (!spec) {
+          throw new McpError(ErrorCode.InvalidParams, `未知工具：${request.params.name}`);
         }
-        return { content };
-      } catch (err) {
-        if (err instanceof McpError) throw err;
-        return { content: [{ type: 'text', text: toolErrorText(err) }], isError: true };
+        const args = request.params.arguments ?? {};
+        // SDK 为每个请求分配独立 signal；取消只影响当前请求，不能串到其他请求或会话清理。
+        const signal = safeCtx.signal
+          ? AbortSignal.any([safeCtx.signal, extra.signal])
+          : extra.signal;
+        const requestCtx: Context = { ...safeCtx, signal };
+        try {
+          const result = await spec.execute(requestCtx, args);
+          const content: CallToolResult['content'] = [
+            { type: 'text', text: JSON.stringify(result.data) },
+          ];
+          for (const image of result.images ?? []) {
+            content.push({
+              type: 'image',
+              data: image.data.toString('base64'),
+              mimeType: image.mimeType,
+            });
+          }
+          return { content };
+        } catch (err) {
+          if (err instanceof McpError) throw err;
+          return { content: [{ type: 'text', text: toolErrorText(err) }], isError: true };
+        }
+      } finally {
+        active -= 1;
+        checkFinish();
       }
-    } finally {
-      active -= 1;
-      checkFinish();
-    }
-  });
+    },
+  );
 
-  const transport = new StdioServerTransport(input, output);
+  const transport = injectedTransport ?? new StdioServerTransport(input, output);
   try {
     await server.connect(transport);
     await done;
   } finally {
-    input.off('end', onEnd);
-    input.off('close', onEnd);
+    if (!injectedTransport) {
+      input.off('end', onEnd);
+      input.off('close', onEnd);
+    }
     try {
       await server.close();
     } catch {

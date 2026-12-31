@@ -15,10 +15,12 @@ import type { Task } from '../tasks.js';
 import { findPreviewTool } from './pdf.js';
 
 export const DEFAULT_WORD_TIMEOUT_MS = 30_000;
+const MAX_TIMER_MS = 2_147_483_647;
 const DEFAULT_SCRIPT_PATH = fileURLToPath(
   new URL('../../../../scripts/docx_preview.py', import.meta.url),
 );
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+export const WORD_CLEANUP_HINT = '请人工检查是否有残留 WINWORD.EXE 进程，确认后再重试';
 
 export interface WordRenderDeps {
   spawn?: typeof nodeSpawn;
@@ -29,10 +31,17 @@ export interface WordRenderDeps {
   cancelGraceMs?: number;
 }
 
-function hasCleanupRiskHint(cleanupRisk: boolean): string | undefined {
-  return cleanupRisk
-    ? '无法确认本次 Word 实例清理状态；请人工检查是否有残留 WINWORD.EXE 进程'
-    : undefined;
+export function hasWordCleanupRisk(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (('code' in err && err.code === 'word-cleanup-risk') ||
+      ('cleanupRisk' in err && err.cleanupRisk === true))
+  );
+}
+
+function boundedTimerMs(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 1;
+  return Math.min(Math.ceil(ms), MAX_TIMER_MS);
 }
 
 async function assertPdfFile(file: string, label: string): Promise<number> {
@@ -71,7 +80,12 @@ export async function wordPdf(
     throw fail('invalid-argument', 'wordPdf 需要受管工作副本路径');
   }
   const timeoutMs = deps.timeoutMs ?? DEFAULT_WORD_TIMEOUT_MS;
-  if (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+  if (
+    typeof timeoutMs !== 'number' ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs <= 0 ||
+    timeoutMs > MAX_TIMER_MS
+  ) {
     throw fail('invalid-argument', `Word 导出超时必须为正整数毫秒：${JSON.stringify(timeoutMs)}`);
   }
   const cancelGraceMs = deps.cancelGraceMs ?? 5_000;
@@ -105,19 +119,56 @@ export async function wordPdf(
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let child: ChildProcess | undefined;
-    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+    let guardTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
     let outBytes = 0;
     let errBytes = 0;
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let abortRequested = false;
+    let outerTimedOut = false;
+    let childClosed = false;
 
-    const cleanupLocal = () => {
-      if (cancelTimer) clearTimeout(cancelTimer);
-      signal?.removeEventListener('abort', onAbort);
+    const clearTimers = () => {
+      if (guardTimer) {
+        clearTimeout(guardTimer);
+        guardTimer = undefined;
+      }
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = undefined;
+      }
     };
     const removeTmp = async () => {
       await rm(tmpOut, { force: true }).catch(() => undefined);
+    };
+    const releaseChild = () => {
+      try {
+        child?.stdin?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child?.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child?.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child?.unref?.();
+      } catch {
+        // ignore
+      }
+    };
+    const cleanupLocal = () => {
+      clearTimers();
+      signal?.removeEventListener('abort', onAbort);
+      // 已给出结论但监护进程仍可能存活（强杀失败/无退出事件）时，不让它阻塞 Node 退出。
+      if (!childClosed) releaseChild();
     };
     const finishOk = () => {
       if (settled) return;
@@ -131,29 +182,53 @@ export async function wordPdf(
       cleanupLocal();
       void removeTmp().then(() => reject(err));
     };
-    const onAbort = () => {
-      if (settled || abortRequested) return;
-      abortRequested = true;
+    const killGuardian = (): boolean => {
       try {
-        child?.stdin?.write('cancel\n');
+        return child?.kill() === true;
+      } catch {
+        return false;
+      }
+    };
+    const killDetail = (killed: boolean): string =>
+      killed ? '已终止监护进程' : '终止监护进程失败（kill 未成功）';
+    const cleanupRiskError = (reason: 'cancel' | 'timeout', killed: boolean) =>
+      fail(
+        'word-cleanup-risk',
+        reason === 'cancel'
+          ? `取消时 Word 监护进程未在 ${cancelGraceMs}ms 宽限内退出，${killDetail(killed)}；无法确认 Word 实例清理状态`
+          : `Word 导出超时后监护进程未在 ${cancelGraceMs}ms 宽限内退出，${killDetail(killed)}；无法确认 Word 实例清理状态`,
+        WORD_CLEANUP_HINT,
+      );
+    const requestCancel = () => {
+      try {
+        const stdin = child?.stdin;
+        if (stdin && !stdin.destroyed && stdin.writable) {
+          stdin.write('cancel\n', () => undefined);
+        }
       } catch {
         // ignore
       }
-      cancelTimer = setTimeout(() => {
+    };
+    /** 请求 Python 自行收尾并有限等待；宽限耗尽只终止本次 Python 监护进程，绝不按进程名杀 Word。 */
+    const startForcedWait = (reason: 'cancel' | 'timeout') => {
+      if (settled || forceTimer) return;
+      if (guardTimer) {
+        clearTimeout(guardTimer);
+        guardTimer = undefined;
+      }
+      requestCancel();
+      forceTimer = setTimeout(() => {
         if (settled) return;
-        try {
-          child?.kill();
-        } catch {
-          // ignore
-        }
-        finishErr(
-          fail(
-            'word-cleanup-risk',
-            '取消时 Word 监护进程未及时退出，已终止监护进程；无法确认 Word 实例清理状态',
-            '请人工检查是否有残留 WINWORD.EXE 进程，确认后再重试',
-          ),
-        );
-      }, cancelGraceMs);
+        const killed = killGuardian();
+        finishErr(cleanupRiskError(reason, killed));
+      }, boundedTimerMs(cancelGraceMs));
+    };
+    const onAbort = () => {
+      if (settled || abortRequested) return;
+      abortRequested = true;
+      // 监护进程已正常退出时不再发送取消或伪造清理风险，由 close 处理发布前检查取消状态。
+      if (childClosed) return;
+      startForcedWait('cancel');
     };
 
     try {
@@ -172,6 +247,16 @@ export async function wordPdf(
       );
       return;
     }
+    child.stdin?.on('error', () => undefined);
+    // 独立外层监护超时：晚于 Python 自身的硬超时，先给 Python 正常清理留出宽限。
+    guardTimer = setTimeout(
+      () => {
+        if (settled) return;
+        outerTimedOut = true;
+        startForcedWait('timeout');
+      },
+      boundedTimerMs(timeoutMs + cancelGraceMs),
+    );
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
 
@@ -180,12 +265,14 @@ export async function wordPdf(
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       outBytes += b.length;
       if (outBytes > MAX_OUTPUT_BYTES) {
-        try {
-          child?.kill();
-        } catch {
-          // ignore
-        }
-        finishErr(fail('preview-render-failed', 'Word 导出脚本标准输出超过安全上限'));
+        const killed = killGuardian();
+        finishErr(
+          fail(
+            'word-cleanup-risk',
+            `Word 导出脚本标准输出超过安全上限，${killDetail(killed)}；无法确认 Word 实例清理状态`,
+            WORD_CLEANUP_HINT,
+          ),
+        );
         return;
       }
       outChunks.push(b);
@@ -195,22 +282,40 @@ export async function wordPdf(
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       errBytes += b.length;
       if (errBytes > MAX_OUTPUT_BYTES) {
-        try {
-          child?.kill();
-        } catch {
-          // ignore
-        }
-        finishErr(fail('preview-render-failed', 'Word 导出脚本错误输出超过安全上限'));
+        const killed = killGuardian();
+        finishErr(
+          fail(
+            'word-cleanup-risk',
+            `Word 导出脚本错误输出超过安全上限，${killDetail(killed)}；无法确认 Word 实例清理状态`,
+            WORD_CLEANUP_HINT,
+          ),
+        );
         return;
       }
       errChunks.push(b);
     });
     child.on('error', (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      if (abortRequested || outerTimedOut) {
+        finishErr(
+          fail(
+            'word-cleanup-risk',
+            `Word 监护进程异常且无法确认清理状态：${err.message}`,
+            WORD_CLEANUP_HINT,
+          ),
+        );
+        return;
+      }
       const code = err.code === 'ENOENT' ? 'preview-tool-missing' : 'preview-render-failed';
       finishErr(fail(code, `无法启动 Word 导出脚本：${err.message}`));
     });
     child.on('close', (code, sig) => {
       if (settled) return;
+      childClosed = true;
+      if (guardTimer) {
+        clearTimeout(guardTimer);
+        guardTimer = undefined;
+      }
       const stdout = Buffer.concat(outChunks).toString('utf8').trim();
       const stderr = Buffer.concat(errChunks).toString('utf8').trim();
       let parsed: unknown = null;
@@ -225,8 +330,43 @@ export async function wordPdf(
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : null;
+      const interrupted = abortRequested || outerTimedOut;
       if (code === 0) {
-        if (!result || result.ok !== true) {
+        if (result && result.ok === true) {
+          if (abortRequested) {
+            finishErr(abortError('Word 预览已取消'));
+            return;
+          }
+          if (outerTimedOut) {
+            finishErr(fail('word-timeout', `Word 导出超时（${timeoutMs}ms）`));
+            return;
+          }
+          void (async () => {
+            try {
+              await assertPdfFile(tmpOut, 'Word 导出');
+              if (abortRequested || signal?.aborted) throw abortError('Word 预览已取消');
+              // 不主动删除旧目标；rename 成功即完成发布，迟到取消不删除新目标。
+              await rename(tmpOut, absOut);
+              finishOk();
+            } catch (err) {
+              finishErr(err instanceof Error ? err : fail('preview-render-failed', String(err)));
+            }
+          })();
+          return;
+        }
+        if (interrupted) {
+          finishErr(
+            fail(
+              'word-cleanup-risk',
+              abortRequested
+                ? '取消时 Word 监护进程退出但未返回可确认的清理结果；无法确认 Word 实例清理状态'
+                : 'Word 导出超时后监护进程退出但未返回可确认的清理结果；无法确认 Word 实例清理状态',
+              WORD_CLEANUP_HINT,
+            ),
+          );
+          return;
+        }
+        {
           finishErr(
             fail(
               'preview-render-failed',
@@ -236,34 +376,40 @@ export async function wordPdf(
           );
           return;
         }
-        void (async () => {
-          try {
-            await assertPdfFile(tmpOut, 'Word 导出');
-            await rm(absOut, { force: true });
-            await rename(tmpOut, absOut);
-            finishOk();
-          } catch (err) {
-            finishErr(err instanceof Error ? err : fail('preview-render-failed', String(err)));
-          }
-        })();
-        return;
       }
       if (result && result.ok === false) {
-        const codeText =
+        let codeText =
           typeof result.code === 'string' && result.code.trim() !== ''
             ? result.code
             : 'word-preview-failed';
-        const message =
+        let message =
           typeof result.error === 'string' && result.error.trim() !== ''
             ? result.error
             : `Word 导出失败（退出码 ${code ?? 'null'}）`;
-        const cleanupRisk = result.cleanupRisk === true;
-        const hint = hasCleanupRiskHint(cleanupRisk);
-        if (codeText === 'aborted') {
-          finishErr(abortError(message, hint));
-          return;
+        // 外层超时触发取消后，Python 可能先回传 aborted；对调用方仍应表现为超时。
+        if (codeText === 'aborted' && outerTimedOut && !abortRequested) {
+          codeText = 'word-timeout';
+          message = `Word 导出超时（${timeoutMs}ms）`;
         }
-        finishErr(fail(codeText, message, hint));
+        const cleanupRisk = result.cleanupRisk === true;
+        const hint = cleanupRisk
+          ? `无法确认本次 Word 实例清理状态；${WORD_CLEANUP_HINT}`
+          : undefined;
+        const failure =
+          codeText === 'aborted' ? abortError(message, hint) : fail(codeText, message, hint);
+        finishErr(Object.assign(failure, { cleanupRisk }));
+        return;
+      }
+      if (interrupted) {
+        finishErr(
+          fail(
+            'word-cleanup-risk',
+            abortRequested
+              ? '取消时 Word 监护进程已退出但未返回可确认的清理结果；无法确认 Word 实例清理状态'
+              : 'Word 导出超时后监护进程已退出但未返回可确认的清理结果；无法确认 Word 实例清理状态',
+            WORD_CLEANUP_HINT,
+          ),
+        );
         return;
       }
       const detail = (stderr || stdout).slice(0, 300);

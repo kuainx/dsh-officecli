@@ -6,8 +6,8 @@ import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import type { CliResult } from './cli.js';
-import { fail } from './errors.js';
-import { sha256File } from './paths.js';
+import { fail, throwIfAborted } from './errors.js';
+import { sha256File } from './hash.js';
 import type { Task } from './tasks.js';
 
 export const WRITE_LOCK_NAME = 'write-lock.json';
@@ -32,8 +32,10 @@ function warningMessages(result: CliResult): string[] {
 }
 
 /** 校验当前草稿：结构错误抛出；返回可接受的既有警告文本列表。 */
-export async function validateDraft(t: Task): Promise<string[]> {
-  const res = await t.cli.runCommand(t.workFile, 'validate', []);
+export async function validateDraft(t: Task, signal?: AbortSignal): Promise<string[]> {
+  throwIfAborted(signal);
+  const res = await t.cli.runCommand(t.workFile, 'validate', [], signal);
+  throwIfAborted(signal);
   if (res.exitCode !== 0) {
     throw fail('validation-failed', `OfficeCLI validate 失败（退出码 ${res.exitCode}）`);
   }
@@ -102,6 +104,7 @@ async function copyAndVerify(
   tmpTag: string,
   mismatch: () => Error,
   beforeRename?: () => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<string> {
   const tmp = `${destFile}.${tmpTag}.${process.pid}.${Math.random().toString(16).slice(2)}`;
   try {
@@ -113,9 +116,10 @@ async function copyAndVerify(
     throw err;
   }
   try {
-    const sha = await sha256File(tmp);
+    const sha = await sha256File(tmp, signal);
     if (sha !== expectedSha) throw mismatch();
     await beforeRename?.();
+    throwIfAborted(signal);
     await rename(tmp, destFile);
     return sha;
   } catch (err) {
@@ -134,6 +138,7 @@ export async function restoreFromFile(
   srcFile: string,
   expectedSha: string,
   currentSha?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const sha = await copyAndVerify(
     srcFile,
@@ -144,7 +149,7 @@ export async function restoreFromFile(
     currentSha === undefined
       ? undefined
       : async () => {
-          const current = await sha256File(t.workFile);
+          const current = await sha256File(t.workFile, signal);
           if (current !== currentSha) {
             throw fail(
               'restore-current-changed',
@@ -152,6 +157,7 @@ export async function restoreFromFile(
             );
           }
         },
+    signal,
   );
   t.draftHash = sha;
   return sha;
@@ -210,16 +216,34 @@ function isCliResult(value: unknown): value is CliResult {
   );
 }
 
-export async function mutate<T>(t: Task, fn: () => Promise<T>): Promise<T> {
+type WriteAction<T> = () => Promise<T>;
+
+export async function mutate<T>(
+  t: Task,
+  action: WriteAction<T> | { prepare: () => Promise<WriteAction<T>> },
+  signal?: AbortSignal,
+): Promise<T> {
   if (t.mode !== 'edit') throw fail('tool-denied', '只读任务不允许写入');
+  throwIfAborted(signal, '写操作已取消');
   await assertNotWriteLocked(t);
+  throwIfAborted(signal, '写操作已取消');
   // 写前校验：草稿必须已是合法 OOXML；既有提示告警保留基线。
-  const beforeWarnings = await validateDraft(t);
+  const beforeWarnings = await validateDraft(t, signal);
+  throwIfAborted(signal, '写操作已取消');
   const beforeSet = new Set(beforeWarnings);
   const backup = await createLastGood(t);
+  throwIfAborted(signal, '写操作已取消');
 
+  // 规划只能读取草稿。取消或规划失败时尚未写入，不得用旧快照覆盖外部保存。
+  const fn = typeof action === 'function' ? action : await action.prepare();
+  throwIfAborted(signal, '写操作已取消');
+  if (typeof action !== 'function' && (await sha256File(t.workFile, signal)) !== backup.sha256) {
+    throw fail('draft-changed', '写入规划期间草稿已变化，请重新读取后再编辑');
+  }
+  throwIfAborted(signal, '写操作已取消');
   try {
     const result = await fn();
+    throwIfAborted(signal, '写操作已取消');
     // 结构化写入结果带 exitCode=2（警告落盘）一律回滚，避免半成品或静默有损。
     if (isCliResult(result)) {
       if (result.exitCode === 2) {
@@ -232,12 +256,15 @@ export async function mutate<T>(t: Task, fn: () => Promise<T>): Promise<T> {
       }
     }
     // 写后校验：新增警告/结构错误一律回滚；既有告警不重复阻止。
-    const afterWarnings = await validateDraft(t);
+    const afterWarnings = await validateDraft(t, signal);
+    throwIfAborted(signal, '写操作已取消');
     const fresh = afterWarnings.filter((w) => !beforeSet.has(w));
     if (fresh.length > 0) {
       throw fail('mutation-warning', `写入后出现新的校验告警，已回滚草稿：${fresh.join('; ')}`);
     }
-    t.draftHash = await sha256File(t.workFile);
+    const hash = await sha256File(t.workFile, signal);
+    throwIfAborted(signal);
+    t.draftHash = hash;
     return result;
   } catch (err) {
     // 业务执行或写后任一环节异常都统一回滚/失败锁定；业务 fn 不重放。

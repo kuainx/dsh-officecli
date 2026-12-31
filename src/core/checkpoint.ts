@@ -2,10 +2,11 @@
 import { copyFile, mkdir, rm, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
-import { fail } from './errors.js';
+import { fail, throwIfAborted } from './errors.js';
 import { writeLedgerAtomic, type Checkpoint } from './ledger.js';
 import { restoreFromFile, validateDraft } from './mutation.js';
-import { assertRealPath, sha256File } from './paths.js';
+import { sha256File } from './hash.js';
+import { assertRealPath } from './paths.js';
 import { refreshLedger, type Task } from './tasks.js';
 import type { Req } from './requests.js';
 
@@ -22,19 +23,31 @@ function requireEdit(t: Task): void {
 }
 
 /** 只有恢复前保护副本才传 guardHash，直接校验复制出的字节，不要求当前稿结构完好。 */
-async function createCheckpoint(t: Task, note?: string, guardHash?: string): Promise<void> {
+async function createCheckpoint(
+  t: Task,
+  note?: string,
+  guardHash?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  throwIfAborted(signal, '检查点已取消');
   const ledger = await refreshLedger(t);
+  throwIfAborted(signal, '检查点已取消');
   const dir = path.join(t.workspaceDir as string, 'checkpoints');
   await mkdir(dir, { recursive: true });
+  throwIfAborted(signal, '检查点已取消');
   await assertRealPath(dir, '检查点目录');
-  const sha = guardHash ?? (await sha256File(t.workFile));
+  throwIfAborted(signal, '检查点已取消');
+  const sha = guardHash ?? (await sha256File(t.workFile, signal));
+  throwIfAborted(signal, '检查点已取消');
   const size = (await stat(t.workFile)).size;
+  throwIfAborted(signal, '检查点已取消');
   const ext = path.extname(t.workFile);
   const stem = path.basename(t.workFile, ext);
   const maxVersion = ledger.checkpoints.reduce((m, c) => Math.max(m, c.version), 0);
   let version = maxVersion + 1;
   let dest = '';
   for (let attempts = 0; attempts < 1000; attempts += 1, version += 1) {
+    throwIfAborted(signal);
     const candidate = path.join(dir, `${stem}-${stamp(new Date())}-v${version}${ext}`);
     try {
       await copyFile(t.workFile, candidate, fsConstants.COPYFILE_EXCL);
@@ -47,10 +60,13 @@ async function createCheckpoint(t: Task, note?: string, guardHash?: string): Pro
   }
   if (!dest) throw fail('checkpoint-create-failed', '无法分配未占用的检查点版本号');
   try {
-    if (guardHash === undefined) await validateDraft({ ...t, workFile: dest });
-    if ((await sha256File(dest)) !== sha) {
+    throwIfAborted(signal, '检查点已取消');
+    if (guardHash === undefined) await validateDraft({ ...t, workFile: dest }, signal);
+    throwIfAborted(signal, '检查点已取消');
+    if ((await sha256File(dest, signal)) !== sha) {
       throw fail('checkpoint-create-failed', '检查点备份哈希校验失败');
     }
+    throwIfAborted(signal, '检查点已取消');
   } catch (err) {
     await rm(dest, { force: true }).catch(() => undefined);
     throw err;
@@ -65,11 +81,17 @@ async function createCheckpoint(t: Task, note?: string, guardHash?: string): Pro
     createdAt: new Date().toISOString(),
   };
   const next = { ...ledger, checkpoints: [...ledger.checkpoints, cp] };
+  // 台账写入即检查点提交点：之后不再响应取消，避免已记账副本被误报为未创建。
   await writeLedgerAtomic(next);
   t.ledger = next;
 }
 
-export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Checkpoint[]> {
+export async function checkpoint(
+  t: Task,
+  req: Req<'checkpoint'>,
+  signal?: AbortSignal,
+): Promise<Checkpoint[]> {
+  throwIfAborted(signal, '检查点操作已取消');
   requireEdit(t);
   const action = req.action ?? 'create';
   if (action === 'list') {
@@ -77,7 +99,7 @@ export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Check
     return [...ledger.checkpoints].sort((a, b) => a.version - b.version);
   }
   if (action === 'create') {
-    await createCheckpoint(t, req.note);
+    await createCheckpoint(t, req.note, undefined, signal);
     const ledger = await refreshLedger(t);
     return [...ledger.checkpoints].sort((a, b) => a.version - b.version);
   }
@@ -87,6 +109,7 @@ export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Check
       throw fail('invalid-version', 'restore 必须提供正整数 version');
     }
     const ledger = await refreshLedger(t);
+    throwIfAborted(signal, '检查点操作已取消');
     const cp = ledger.checkpoints.find((c) => c.version === version);
     if (!cp) throw fail('checkpoint-not-found', `未找到检查点 v${version}`);
     const checkpointsDir = path.join(t.workspaceDir as string, 'checkpoints');
@@ -94,13 +117,23 @@ export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Check
       throw fail('checkpoint-tampered', `检查点路径不在受管 checkpoints 目录内：${cp.path}`);
     }
     await assertIntegrity(cp);
-    if (cp.validated !== true) await validateDraft({ ...t, workFile: cp.path });
+    throwIfAborted(signal, '检查点操作已取消');
+    if (cp.validated !== true) await validateDraft({ ...t, workFile: cp.path }, signal);
+    throwIfAborted(signal, '检查点操作已取消');
     // 恢复前保护当前稿：只保存并核对原始字节，即使 CLI 对坏稿直接抛错也不影响恢复。
-    const currentHash = await sha256File(t.workFile);
+    const currentHash = await sha256File(t.workFile, signal);
+    throwIfAborted(signal, '检查点操作已取消');
     if (currentHash !== cp.sha256) {
-      await createCheckpoint(t, `恢复 v${version} 前自动备份（未校验原始草稿）`, currentHash);
+      await createCheckpoint(
+        t,
+        `恢复 v${version} 前自动备份（未校验原始草稿）`,
+        currentHash,
+        signal,
+      );
+      throwIfAborted(signal, '检查点操作已取消');
     }
-    await restoreFromFile(t, cp.path, cp.sha256, currentHash);
+    // 草稿覆盖即恢复提交点：开始后须完成恢复与台账刷新。
+    await restoreFromFile(t, cp.path, cp.sha256, currentHash, signal);
     const latest = await refreshLedger(t);
     return [...latest.checkpoints].sort((a, b) => a.version - b.version);
   }

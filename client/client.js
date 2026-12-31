@@ -257,15 +257,19 @@ window.__ModuleLoader__.load({
     }
 
     function Card() {
-      const [snap, setSnap] = React.useState(null);
+      const [snapshot, setSnapshot] = React.useState({ data: null, error: null });
+      const snap = snapshot.data;
+      const loadId = React.useRef(0);
       const [busy, setBusy] = React.useState('');
       const [controlBusy, setControlBusy] = React.useState('');
-      const [result, setResult] = React.useState(null);
+      const [actionResult, setResult] = React.useState(null);
+      const result = snapshot.error ?? actionResult;
       const [target, setTarget] = React.useState('');
       const inFlightRef = React.useRef(false);
       const controlInFlightRef = React.useRef(false);
 
       const load = React.useCallback(async () => {
+        const id = ++loadId.current;
         try {
           const response = await fetch(STATUS_URL, { headers: { accept: 'application/json' } });
           if (!response || !response.ok) {
@@ -287,9 +291,13 @@ window.__ModuleLoader__.load({
                 : '宿主返回的状态不是配置卡片认识的格式，请确认 dsh-officecli 插件已正确加载。',
             );
           }
-          setSnap(body.data);
+          // 操作完成后的刷新可能早于旧轮询返回，不让旧状态重新启动下载控制。
+          if (id === loadId.current) setSnapshot({ data: body.data, error: null });
         } catch (error) {
-          setResult({ kind: 'error', text: readable(error) });
+          if (id !== loadId.current) return;
+          const failure = { kind: 'error', text: readable(error) };
+          // 保留上次进度；每次失败也生成新快照，下一轮仍在上次请求结束后才调度。
+          setSnapshot((previous) => ({ data: previous.data, error: failure }));
         }
       }, []);
 
@@ -325,7 +333,7 @@ window.__ModuleLoader__.load({
           void load();
         }, POLL_MS);
         return () => clearTimeout(timer);
-      }, [trackingInstall, snap, load]);
+      }, [trackingInstall, snapshot, load]);
 
       async function run(action, extra, busyKey) {
         if (inFlightRef.current) return;
@@ -438,7 +446,9 @@ window.__ModuleLoader__.load({
             { key: 'version-value', ok: effective !== null },
             effective !== null
               ? `${effective.version}（${effective.asset}）`
-              : '尚未安装受管运行时',
+              : settings?.runtimeVersion
+                ? `配置版本 ${settings.runtimeVersion} 不可用`
+                : '尚未安装受管运行时',
           ),
           h(Label, { key: 'source-label' }, '生效来源'),
           h(
