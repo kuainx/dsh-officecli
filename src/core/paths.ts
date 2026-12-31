@@ -21,6 +21,11 @@ export function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+/** 归一化文档格式标记：去空白、转小写并去掉前导点；非字符串按空处理。 */
+export function normalizeFormat(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase().replace(/^\./, '') : '';
+}
+
 /** 判断 file 是否位于 root 内（含 root 本身）；按 relative 的路径段边界拒绝同前缀兄弟路径。 */
 export function isWithinRoot(file: string, root: string): boolean {
   const norm = (value: string): string => {

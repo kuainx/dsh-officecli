@@ -11,6 +11,7 @@ import { crc32, inflateSync } from 'node:zlib';
 import { PNG } from 'pngjs';
 import { abortError, fail } from '../errors.js';
 import { sha256Bytes } from '../hash.js';
+import { normalizeFormat } from '../paths.js';
 import type { Task } from '../tasks.js';
 import { readDocxParaIds } from '../docx/index.js';
 import type { PreviewRequest } from './request.js';
@@ -170,9 +171,13 @@ function decodePngBytes(buffer: Buffer, label: string, size: PngSize): PNG {
  * 完整校验 PNG：签名、IHDR、块结构与 IEND，并用 pngjs 实际解码；拒绝仅 IHDR、
  * 缺少 IEND 或损坏不能解码的图片。已校验过的相同内容按摘要复用结论，避免反复解码。
  */
-export function parsePngHeader(buffer: Buffer, label: string): PngSize {
+export function parsePngHeader(buffer: Buffer, label: string, expectedSha256?: string): PngSize {
   const size = inspectPngHeader(buffer, label);
+  // 摘要始终由缓冲区现算；expectedSha256 只用于比对，绝不用作已验缓存键。
   const digest = sha256Bytes(buffer);
+  if (expectedSha256 !== undefined && digest !== expectedSha256.toLowerCase()) {
+    throw invalidPng(label, '的内容摘要与缓存元数据不符');
+  }
   const known = verifiedPngDigests.get(digest);
   if (known && known.width === size.width && known.height === size.height) return size;
   decodePngBytes(buffer, label, size);
@@ -240,13 +245,8 @@ export async function writeFileAtomic(out: string, data: Buffer | string): Promi
   }
 }
 
-function taskFormat(t: Task): string {
-  const raw = typeof t.source?.format === 'string' ? t.source.format : '';
-  return raw.trim().toLowerCase().replace(/^\./, '');
-}
-
 async function resolveHtmlRange(t: Task, range: string): Promise<string> {
-  if (taskFormat(t) !== 'docx' || !range.includes('[@paraId=')) return range;
+  if (normalizeFormat(t.source?.format) !== 'docx' || !range.includes('[@paraId=')) return range;
   const match = /^(.*\/)p\[@paraId=([^\]]+)\](.*)$/i.exec(range);
   const paraIds = await readDocxParaIds(t.workFile);
   if (!match) {

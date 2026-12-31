@@ -30,7 +30,7 @@ import {
   type PreviewImage,
   type PreviewResult,
 } from './preview/render.js';
-import type { PreviewBackend } from './runtime.js';
+import { readRuntimeSettings, type PreviewBackend } from './runtime.js';
 
 export const MAX_TOOL_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_TOOL_TOTAL_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -221,8 +221,7 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
       return await tasks.use(ctx, req.task, 'cache', async (task) => {
         let preference: PreviewBackend = 'auto';
         try {
-          const status = await ctx.runtime.status();
-          preference = status.settings.previewBackend;
+          preference = (await readRuntimeSettings(ctx.runtime)).previewBackend;
         } catch {
           preference = 'auto';
         }

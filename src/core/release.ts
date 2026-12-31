@@ -50,6 +50,26 @@ export interface LibcDetectDeps {
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
+/**
+ * 按数字段比较版本：忽略 -预发布 / +构建 后缀，缺段补 0，段数不限。
+ * 任一版本含非数字段时返回 null（调用方不得据此猜测顺序）。
+ */
+export function compareVersions(a: string, b: string): -1 | 0 | 1 | null {
+  const parse = (value: string): number[] | null => {
+    const parts = (value.split(/[+-]/, 1)[0] ?? '').split('.');
+    return parts.every((part) => /^\d+$/.test(part)) ? parts.map(Number) : null;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return null;
+  const length = Math.max(pa.length, pb.length);
+  for (let i = 0; i < length; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
 /** 将版本号规范化为发布标签 `vX.Y.Z`（剥离 `-` 预发布与 `+` 构建后缀）。 */
 export function releaseTag(version: string): string {
   if (typeof version !== 'string' || version.length === 0) {

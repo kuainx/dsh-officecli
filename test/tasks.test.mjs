@@ -36,6 +36,11 @@ test('同文件两会话不串稿；只读副本不落源目录，读写拒绝',
 
     const ro = await tasks.open(ctxA, '年度报告.docx', 'read');
     assert.equal(ro.workspaceDir, null);
+    assert.equal(ro.workspaceIdentity, null);
+    assert.equal(ro.lastKnownLocation, null);
+    assert.equal(ro.ledger.workspaceDir, path.dirname(ro.workFile));
+    assert.equal(ro.internal, path.join(ro.ledger.workspaceDir, '.internal'));
+    assert.equal(fs.existsSync(path.join(ro.ledger.workspaceDir, '.officecli-task.json')), false);
     assert.equal(ro.mode, 'read');
     assert.deepEqual(
       (await readdir(base)).sort(),
@@ -59,6 +64,10 @@ test('同文件两会话不串稿；只读副本不落源目录，读写拒绝',
     const ledger = JSON.parse(
       await readFile(path.join(rw.workspaceDir, '.officecli-task.json'), 'utf8'),
     );
+    assert.equal(rw.lastKnownLocation, rw.workspaceDir);
+    assert.deepEqual(ledger, rw.ledger);
+    assert.notEqual(ro.ledger.checkpoints, rw.ledger.checkpoints);
+    assert.notEqual(ro.ledger.deliveries, rw.ledger.deliveries);
     assert.equal('workspaceIdentity' in ledger, false, '目录身份不得写入台账');
 
     // 跨会话访问被拒绝
@@ -79,6 +88,8 @@ test('同文件两会话不串稿；只读副本不落源目录，读写拒绝',
     assert.equal('workFile' in viewsA[0], false);
     assert.equal(tasks.list('sess-b')[0].taskId, rw.taskId);
     assert.equal(tasks.list('sess-c').length, 0);
+    await tasks.closeSession(ctxA);
+    assert.equal(fs.existsSync(ro.ledger.workspaceDir), false);
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -98,6 +109,7 @@ test('串行队列：同任务互斥、不同任务不阻塞；长中文与冲�
 
     const t1 = await tasks.open(ctx, f1, 'edit');
     const t2 = await tasks.open(ctx, f1, 'edit'); // 同秒同名不同 ID
+    assert.equal(path.basename(t1.workspaceDir), `dsh-一.docx-261226-102030-${t1.taskId}`);
     assert.notEqual(t1.taskId, t2.taskId);
     assert.notEqual(t1.workspaceDir, t2.workspaceDir);
 

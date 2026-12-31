@@ -262,6 +262,29 @@ test('缓存核对存在性与文件身份，篡改或缺失时重新生成', as
   });
 });
 
+test('缓存 PNG 每次读取只计算一次摘要，元数据摘要不符仍重新渲染', async (t) => {
+  await withSetup(async ({ task, state, deps }) => {
+    const req = { task: task.taskId, pages: '1', backend: 'html' };
+    const first = await preview(task, req, 'auto', deps);
+    const file = first.images[0].path;
+    const bytes = await readFile(file);
+    const update = t.mock.method(Object.getPrototypeOf(createHash('sha256')), 'update');
+    for (let i = 1; i <= 2; i++) {
+      await preview(task, req, 'auto', deps);
+      const reads = update.mock.calls.filter(
+        ({ arguments: [data] }) => Buffer.isBuffer(data) && data.equals(bytes),
+      );
+      assert.equal(reads.length, i);
+      assert.equal(state.htmlShots, 1);
+    }
+    const meta = await metaOf(file);
+    meta.sha256 = '0'.repeat(64);
+    await writeFile(file.replace(/\.png$/, '.json'), JSON.stringify(meta));
+    await preview(task, req, 'auto', deps);
+    assert.equal(state.htmlShots, 2);
+  });
+});
+
 test('缓存 PNG 仅 IHDR、缺 IEND 或无法解码时即使元数据完全匹配也拒绝并重新生成', async () => {
   await withSetup(async ({ task, state, deps }) => {
     const req = { task: task.taskId, pages: '1' };

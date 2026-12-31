@@ -8,6 +8,7 @@
  */
 import { OfficeCliError, fail } from './errors.js';
 import { probe as defaultProbe, type BackendStatus, type ProbeDeps } from './preview/render.js';
+import { compareVersions } from './release.js';
 import type {
   CleanupMode,
   ControlResult,
@@ -146,27 +147,6 @@ function parseAction(action: unknown): ControlAction {
     default:
       throw fail('invalid-action', `未知运维动作：${JSON.stringify(name)}`);
   }
-}
-
-function compareNumericVersion(a: string, b: string): number | null {
-  const parse = (value: string): number[] | null => {
-    const core = value.split(/[+-]/)[0] ?? '';
-    const parts = core.split('.');
-    if (parts.length === 0) return null;
-    for (const part of parts) {
-      if (!/^\d+$/.test(part)) return null;
-    }
-    return parts.map((part) => Number(part));
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  if (!pa || !pb) return null;
-  const length = Math.max(pa.length, pb.length);
-  for (let i = 0; i < length; i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff > 0 ? 1 : -1;
-  }
-  return 0;
 }
 
 function formatBackends(backends: readonly BackendStatus[]): string {
@@ -330,7 +310,7 @@ async function runControl(
       const current = status.effective?.version ?? null;
       let text = `最新版本：${latest}；当前版本：${current ?? '未就绪'}`;
       if (current) {
-        const cmp = compareNumericVersion(latest, current);
+        const cmp = compareVersions(latest, current);
         if (cmp !== null && cmp > 0) text += '；可执行更新';
         else if (cmp !== null && cmp === 0) text += '；已是最新版本';
         else if (cmp !== null) text += '；当前版本高于远端最新版，不自动降级';
@@ -357,7 +337,7 @@ async function runControl(
       if (current === null) {
         // 失效配置不是当前版本，但仍须防止隐式降级或覆盖同版损坏文件。
         const configured = before.settings.runtimeVersion;
-        if (configured && compareNumericVersion(latest, configured) !== 1) {
+        if (configured && compareVersions(latest, configured) !== 1) {
           throw fail(
             'runtime-unavailable',
             `配置版本 ${configured} 不可用，远端版本 ${latest} 未确认更高，未执行更新。请检查安装或回退到可用版本。`,
@@ -371,7 +351,7 @@ async function runControl(
           data: { updated: true, version: binary.version, latest, status },
         };
       }
-      const cmp = compareNumericVersion(latest, current);
+      const cmp = compareVersions(latest, current);
       if (cmp === null) {
         throw fail(
           'invalid-version',

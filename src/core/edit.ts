@@ -24,10 +24,10 @@ import type { Context, Task } from './tasks.js';
 import { indexDocx, type DocIndex, type Location } from './docx/index.js';
 import { compareFormula } from './docx/compare.js';
 import { assertRawSetAllowed, planWrite, type WriteCheck, type WritePlan } from './docx/write.js';
+import { normalizeFormat } from './paths.js';
 
 function taskFormat(t: Task): string {
-  const raw = typeof t.source?.format === 'string' ? t.source.format : '';
-  const normalized = raw.trim().toLowerCase().replace(/^\./, '');
+  const normalized = normalizeFormat(t.source?.format);
   if (normalized) return normalized;
   const name = `${t.workFile ?? ''}`.toLowerCase();
   if (name.endsWith('.pptx')) return 'pptx';

@@ -290,6 +290,30 @@ test('通过闸门后 auto/on 清理；keepWorkspace 仅 auto 尊重；off 总�
   }
 });
 
+test('close 轻量读取设置不扫描运行时；仅有 status 的替身仍按 cleanupMode 处理', async () => {
+  const s = await setup('on');
+  try {
+    const res = await s.tasks.close(s.ctx, s.t.taskId, { discard: true });
+    assert.equal(res.retained, false, res.reason);
+    assert.equal(s.runtime.state.settingsCalls, 1);
+    assert.equal(s.runtime.state.statusCalls, 0, '不得为读取清理设置扫描运行时');
+  } finally {
+    await rm(s.base, { recursive: true, force: true });
+  }
+
+  const fallback = await setup('off');
+  try {
+    delete fallback.runtime.readSettings;
+    const res = await fallback.tasks.close(fallback.ctx, fallback.t.taskId, { discard: true });
+    assert.equal(res.retained, true);
+    assert.match(res.reason, /cleanupMode=off/);
+    assert.equal(fallback.runtime.state.settingsCalls, 0);
+    assert.equal(fallback.runtime.state.statusCalls, 1, '仅有 status 的替身必须回退读取设置');
+  } finally {
+    await rm(fallback.base, { recursive: true, force: true });
+  }
+});
+
 test('未知文件、内部未登记文件、污染台账、目录联接均保留；已登记检查点可通过', async () => {
   // 未知文件在根目录
   let s = await setup('on');

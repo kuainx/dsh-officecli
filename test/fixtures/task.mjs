@@ -45,6 +45,8 @@ export function createFakeRuntime(settings = {}, binaryPath = 'C:/fake/officecli
       ...settings,
     },
     resolved: [],
+    statusCalls: 0,
+    settingsCalls: 0,
   };
   const runtime = {
     home: 'C:/fake-home/officecli',
@@ -53,7 +55,12 @@ export function createFakeRuntime(settings = {}, binaryPath = 'C:/fake/officecli
       state.resolved.push({ entry, explicit });
       return { path: binaryPath, version: '1.0.166', asset: 'officecli-win-x64.exe' };
     },
+    async readSettings() {
+      state.settingsCalls += 1;
+      return state.settings;
+    },
     async status() {
+      state.statusCalls += 1;
       return {
         settings: state.settings,
         installed: [],

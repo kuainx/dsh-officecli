@@ -7,16 +7,8 @@ import { writeLedgerAtomic, type Checkpoint } from './ledger.js';
 import { restoreFromFile, validateDraft } from './mutation.js';
 import { sha256File } from './hash.js';
 import { assertRealPath } from './paths.js';
-import { refreshLedger, type Task } from './tasks.js';
+import { formatStamp, refreshLedger, type Task } from './tasks.js';
 import type { Req } from './requests.js';
-
-function pad(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
-function stamp(at: Date): string {
-  return `${pad(at.getFullYear() % 100)}${pad(at.getMonth() + 1)}${pad(at.getDate())}-${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`;
-}
 
 function requireEdit(t: Task): void {
   if (t.mode !== 'edit' || !t.workspaceDir) throw fail('tool-denied', '检查点仅适用于编辑任务');
@@ -48,7 +40,7 @@ async function createCheckpoint(
   let dest = '';
   for (let attempts = 0; attempts < 1000; attempts += 1, version += 1) {
     throwIfAborted(signal);
-    const candidate = path.join(dir, `${stem}-${stamp(new Date())}-v${version}${ext}`);
+    const candidate = path.join(dir, `${stem}-${formatStamp(new Date())}-v${version}${ext}`);
     try {
       await copyFile(t.workFile, candidate, fsConstants.COPYFILE_EXCL);
       dest = candidate;

@@ -28,6 +28,25 @@ async function tempHome() {
   return mkdtemp(path.join(os.tmpdir(), 'dsh-runtime-test-'));
 }
 
+async function observeRuntimeIO(fn, { denyListing = false } = {}) {
+  const streams = mock.method(fs, 'createReadStream');
+  const listing = mock.method(fs.promises, 'readdir');
+  if (denyListing)
+    listing.mock.mockImplementation(async () => {
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    });
+  syncBuiltinESMExports();
+  try {
+    const result = await fn();
+    const files = streams.mock.calls.map((call) => call.arguments[0]);
+    return { result, files, listings: listing.mock.callCount() };
+  } finally {
+    listing.mock.restore();
+    streams.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
 function fakeDownloader({ version = '1.0.166', failSmoke = new Set(), pay = PE_X64, payFor } = {}) {
   const state = { latestCalls: 0, downloads: [], smokeCalls: 0 };
   const downloader = {
@@ -107,6 +126,63 @@ test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被�
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+async function installedPair(t) {
+  const home = await tempHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const rt = createRuntime(home, baseDeps(fakeDownloader().downloader));
+  const older = await rt.install('1.0.166');
+  const current = await rt.install('1.0.167');
+  return { rt, older, current };
+}
+
+test('readSettings 只读最新设置，不枚举目录或校验二进制', async (t) => {
+  const { rt } = await installedPair(t);
+  const settings = await rt.configure({ cleanupMode: 'on', previewBackend: 'html' });
+  const { result, files, listings } = await observeRuntimeIO(() => rt.readSettings());
+  assert.deepEqual(result, settings);
+  assert.equal(listings, 0);
+  assert.deepEqual(files, []);
+});
+
+test('status 同一请求每个版本只校验一次且不跨请求缓存', async (t) => {
+  const { rt, older, current } = await installedPair(t);
+  for (const selected of [current, older]) {
+    if (selected === older) await rt.rollback(older.version);
+    const { result, files } = await observeRuntimeIO(() => rt.status());
+    assert.deepEqual(result.effective, selected);
+    assert.deepEqual(
+      result.installed.map((entry) => entry.version),
+      [older.version, current.version],
+    );
+    assert.equal(files.at(-1), selected.path, '生效版本仍在最后校验');
+    assert.deepEqual(files.sort(), [older.path, current.path]);
+  }
+});
+
+test('status 损坏的配置版本只尝试一次并保留不可用诊断', async (t) => {
+  const { rt, older, current } = await installedPair(t);
+  const corrupt = await readFile(current.path);
+  corrupt[corrupt.length - 1] ^= 0xff;
+  await writeFile(current.path, corrupt);
+  const { result, files } = await observeRuntimeIO(() => rt.status());
+  assert.equal(result.effective, null);
+  assert.match(result.guide, /配置版本 1\.0\.167 不可用/);
+  assert.deepEqual(
+    result.installed.map((entry) => entry.version),
+    [older.version],
+  );
+  assert.deepEqual(files, [older.path, current.path]);
+});
+
+test('status 枚举运行时失败仍直接核实配置版本', async (t) => {
+  const { rt, current } = await installedPair(t);
+  const { result, files } = await observeRuntimeIO(() => rt.status(), { denyListing: true });
+  assert.deepEqual(result.effective, current);
+  assert.match(result.guide, /已就绪：OfficeCLI 1\.0\.167/);
+  assert.deepEqual(result.installed, []);
+  assert.deepEqual(files, [current.path]);
 });
 
 test('同根双实例：取消等待同版安装者不破坏下载中实例且保留目录内容', async () => {

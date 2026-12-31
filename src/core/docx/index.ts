@@ -1524,6 +1524,16 @@ export async function readDocxParaIds(file: string): Promise<Record<string, stri
   return { ...builder.paraIds };
 }
 
+/** 把 officecli 输出的 `p[@paraId=XXXX]` 段落路径归一为 T10 顺序逻辑路径。 */
+export function normalizeParaIdPath(logicalPath: string, paraIds: Record<string, string>): string {
+  const match = /^(.*\/)p\[@paraId=([^\]]+)\](.*)$/.exec(logicalPath);
+  if (!match) return logicalPath;
+  const key = (match[2] ?? '').trim().toLowerCase();
+  const mapped = paraIds[key];
+  if (!mapped) return logicalPath;
+  return `${mapped}${match[3] ?? ''}`;
+}
+
 export function locate(index: DocIndex, logicalPath: string): Location {
   const matches = index.equations.filter((e) => e.path === logicalPath);
   if (matches.length === 0)

@@ -234,6 +234,49 @@ export function createTasks(): Tasks {
     const taskId = newId(sessions.get(ctx.sessionId));
     const at = ctx.now ? ctx.now() : new Date();
 
+    const makeTask = (
+      dir: string,
+      workFile: string,
+      internal: string,
+      workspaceIdentity: DirIdentity | null,
+    ): Task => {
+      const cli = ctx.makeExecutor
+        ? ctx.makeExecutor(binary, internal)
+        : new StatelessCliExecutor(binary, internal);
+      const ledger: Ledger = {
+        taskId,
+        sessionId: ctx.sessionId,
+        mode,
+        sourcePath: doc.path,
+        sourceName: doc.name,
+        sourceHash: doc.sha256,
+        workspaceDir: dir,
+        workFile,
+        createdAt: at.toISOString(),
+        status: 'open',
+        checkpoints: [],
+        deliveries: [],
+      };
+      const workspaceDir = mode === 'edit' ? dir : null;
+      return {
+        taskId,
+        sessionId: ctx.sessionId,
+        mode,
+        source: doc,
+        binary,
+        cli,
+        workFile,
+        workspaceDir,
+        workspaceIdentity,
+        lastKnownLocation: workspaceDir,
+        internal,
+        ledger,
+        draftHash: doc.sha256,
+        closed: false,
+        closing: false,
+      };
+    };
+
     if (mode === 'read') {
       let dir: string | undefined;
       try {
@@ -257,41 +300,7 @@ export function createTasks(): Tasks {
         throwIfAborted(ctx.signal, '打开任务已取消');
         const internal = path.join(dir, '.internal');
         await mkdir(internal, { recursive: true });
-        const cli = ctx.makeExecutor
-          ? ctx.makeExecutor(binary, internal)
-          : new StatelessCliExecutor(binary, internal);
-        const ledger: Ledger = {
-          taskId,
-          sessionId: ctx.sessionId,
-          mode,
-          sourcePath: doc.path,
-          sourceName: doc.name,
-          sourceHash: doc.sha256,
-          workspaceDir: dir,
-          workFile,
-          createdAt: at.toISOString(),
-          status: 'open',
-          checkpoints: [],
-          deliveries: [],
-        };
-        const task: Task = {
-          taskId,
-          sessionId: ctx.sessionId,
-          mode,
-          source: doc,
-          binary,
-          cli,
-          workFile,
-          workspaceDir: null,
-          workspaceIdentity: null,
-          lastKnownLocation: null,
-          internal,
-          ledger,
-          draftHash: doc.sha256,
-          closed: false,
-          closing: false,
-        };
-        return task;
+        return makeTask(dir, workFile, internal, null);
       } catch (err) {
         if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
         throw err;
@@ -345,42 +354,9 @@ export function createTasks(): Tasks {
       await copyFile(doc.path, workFile, fsConstants.COPYFILE_EXCL);
       await verifyCopy(doc, workFile);
       throwIfAborted(ctx.signal, '打开任务已取消');
-      const cli = ctx.makeExecutor
-        ? ctx.makeExecutor(binary, internal)
-        : new StatelessCliExecutor(binary, internal);
-      const ledger: Ledger = {
-        taskId,
-        sessionId: ctx.sessionId,
-        mode,
-        sourcePath: doc.path,
-        sourceName: doc.name,
-        sourceHash: doc.sha256,
-        workspaceDir: workspace,
-        workFile,
-        createdAt: at.toISOString(),
-        status: 'open',
-        checkpoints: [],
-        deliveries: [],
-      };
+      const task = makeTask(workspace, workFile, internal, workspaceIdentity);
       throwIfAborted(ctx.signal, '打开任务已取消');
-      await writeLedgerExclusive(ledger);
-      const task: Task = {
-        taskId,
-        sessionId: ctx.sessionId,
-        mode,
-        source: doc,
-        binary,
-        cli,
-        workFile,
-        workspaceDir: workspace,
-        workspaceIdentity,
-        lastKnownLocation: workspace,
-        internal,
-        ledger,
-        draftHash: doc.sha256,
-        closed: false,
-        closing: false,
-      };
+      await writeLedgerExclusive(task.ledger);
       return task;
     } catch (err) {
       if (workspace && sameIdentity(await dirIdentity(workspace), workspaceIdentity)) {

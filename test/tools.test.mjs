@@ -525,6 +525,42 @@ test('preview 拒绝超过单张字节上限的图片', async () => {
   }
 });
 
+test('preview 只读轻量设置不扫描运行时状态；仅有 status 的替身仍可用', async () => {
+  const h = await setup();
+  try {
+    const { byName, ctx, pptx, runtime } = h;
+    // PPTX 的 auto 直接走 HTML；只有应用偏好才会先尝试夹具中不可用的 LibreOffice。
+    runtime.state.settings.previewBackend = 'libreoffice';
+    const editTask = (await byName.officecli_open.execute(ctx, { path: pptx, mode: 'edit' })).data
+      .taskId;
+    const shot = await byName.officecli_preview.execute(ctx, {
+      task: editTask,
+      pages: '1',
+    });
+    assert.equal(shot.data.backend, 'html');
+    assert.equal(shot.data.degradedFrom, 'libreoffice');
+    assert.equal(runtime.state.settingsCalls, 1);
+    assert.equal(runtime.state.statusCalls, 0, '不得为读取预览设置扫描运行时');
+
+    let statusCalls = 0;
+    const statusOnly = {
+      async status() {
+        statusCalls += 1;
+        return { settings: { ...runtime.state.settings, previewBackend: 'word-com' } };
+      },
+    };
+    const fallback = await byName.officecli_preview.execute(
+      { ...ctx, runtime: statusOnly },
+      { task: editTask, pages: '1' },
+    );
+    assert.equal(fallback.data.backend, 'html');
+    assert.equal(fallback.data.degradedFrom, 'word-com');
+    assert.equal(statusCalls, 1, '仅有 status 的替身必须回退读取设置');
+  } finally {
+    await cleanup(h);
+  }
+});
+
 test('replace 必须由宿主放行并经审批，confirm 本身不是审批', async () => {
   const denied = await setup();
   try {

@@ -11,6 +11,7 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import path from 'node:path';
 import { abortError, fail, isAbortError } from '../errors.js';
 import { sha256Bytes, sha256File } from '../hash.js';
+import { normalizeFormat } from '../paths.js';
 import type { PreviewMode, Req } from '../requests.js';
 import type { Task } from '../tasks.js';
 import {
@@ -690,7 +691,6 @@ async function readCachedArtifact(
     if (ext === 'png' && artifactInfo.size > MAX_PNG_BYTES) return null;
     const buf = await readFile(paths.finalPath);
     if (buf.length !== meta.bytes) return null;
-    if (sha256Bytes(buf) !== meta.sha256) return null;
     if (ext === 'png') {
       if (
         typeof meta.width !== 'number' ||
@@ -700,9 +700,11 @@ async function readCachedArtifact(
       ) {
         return null;
       }
-      const header = parsePngHeader(buf, '缓存 PNG');
+      // parsePngHeader 对同一缓冲区只计算一次摘要并与元数据比对，不再先整包哈希。
+      const header = parsePngHeader(buf, '缓存 PNG', meta.sha256);
       if (header.width !== meta.width || header.height !== meta.height) return null;
     } else {
+      if (sha256Bytes(buf) !== meta.sha256) return null;
       if (buf.toString('latin1', 0, 5) !== '%PDF-') return null;
       if (
         typeof meta.totalPages !== 'number' ||
@@ -778,11 +780,6 @@ interface Snapshot {
   task: Task;
   hash: string;
   dir: string;
-}
-
-function taskFormat(t: Task): string {
-  const raw = typeof t.source?.format === 'string' ? t.source.format : '';
-  return raw.trim().toLowerCase().replace(/^\./, '');
 }
 
 async function createSnapshot(t: Task, cacheDir: string, signal?: AbortSignal): Promise<Snapshot> {
@@ -1323,7 +1320,7 @@ export async function preview(
 ): Promise<PreviewResult> {
   throwIfAborted(deps.signal);
   const norm = normalizePreview(req);
-  const format = taskFormat(t);
+  const format = normalizeFormat(t.source?.format);
   const order = candidates(format, norm, preference);
   const clock = deps.now ?? Date.now;
   const cacheDir = deps.cacheDir

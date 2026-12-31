@@ -15,7 +15,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAbortError, throwIfAborted } from '../errors.js';
 import type { Task } from '../tasks.js';
-import { indexDocx, readDocxParaIds, type DocIndex, type EquationMode } from './index.js';
+import {
+  indexDocx,
+  normalizeParaIdPath,
+  readDocxParaIds,
+  type DocIndex,
+  type EquationMode,
+} from './index.js';
 
 export const ROUNDTRIP_RULES_VERSION = '1';
 export const EMPTY_TEMPLATE_PATH = fileURLToPath(
@@ -109,15 +115,6 @@ function paragraphAncestor(logicalPath: string): string | null {
 function extractCommandToken(diagnostic: string): string | null {
   const match = /\\[A-Za-z@]+\*?|\\[^A-Za-z\s]/.exec(diagnostic);
   return match?.[0] ?? null;
-}
-
-/** 把 officecli 输出的 `p[@paraId=XXXX]` 段落路径归一为 T10 顺序逻辑路径。 */
-function normalizeParaIdPath(logicalPath: string, paraIds: Record<string, string>): string {
-  const match = /^(.*\/)p\[@paraId=([^\]]+)\](.*)$/.exec(logicalPath);
-  if (!match) return logicalPath;
-  const paraPath = paraIds[(match[2] ?? '').trim().toLowerCase()];
-  if (!paraPath) return logicalPath;
-  return `${paraPath}${match[3] ?? ''}`;
 }
 
 function conversionFailure(id: string, error: string, warning?: string): Conversion {

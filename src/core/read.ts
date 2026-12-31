@@ -13,6 +13,7 @@ import type { ReadScope, Req } from './requests.js';
 import type { Task } from './tasks.js';
 import {
   indexDocx,
+  normalizeParaIdPath,
   readDocxParaIds,
   type Block,
   type DocIndex,
@@ -22,6 +23,7 @@ import {
 } from './docx/index.js';
 import { OfficeCliFormulaConverter, roundTrip, type RoundTrip } from './docx/converter.js';
 import { compareFormula, type Verdict } from './docx/compare.js';
+import { normalizeFormat } from './paths.js';
 
 const DEFAULT_START = 1;
 const DEFAULT_LIMIT = 30;
@@ -139,11 +141,6 @@ interface EnhanceOptions {
 }
 
 /* ------------------------------ 基础工具 ------------------------------ */
-
-function normalizeFormat(t: Task): string {
-  const raw = typeof t.source?.format === 'string' ? t.source.format : '';
-  return raw.trim().toLowerCase().replace(/^\./, '');
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -457,15 +454,6 @@ function lookupBlocks(index: DocIndex, target: string): Block[] | undefined {
 
 /* ------------------------------ DOCX 读取 ------------------------------ */
 
-function normalizeParaIdPath(logicalPath: string, paraIds: Record<string, string>): string {
-  const match = /^(.*\/)p\[@paraId=([^\]]+)\](.*)$/.exec(logicalPath);
-  if (!match) return logicalPath;
-  const key = (match[2] ?? '').trim().toLowerCase();
-  const mapped = paraIds[key];
-  if (!mapped) return logicalPath;
-  return `${mapped}${match[3] ?? ''}`;
-}
-
 async function readDocxQuery(
   t: Task,
   selector: string,
@@ -682,7 +670,7 @@ async function readNative(
 
 export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Promise<ReadResult> {
   throwIfAborted(signal);
-  const format = normalizeFormat(t);
+  const format = normalizeFormat(t.source?.format);
   const scope = req.scope ?? 'outline';
   if (!VALID_SCOPES.includes(scope)) {
     throw fail('invalid-argument', `未知的阅读范围 scope：${String(scope)}`);
@@ -698,7 +686,7 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
 
 export async function overview(t: Task, signal?: AbortSignal): Promise<Overview> {
   throwIfAborted(signal);
-  const format = normalizeFormat(t);
+  const format = normalizeFormat(t.source?.format);
   if (format === 'docx') {
     const index = await indexDocx(t);
     throwIfAborted(signal);

@@ -25,7 +25,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { assetFor, detectLibc } from './release.js';
+import { assetFor, compareVersions, detectLibc } from './release.js';
 import {
   createDownloader,
   createPauseSource,
@@ -35,6 +35,7 @@ import {
 } from './download.js';
 import { OfficeCliError, fail } from './errors.js';
 import { sha256File } from './hash.js';
+import { samePath } from './paths.js';
 
 export const BASELINE_VERSION = '1.0.166';
 export const SMOKE_TIMEOUT_MS = 5000;
@@ -131,7 +132,15 @@ export interface Runtime {
   rollback(version: string): Promise<Binary>;
   resolve(entry: 'dsh' | 'mcp', explicit?: string): Promise<Binary>;
   status(): Promise<RuntimeStatus>;
+  /** 只读取 settings.json；不枚举版本目录、不校验已装二进制。 */
+  readSettings?(): Promise<Settings>;
   configure(patch: Partial<Settings>): Promise<Settings>;
+}
+
+/** 兼容只实现了 status() 的旧运行时适配器。 */
+export async function readRuntimeSettings(runtime: Runtime): Promise<Settings> {
+  if (runtime.readSettings) return runtime.readSettings();
+  return (await runtime.status()).settings;
 }
 
 interface InstallTask {
@@ -157,20 +166,6 @@ const DEFAULT_SETTINGS: Settings = {
 };
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
-
-function samePath(a: string, b: string): boolean {
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-function compareVersions(a: string, b: string): number {
-  const pa = a.split(/[+-]/)[0]?.split('.').map(Number) ?? [];
-  const pb = b.split(/[+-]/)[0]?.split('.').map(Number) ?? [];
-  for (let i = 0; i < 3; i += 1) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d > 0 ? 1 : -1;
-  }
-  return 0;
-}
 
 function abortedError(): OfficeCliError {
   const canceled = fail('aborted', '安装已取消');
@@ -697,28 +692,30 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     } catch {
       entries = [];
     }
+    // 配置版本仍在最后校验；记下它在已装列表中的位置，避免重复读取二进制。
+    let selectedIndex = -1;
     for (const v of entries.sort()) {
-      try {
-        const { manifest } = await verifyInstalled(v);
-        installed.push({ ...manifest, path: binaryPath(v) });
-      } catch {
-        // 损坏目录不列入可执行版本。
+      if (v === settings.runtimeVersion) {
+        selectedIndex = installed.length;
+        continue;
       }
+      const result = await verifyInstalled(v).catch(() => null);
+      if (result) installed.push({ ...result.manifest, path: result.binary.path });
     }
-    let effective: Binary | null = null;
+    // 枚举失败时仍可直接核实配置版本，但不凭配置补造目录条目。
+    const selected = settings.runtimeVersion
+      ? await verifyInstalled(settings.runtimeVersion).catch(() => null)
+      : null;
+    const effective = selected?.binary ?? null;
+    if (selected && selectedIndex >= 0) {
+      installed.splice(selectedIndex, 0, { ...selected.manifest, path: selected.binary.path });
+    }
     let guide: string;
-    if (settings.runtimeVersion) {
-      try {
-        effective = (await verifyInstalled(settings.runtimeVersion)).binary;
-      } catch {
-        effective = null;
-      }
-    }
     if (effective === null) {
       guide = settings.runtimeVersion
         ? `配置版本 ${settings.runtimeVersion} 不可用，文件缺失或校验未通过。请检查安装，或回退到已通过校验的版本。`
         : '尚未安装受管 OfficeCLI 运行时。请执行 `dsh-officecli runtime install`，或在 DSH 中使用 `/officecli 安装` / 配置卡片安装。';
-    } else if (compareVersions(effective.version, BASELINE_VERSION) < 0) {
+    } else if (compareVersions(effective.version, BASELINE_VERSION) === -1) {
       guide = `当前版本 ${effective.version} 低于验证基线 ${BASELINE_VERSION}，建议升级：执行 \`dsh-officecli runtime update\` 或 /officecli 更新。`;
     } else {
       guide = `已就绪：OfficeCLI ${effective.version}（${effective.asset}）。`;
@@ -848,6 +845,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     },
 
     status,
+    readSettings,
 
     async configure(patch: Partial<Settings>): Promise<Settings> {
       for (const key of Object.keys(patch)) {

@@ -206,6 +206,19 @@ test('失效配置不算当前版本，不覆盖同版或降级，但允许升�
   }
 });
 
+test('自动更新按数字段比较，忽略构建后缀，无法比较时不安装', async () => {
+  for (const latest of ['1.0.166-test.1', '1.0.166+build.2', '1.0.166.0', '1..167']) {
+    const { rt, state } = makeRuntime({ latest });
+    const result = await control(rt, { action: 'update' });
+    assert.equal(
+      state.calls.some((c) => c.op === 'install'),
+      false,
+    );
+    if (latest === '1..167') assert.equal(result.data.code, 'invalid-version');
+    else assert.equal(result.data.updated, false);
+  }
+});
+
 test('install/check/update/rollback 共用运行时且 update 不自动降级', async () => {
   {
     const { rt, state } = makeRuntime();

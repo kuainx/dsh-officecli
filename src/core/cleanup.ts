@@ -20,15 +20,14 @@ import { throwIfAborted } from './errors.js';
 import { readLedgerSnapshot, LEDGER_NAME, type Ledger } from './ledger.js';
 import { sha256Bytes, sha256File } from './hash.js';
 import { hasInMemoryWriteLock } from './mutation.js';
-import { assertRealPath, assertTaskPaths, isWithinRoot } from './paths.js';
+import { assertRealPath, assertTaskPaths, isWithinRoot, samePath as samePathRaw } from './paths.js';
+import { readRuntimeSettings } from './runtime.js';
 import type { CloseOptions, CloseResult, Context, Task } from './tasks.js';
 
 const READ_TEMP_RE = /^dsh-officecli-read-[0-9a-f]{8}(?:-\d+)?$/;
 
 function samePath(a: string, b: string): boolean {
-  const x = path.resolve(a);
-  const y = path.resolve(b);
-  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+  return samePathRaw(path.resolve(a), path.resolve(b));
 }
 
 async function lstatOrNull(p: string): Promise<BigIntStats | null> {
@@ -716,7 +715,7 @@ async function cleanupTask(
 
   let settings = { cleanupMode: 'auto' as 'off' | 'auto' | 'on' };
   try {
-    settings = (await ctx.runtime.status()).settings;
+    settings = await readRuntimeSettings(ctx.runtime);
   } catch {
     // 运行时状态不可读时按最保守的 auto 处理（仍需所有闸门通过）。
   }
