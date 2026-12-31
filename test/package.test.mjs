@@ -50,6 +50,7 @@ function packDryRun() {
     windowsHide: true,
     timeout: 120000,
   });
+  if (result.error) throw result.error;
   assert.equal(result.status, 0, `npm pack 失败：${result.stderr || result.stdout}`);
   let parsed;
   try {

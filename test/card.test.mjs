@@ -1527,6 +1527,28 @@ test('取消安装后的状态刷新优先于更早发出但迟到的轮询', as
   }
 });
 
+test('迟到的轮询错误不覆盖取消安装成功的提示，也不重启定时器', async () => {
+  const card = await createClientHarness({
+    snapshot: statusSnapshot({ progress: { version: '1.0.167', active: true } }),
+  });
+  const stale = Promise.withResolvers();
+  try {
+    card.setSnapshot(stale.promise);
+    card.timers[0].fn();
+    findButton(card.tree, '取消安装').props.onClick();
+    card.setSnapshot(statusSnapshot());
+    card.resolveAction({ ok: true, text: '已取消安装' });
+    await card.flush();
+    stale.reject(new Error('旧轮询失败'));
+    await card.flush();
+    assert.match(textOf(card.tree), /已取消安装/);
+    assert.doesNotMatch(textOf(card.tree), /旧轮询失败/);
+    assert.ok(card.timers.every((timer) => timer.cleared));
+  } finally {
+    card.react.unmount();
+  }
+});
+
 test('安装卡片下载控制：暂停/继续/取消按钮随状态切换且请求期间禁用', async () => {
   // 已暂停：显示「继续」与「取消安装」，不显示「暂停」。
   const paused = await createClientHarness({

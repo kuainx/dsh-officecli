@@ -86,6 +86,53 @@ const baseDeps = (downloader, extra = {}) => ({
   ...extra,
 });
 
+test('配置未知字段在读取设置之前拒绝', async (t) => {
+  const home = await tempHome();
+  try {
+    const rt = createRuntime(home, baseDeps(fakeDownloader().downloader));
+    const reads = t.mock.method(fs.promises, 'readFile');
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(rt.configure({ executable: 'x' }), { code: 'invalid-setting' });
+      assert.equal(reads.mock.callCount(), 0);
+    } finally {
+      reads.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('安装激活读取冒烟期间另一个实例已保存的偏好，回退也不丢失设置', async () => {
+  const home = await tempHome();
+  try {
+    const { downloader } = fakeDownloader();
+    const other = createRuntime(home, baseDeps(downloader));
+    await other.install('1.0.166');
+    const prefs = { previewBackend: 'html', cleanupMode: 'off' };
+    const installer = createRuntime(
+      home,
+      baseDeps(downloader, {
+        async runVersion(_bin, version) {
+          await other.configure(prefs);
+          return { ok: true, output: `officecli ${version}` };
+        },
+      }),
+    );
+    await installer.install('1.0.167');
+    const saved = await other.readSettings();
+    assert.equal(saved.runtimeVersion, '1.0.167');
+    assert.equal(saved.cleanupMode, prefs.cleanupMode);
+    assert.equal(saved.previewBackend, prefs.previewBackend);
+    // 回退使用没有配置写入钩子的实例，避免测试替身自行补回丢失的偏好。
+    await other.rollback('1.0.166');
+    assert.deepEqual(await other.readSettings(), { ...saved, runtimeVersion: '1.0.166' });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被拒绝', async () => {
   const home = await tempHome();
   try {

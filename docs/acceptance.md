@@ -252,3 +252,28 @@
 - `git diff --check` → 无输出（退出码 0）。
 - `npm run check` → `# tests 135 / # pass 135 / # fail 0`。
 - 洁净副本 `.scratch/t23/clean-final` → `npm ci`、`npm run check`、`npm pack --json`、消费目录 `npm install --omit=peer`、`npm run smoke:stdio` 全部退出码 0。
+
+## 12. 第四阶段模块整理复验（2027-01-01）
+
+本轮从 `91bcacc` 开始，使用 Windows、Node.js 24.22.1、Python 3.13.9。前文的真实宿主、原生 OfficeCLI、桌面 Word 和回收站记录是历史结果，不代表本轮重新执行过。
+
+### 回归边界
+
+- 预览：从原渲染入口调用探测与预览，共用 Word 熔断状态。普通取消不熔断；无法确认清理时熔断并告警。缓存仍校验产物实际内容、页序、版本与尺寸，损坏时重建。
+- 运行时：安装激活前重新读取设置，保留其他实例在这次读取前已保存的偏好；回退只改版本。此项不保证两个实例同时读改写时没有冲突。配置补丁的陌生字段须在读盘前拒绝。
+- 配置卡片：主操作共用一把忙锁，暂停、继续、取消共用另一把忙锁；取消完成后，先前轮询迟到的成功或错误都不得覆盖新状态或重新启动定时器。
+- 替换与清理：替换和崩溃恢复共用锁实现。保留未确认记账时的恢复证据；不拆分清理末尾的同步身份、清单和内容复核，不在复核与删除之间引入异步等待。
+
+### 本轮验证范围
+
+- `python -B -m unittest discover -s test -p test_word_preview.py`：受限环境无法读写 Python 创建的临时子目录；经批准在沙箱外复跑，26/26 通过。使用替身，不启动真实 Word。
+- `npm run build`、`npm run lint -- --deny-warnings`、`npm run fmt:check`、单独的 `oxfmt --check client/client.js` 及 `git diff --check` 通过。拆分前后三个入口（渲染、运行时、替换）的运行时导出名称一致。
+- Node 全量回归：沙箱内 424/432，另 8 项无法派生子进程；获准后以 `node --test --experimental-test-isolation=none --test-reporter=dot 'test/*.test.mjs'` 运行全部测试，退出码 0。打包测试仍有 Node DEP0190 警告。
+- 审核后将回退改由不带偏好写入钩子的实例执行，避免测试自行恢复偏好。复跑三项新增回归（未知字段拒绝、激活和回退保留偏好、迟到轮询错误），3/3 通过。
+
+### 隔离的真实 OfficeCLI 冒烟
+
+- 使用 [OfficeCLI v1.0.166 官方发布记录](https://github.com/iOfficeAI/OfficeCLI/releases/tag/v1.0.166) 的 Windows x64 资产。普通下载链接超时，改用官方发布 API 分段获取，核对 33,604,581 字节、PE 架构及官方 SHA-256 `bb070c12e3b232d478232f1e701b897ceb9ef4bef1a2a606a79fcf58de0a8dbf`。`OFFICECLI_BIN` 指向项目 `.scratch/phase4-166/officecli.exe`，`--version` 返回 `1.0.166`。未切换用户运行时，二进制不进版本库。
+- `npm run smoke:stdio` 通过。`DSH_OFFICECLI_TEST_BIN` 为本地构建的 `lib/src/bin/officecli-plugin.js`，不是另装的消费包。10 个工具，两页 HTML 预览，默认拒绝替换，原件哈希未变；退出码 0，stderr 为空。
+- `npm run smoke:office` 初次在复杂 DOCX 的 HTML 截图达到 60 秒超时。缩短 `OFFICECLI_SMOKE_TMP` 至项目 `.scratch`，显式设置 `OFFICECLI_NO_AUTO_INSTALL=1`，保留原超时和全部断言后通过。两次均通过不存在的 `OFFICECLI_PYTHON` 禁用 Word COM，未找到 LibreOffice。未单独确定首次超时原因，不能据此认定截图超时已解决。
+- 复测 DOCX 24 条公式（21 无损、3 有损），验证有损覆盖拒绝、LaTeX/OMML 编辑回读、检查点、HTML 预览（794×1123，缓存 2 文件）；PPTX 两页、XLSX 六个单元格，均完成编辑、交付与回读。三种格式校验均为 0 错误，原件哈希不变，工作目录清理通过。未复验其他版本、真实回收站、桌面 Word 或非 Windows 环境。

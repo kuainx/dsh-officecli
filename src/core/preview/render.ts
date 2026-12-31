@@ -1,29 +1,27 @@
 /**
  * 预览调度器（设计稿 §7.1–§7.3 / T18）：
- * - 先 flush 并复制一致快照，再按文档哈希 + 后端版本构造二级缓存键（PDF 一级、PNG/grid/range 二级）。
- * - 仅原子发布校验通过的完整产物；读取缓存时核对存在性、元数据与文件内容身份。
+ * - 先 flush 并复制一致快照，再经 cache.ts 按文档哈希 + 后端版本读写二级缓存。
  * - 自动模式按候选顺序降级并记录 degradedFrom/reason；显式后端失败不降级。
- * - Word COM 运行失败触发 10 分钟进程内熔断（600000ms 边界），probe(true) 可重置。
+ * - 后端探测与 Word 熔断在 probe.ts；本模块只做调度、降级与结果组装。
  */
-import { spawn as nodeSpawn } from 'node:child_process';
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import type { spawn as nodeSpawn } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { abortError, fail, isAbortError } from '../errors.js';
-import { sha256Bytes, sha256File } from '../hash.js';
+import { sha256File } from '../hash.js';
 import { normalizeFormat } from '../paths.js';
 import type { PreviewMode, Req } from '../requests.js';
 import type { Task } from '../tasks.js';
 import {
-  assertPngFile,
-  htmlShot,
-  MAX_PNG_BYTES,
-  parsePngHeader,
-  publishFile,
-  writeFileAtomic,
-} from './html.js';
+  artifactPaths,
+  publishArtifact,
+  readCachedArtifact,
+  shared,
+  withStageDir,
+  type CacheExpectation,
+} from './cache.js';
+import { assertPngFile, htmlShot } from './html.js';
 import {
-  findPreviewTool,
   grid,
   librePdf,
   pageCount,
@@ -32,6 +30,16 @@ import {
   type PreviewToolPaths,
   type RenderDeps,
 } from './pdf.js';
+import {
+  FIDELITY,
+  WORD_CIRCUIT_REASON,
+  probe,
+  tripWordCircuit,
+  wordCircuitRemaining,
+  type BackendStatus,
+  type Fidelity,
+  type ProbeDeps,
+} from './probe.js';
 import {
   assertPagesWithin,
   candidates,
@@ -42,143 +50,10 @@ import {
 } from './request.js';
 import { hasWordCleanupRisk, WORD_CLEANUP_HINT, wordPdf } from './word.js';
 
-export type Fidelity = 'native' | 'libreoffice' | 'approximate-html';
-export type ProbeToolName = 'python' | 'soffice' | 'pdfinfo' | 'pdftoppm' | 'officecli';
+export { probe, WORD_COOLDOWN_MS } from './probe.js';
+export type { BackendStatus, Fidelity, ProbeDeps, ProbeHtmlCheck, ProbeToolName } from './probe.js';
 
-export const WORD_COOLDOWN_MS = 600_000;
 const HTML_TOTAL_PAGES_REASON = 'HTML 后端仅逐页截图，无法获知文档物理总页数（totalPages 为 null）';
-
-const FIDELITY: Readonly<Record<Renderer, Fidelity>> = {
-  'word-com': 'native',
-  libreoffice: 'libreoffice',
-  html: 'approximate-html',
-};
-
-export interface BackendStatus {
-  backend: Renderer;
-  available: boolean;
-  fidelity: Fidelity;
-  detail: string;
-  reason?: string;
-  cooldownRemainingMs?: number;
-}
-
-export interface PreviewImage {
-  kind: 'page' | 'grid' | 'range';
-  path: string;
-  page?: number;
-  pages?: number[];
-  range?: string;
-  width: number;
-  height: number;
-}
-
-export interface PreviewResult {
-  backend: Renderer;
-  fidelity: Fidelity;
-  totalPages: number | null;
-  totalPagesReason?: string;
-  renderedPages: number[];
-  dpi: number | null;
-  mode: PreviewMode;
-  range?: string;
-  images: PreviewImage[];
-  degradedFrom?: Renderer;
-  reason?: string;
-}
-
-export interface ProbeHtmlCheck {
-  ok: boolean;
-  version?: string;
-  detail?: string;
-  reason?: string;
-}
-
-export interface ProbeDeps {
-  env?: NodeJS.ProcessEnv;
-  spawn?: typeof nodeSpawn;
-  now?: () => number;
-  platform?: NodeJS.Platform;
-  timeoutMs?: number;
-  pythonPath?: string;
-  toolPath?: PreviewToolPaths;
-  officeCliPath?: string;
-  locateOfficeCli?: () => string | null | Promise<string | null>;
-  locateTool?: (name: ProbeToolName) => string | null | Promise<string | null>;
-  probeHtml?: (binary: string | null) => ProbeHtmlCheck | Promise<ProbeHtmlCheck>;
-}
-
-export interface PreviewDeps {
-  env?: NodeJS.ProcessEnv;
-  spawn?: typeof nodeSpawn;
-  now?: () => number;
-  platform?: NodeJS.Platform;
-  timeoutMs?: number;
-  pythonPath?: string;
-  scriptPath?: string;
-  toolPath?: PreviewToolPaths;
-  officeCliPath?: string;
-  versions?: Partial<Record<Renderer, string>>;
-  cacheDir?: string;
-  wordTimeoutMs?: number;
-  processTimeoutMs?: number;
-  signal?: AbortSignal;
-  locateTool?: ProbeDeps['locateTool'];
-  probeHtml?: ProbeDeps['probeHtml'];
-}
-
-// ------------------------------ 熔断状态 ------------------------------
-
-let wordCircuitUntilMs = 0;
-const WORD_CIRCUIT_REASON = '最近一次 Word 预览运行失败，已进入冷却';
-
-function wordCircuitRemaining(nowMs: number): number {
-  if (wordCircuitUntilMs === 0) return 0;
-  if (wordCircuitUntilMs > nowMs) return wordCircuitUntilMs - nowMs;
-  wordCircuitUntilMs = 0;
-  return 0;
-}
-
-function tripWordCircuit(nowMs: number): void {
-  wordCircuitUntilMs = nowMs + WORD_COOLDOWN_MS;
-}
-
-// ------------------------------ 探测 ------------------------------
-
-const PY_PROBE_SCRIPT = [
-  'import importlib.util, json, sys',
-  'mods = ("win32com.client", "pythoncom", "win32process", "win32gui", "win32api", "pywintypes")',
-  'missing = []',
-  'for m in mods:',
-  '    try:',
-  '        if importlib.util.find_spec(m) is None:',
-  '            missing.append(m)',
-  '    except Exception:',
-  '        missing.append(m)',
-  'word = False',
-  'try:',
-  '    import winreg',
-  '    k = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\\CLSID")',
-  '    winreg.CloseKey(k)',
-  '    word = True',
-  'except Exception:',
-  '    pass',
-  'print(json.dumps({"ok": not missing and word, "missing": missing, "word": word, "version": ".".join(map(str, sys.version_info[:3]))}))',
-].join('\n');
-
-interface BaseStatus {
-  available: boolean;
-  detail: string;
-  reason?: string;
-}
-
-interface RunResult {
-  code: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  error?: NodeJS.ErrnoException;
-}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -210,348 +85,47 @@ function cancellationError(err: unknown): Error {
   return abortError('预览渲染已取消');
 }
 
-function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, max)}…`;
+export interface PreviewImage {
+  kind: 'page' | 'grid' | 'range';
+  path: string;
+  page?: number;
+  pages?: number[];
+  range?: string;
+  width: number;
+  height: number;
 }
 
-function runTool(
-  command: string,
-  args: string[],
-  deps: { spawn?: typeof nodeSpawn; env?: NodeJS.ProcessEnv; timeoutMs?: number },
-): Promise<RunResult> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let child: ChildProcess | undefined;
-    let stdout = '';
-    let stderr = '';
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (res: RunResult) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(res);
-    };
-    const timeoutMs = deps.timeoutMs ?? 8_000;
-    timer = setTimeout(() => {
-      try {
-        child?.kill();
-      } catch {
-        // ignore
-      }
-      finish({
-        code: null,
-        signal: null,
-        stdout,
-        stderr,
-        error: Object.assign(new Error(`命令超时（${timeoutMs}ms）`), { code: 'ETIMEDOUT' }),
-      });
-    }, timeoutMs);
-    const options: SpawnOptions = {
-      shell: false,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: deps.env ?? process.env,
-    };
-    try {
-      const spawnImpl = deps.spawn ?? nodeSpawn;
-      child = spawnImpl(command, args, options);
-    } catch (err) {
-      finish({
-        code: null,
-        signal: null,
-        stdout: '',
-        stderr: '',
-        error: err as NodeJS.ErrnoException,
-      });
-      return;
-    }
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdout += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
-      if (stdout.length > 256 * 1024) {
-        try {
-          child?.kill();
-        } catch {
-          // ignore
-        }
-      }
-    });
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      stderr += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
-      if (stderr.length > 256 * 1024) {
-        try {
-          child?.kill();
-        } catch {
-          // ignore
-        }
-      }
-    });
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finish({ code: null, signal: null, stdout, stderr, error: err });
-    });
-    child.on('close', (code, signal) => {
-      finish({ code, signal, stdout, stderr });
-    });
-  });
+export interface PreviewResult {
+  backend: Renderer;
+  fidelity: Fidelity;
+  totalPages: number | null;
+  totalPagesReason?: string;
+  renderedPages: number[];
+  dpi: number | null;
+  mode: PreviewMode;
+  range?: string;
+  images: PreviewImage[];
+  degradedFrom?: Renderer;
+  reason?: string;
 }
 
-async function locateProbeTool(name: ProbeToolName, deps: ProbeDeps): Promise<string | null> {
-  if (name === 'officecli' && deps.locateOfficeCli) {
-    const located = await deps.locateOfficeCli();
-    return typeof located === 'string' && located.trim() !== '' ? located : null;
-  }
-  if (deps.locateTool) {
-    const located = await deps.locateTool(name);
-    return typeof located === 'string' && located.trim() !== '' ? located : null;
-  }
-  const env = deps.env ?? process.env;
-  if (name === 'python') {
-    if (typeof deps.pythonPath === 'string' && deps.pythonPath.trim() !== '')
-      return deps.pythonPath;
-    return findPreviewTool('python', env);
-  }
-  if (name === 'officecli') {
-    if (typeof deps.officeCliPath === 'string' && deps.officeCliPath.trim() !== '') {
-      return deps.officeCliPath;
-    }
-    return findPreviewTool('officecli', env);
-  }
-  const explicit = deps.toolPath?.[name];
-  if (typeof explicit === 'string' && explicit.trim() !== '') return explicit;
-  return findPreviewTool(name, env);
-}
-
-async function probeWordBase(deps: ProbeDeps): Promise<BaseStatus> {
-  const platform = deps.platform ?? process.platform;
-  if (platform !== 'win32') {
-    return {
-      available: false,
-      detail: '不可用（仅支持 Windows）',
-      reason: 'Word COM 预览仅支持 Windows',
-    };
-  }
-  let pythonPath: string | null;
-  try {
-    pythonPath = await locateProbeTool('python', deps);
-  } catch (err) {
-    const reason = `无法定位 python：${errorMessage(err)}`;
-    return { available: false, detail: '不可用（无法定位 python）', reason };
-  }
-  if (!pythonPath) {
-    return {
-      available: false,
-      detail: '不可用（缺少 python）',
-      reason: '未找到 python 可执行文件（需要 Python 3 + pywin32）',
-    };
-  }
-  const res = await runTool(pythonPath, ['-c', PY_PROBE_SCRIPT], {
-    spawn: deps.spawn,
-    env: deps.env,
-    timeoutMs: deps.timeoutMs,
-  });
-  if (res.error) {
-    return {
-      available: false,
-      detail: '不可用（python 无法运行）',
-      reason: `Python 兼容性探测无法启动：${res.error.message}`,
-    };
-  }
-  if (res.code !== 0) {
-    const detail = truncate((res.stderr || res.stdout).trim(), 200);
-    return {
-      available: false,
-      detail: '不可用（python 探测失败）',
-      reason: `Python 兼容性探测失败（退出码 ${res.code ?? 'null'}）${detail ? `：${detail}` : ''}`,
-    };
-  }
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    const line = res.stdout
-      .trim()
-      .split(/\r?\n/)
-      .filter((entry) => entry.trim() !== '')
-      .pop();
-    if (line) parsed = JSON.parse(line) as Record<string, unknown>;
-  } catch {
-    parsed = null;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {
-      available: false,
-      detail: '不可用（python 探测输出无效）',
-      reason: 'Python 兼容性探测输出无法解析为 JSON',
-    };
-  }
-  const version = typeof parsed.version === 'string' ? parsed.version : '';
-  const missing = Array.isArray(parsed.missing)
-    ? parsed.missing.filter((entry): entry is string => typeof entry === 'string')
-    : [];
-  if (missing.length > 0) {
-    return {
-      available: false,
-      detail: `缺少 pywin32：${missing.join(', ')}`,
-      reason: `缺少 pywin32 组件：${missing.join(', ')}`,
-    };
-  }
-  if (parsed.word !== true) {
-    return {
-      available: false,
-      detail: '未检测到 Word COM 注册',
-      reason: '未检测到 Word COM 注册（Word.Application）',
-    };
-  }
-  const missingTools: string[] = [];
-  for (const tool of ['pdftoppm', 'pdfinfo'] as const) {
-    let found: string | null = null;
-    try {
-      found = await locateProbeTool(tool, deps);
-    } catch {
-      found = null;
-    }
-    if (!found) missingTools.push(tool);
-  }
-  if (missingTools.length > 0) {
-    return {
-      available: false,
-      detail: `缺少 Poppler：${missingTools.join(' / ')}`,
-      reason: `缺少 Poppler 工具：${missingTools.join('、')}（Word 导出后需要 pdfinfo 与 pdftoppm）`,
-    };
-  }
-  return {
-    available: true,
-    detail: `可用（Word + Python ${version || '3'} + pywin32 + pdftoppm）`,
-  };
-}
-
-async function probeLibreBase(deps: ProbeDeps): Promise<BaseStatus> {
-  const missing: string[] = [];
-  for (const tool of ['soffice', 'pdftoppm', 'pdfinfo'] as const) {
-    let found: string | null = null;
-    try {
-      found = await locateProbeTool(tool, deps);
-    } catch {
-      found = null;
-    }
-    if (!found) missing.push(tool);
-  }
-  if (missing.length > 0) {
-    const detail =
-      missing.length === 1 && missing[0] === 'soffice'
-        ? '未检测到 soffice'
-        : `缺少 ${missing.join(' / ')}`;
-    return {
-      available: false,
-      detail,
-      reason: `缺少 ${missing.join('、')}（LibreOffice 预览需要 soffice 与 Poppler）`,
-    };
-  }
-  return { available: true, detail: '可用（soffice + pdftoppm）' };
-}
-
-async function probeHtmlBase(deps: ProbeDeps): Promise<BaseStatus> {
-  let binary: string | null = null;
-  try {
-    binary = await locateProbeTool('officecli', deps);
-  } catch {
-    binary = null;
-  }
-  if (deps.probeHtml) {
-    try {
-      const check = await deps.probeHtml(binary);
-      if (check && check.ok) {
-        return {
-          available: true,
-          detail:
-            check.detail ??
-            `可用（${check.version ? `officecli ${check.version}` : 'officecli 截图'}，显式 --render html）`,
-        };
-      }
-      const reason = check?.reason ?? 'HTML 截图自检失败';
-      return { available: false, detail: `不可用（${reason}）`, reason };
-    } catch (err) {
-      const reason = `HTML 截图自检异常：${errorMessage(err)}`;
-      return { available: false, detail: `不可用（${reason}）`, reason };
-    }
-  }
-  if (!binary) {
-    return {
-      available: false,
-      detail: '不可用（缺少 officecli）',
-      reason: '未找到 officecli 可执行文件，无法执行 HTML 截图',
-    };
-  }
-  const res = await runTool(binary, ['--version'], {
-    spawn: deps.spawn,
-    env: deps.env,
-    timeoutMs: deps.timeoutMs,
-  });
-  if (res.error) {
-    return {
-      available: false,
-      detail: '不可用（officecli 无法执行）',
-      reason: `officecli 自检失败：${res.error.message}`,
-    };
-  }
-  const text =
-    (res.stdout || '')
-      .trim()
-      .split(/\r?\n/)
-      .filter((entry) => entry.trim() !== '')[0] ?? '';
-  if (res.code !== 0) {
-    return {
-      available: false,
-      detail: '不可用（officecli 自检失败）',
-      reason: `officecli 自检失败（退出码 ${res.code ?? 'null'}）：${truncate((res.stderr || text).trim(), 200)}`,
-    };
-  }
-  return {
-    available: true,
-    detail: `可用（${text || 'officecli'}，显式 --render html）`,
-  };
-}
-
-function baseToStatus(base: BaseStatus, backend: Renderer): BackendStatus {
-  const status: BackendStatus = {
-    backend,
-    available: base.available,
-    fidelity: FIDELITY[backend],
-    detail: base.detail,
-  };
-  if (base.reason !== undefined) status.reason = base.reason;
-  return status;
-}
-
-export async function probe(reset = false, deps: ProbeDeps = {}): Promise<BackendStatus[]> {
-  const clock = deps.now ?? Date.now;
-  if (reset === true) {
-    wordCircuitUntilMs = 0;
-  }
-  const remaining = wordCircuitRemaining(clock());
-  const safe = async (fn: () => Promise<BaseStatus>): Promise<BaseStatus> => {
-    try {
-      return await fn();
-    } catch (err) {
-      const reason = `探测异常：${errorMessage(err)}`;
-      return { available: false, detail: `不可用（${reason}）`, reason };
-    }
-  };
-  const [wordBase, libreBase, htmlBase] = await Promise.all([
-    safe(() => probeWordBase(deps)),
-    safe(() => probeLibreBase(deps)),
-    safe(() => probeHtmlBase(deps)),
-  ]);
-  let word = baseToStatus(wordBase, 'word-com');
-  if (remaining > 0) {
-    word = {
-      backend: 'word-com',
-      available: false,
-      fidelity: 'native',
-      detail: wordBase.available ? `${wordBase.detail}；当前熔断冷却中` : wordBase.detail,
-      reason: `word-com 熔断冷却中（剩余 ${remaining}ms）：${WORD_CIRCUIT_REASON}`,
-      cooldownRemainingMs: remaining,
-    };
-  }
-  return [word, baseToStatus(libreBase, 'libreoffice'), baseToStatus(htmlBase, 'html')];
+export interface PreviewDeps {
+  env?: NodeJS.ProcessEnv;
+  spawn?: typeof nodeSpawn;
+  now?: () => number;
+  platform?: NodeJS.Platform;
+  timeoutMs?: number;
+  pythonPath?: string;
+  scriptPath?: string;
+  toolPath?: PreviewToolPaths;
+  officeCliPath?: string;
+  versions?: Partial<Record<Renderer, string>>;
+  cacheDir?: string;
+  wordTimeoutMs?: number;
+  processTimeoutMs?: number;
+  signal?: AbortSignal;
+  locateTool?: ProbeDeps['locateTool'];
+  probeHtml?: ProbeDeps['probeHtml'];
 }
 
 function probeDepsFromPreview(t: Task, deps: PreviewDeps): ProbeDeps {
@@ -577,177 +151,10 @@ function availableBackends(statuses: BackendStatus[]): Renderer[] {
   return statuses.filter((item) => item.available).map((item) => item.backend);
 }
 
-// ------------------------------ 缓存 ------------------------------
-
-interface CacheMeta {
-  kind: 'pdf' | 'page' | 'grid' | 'range';
-  material: string;
-  draftHash: string;
-  format: string;
-  backend: Renderer;
-  version: string;
-  dpi: number | null;
-  pages: number[];
-  range: string | null;
-  filename: string;
-  bytes: number;
-  sha256: string;
-  totalPages: number | null;
-  width: number | null;
-  height: number | null;
-}
-
-type CacheExpectation = Pick<
-  CacheMeta,
-  'kind' | 'material' | 'draftHash' | 'format' | 'backend' | 'version' | 'dpi' | 'pages' | 'range'
->;
-
-interface ArtifactPaths {
-  finalPath: string;
-  metaPath: string;
-}
-
 interface ArtifactSize {
   path: string;
   width: number;
   height: number;
-}
-
-interface StageExtra {
-  totalPages: number | null;
-  width: number | null;
-  height: number | null;
-}
-
-const inflight = new Map<string, Promise<unknown>>();
-
-function shared<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const existing = inflight.get(key);
-  if (existing) return existing as Promise<T>;
-  const holder: { promise?: Promise<T> } = {};
-  const promise = fn().finally(() => {
-    if (inflight.get(key) === holder.promise) inflight.delete(key);
-  });
-  holder.promise = promise;
-  inflight.set(key, promise);
-  return promise;
-}
-
-function artifactPaths(
-  cacheDir: string,
-  kind: CacheMeta['kind'],
-  material: string,
-  ext: 'pdf' | 'png',
-): ArtifactPaths {
-  const key = sha256Bytes(material).slice(0, 32);
-  const base = `${kind}-${key}`;
-  return {
-    finalPath: path.join(cacheDir, `${base}.${ext}`),
-    metaPath: path.join(cacheDir, `${base}.json`),
-  };
-}
-
-async function readCachedArtifact(
-  paths: ArtifactPaths,
-  expected: CacheExpectation,
-  ext: 'pdf' | 'png',
-): Promise<CacheMeta | null> {
-  try {
-    const metaInfo = await lstat(paths.metaPath);
-    if (metaInfo.isSymbolicLink() || !metaInfo.isFile()) return null;
-    if (metaInfo.size <= 0 || metaInfo.size > 1024 * 1024) return null;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(paths.metaPath, 'utf8'));
-    } catch {
-      return null;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const meta = parsed as Partial<CacheMeta>;
-    if (
-      meta.kind !== expected.kind ||
-      meta.material !== expected.material ||
-      meta.draftHash !== expected.draftHash ||
-      meta.format !== expected.format ||
-      meta.backend !== expected.backend ||
-      meta.version !== expected.version ||
-      meta.dpi !== expected.dpi ||
-      meta.range !== expected.range
-    ) {
-      return null;
-    }
-    if (!Array.isArray(meta.pages) || meta.pages.length !== expected.pages.length) return null;
-    for (let i = 0; i < expected.pages.length; i += 1) {
-      if (meta.pages[i] !== expected.pages[i]) return null;
-    }
-    if (meta.filename !== path.basename(paths.finalPath)) return null;
-    if (typeof meta.bytes !== 'number' || !Number.isSafeInteger(meta.bytes) || meta.bytes <= 0) {
-      return null;
-    }
-    if (typeof meta.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sha256)) return null;
-    const artifactInfo = await lstat(paths.finalPath);
-    if (artifactInfo.isSymbolicLink() || !artifactInfo.isFile()) return null;
-    if (artifactInfo.size !== meta.bytes) return null;
-    if (ext === 'png' && artifactInfo.size > MAX_PNG_BYTES) return null;
-    const buf = await readFile(paths.finalPath);
-    if (buf.length !== meta.bytes) return null;
-    if (ext === 'png') {
-      if (
-        typeof meta.width !== 'number' ||
-        typeof meta.height !== 'number' ||
-        !Number.isSafeInteger(meta.width) ||
-        !Number.isSafeInteger(meta.height)
-      ) {
-        return null;
-      }
-      // parsePngHeader 对同一缓冲区只计算一次摘要并与元数据比对，不再先整包哈希。
-      const header = parsePngHeader(buf, '缓存 PNG', meta.sha256);
-      if (header.width !== meta.width || header.height !== meta.height) return null;
-    } else {
-      if (sha256Bytes(buf) !== meta.sha256) return null;
-      if (buf.toString('latin1', 0, 5) !== '%PDF-') return null;
-      if (
-        typeof meta.totalPages !== 'number' ||
-        !Number.isSafeInteger(meta.totalPages) ||
-        meta.totalPages < 1
-      ) {
-        return null;
-      }
-    }
-    return meta as CacheMeta;
-  } catch {
-    return null;
-  }
-}
-
-async function publishArtifact(
-  stagedFile: string,
-  paths: ArtifactPaths,
-  expected: CacheExpectation,
-  extra: StageExtra,
-): Promise<CacheMeta> {
-  const buf = await readFile(stagedFile);
-  if (buf.length === 0) throw fail('preview-render-failed', '渲染产物为空，拒绝发布缓存');
-  const sha256 = sha256Bytes(buf);
-  const meta: CacheMeta = {
-    ...expected,
-    ...extra,
-    filename: path.basename(paths.finalPath),
-    bytes: buf.length,
-    sha256,
-  };
-  await publishFile(stagedFile, paths.finalPath);
-  await writeFileAtomic(paths.metaPath, JSON.stringify(meta));
-  return meta;
-}
-
-async function withStageDir<T>(cacheDir: string, fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(path.join(cacheDir, '.stage-'));
-  try {
-    return await fn(dir);
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
 }
 
 function makeRenderDeps(deps: PreviewDeps): RenderDeps {

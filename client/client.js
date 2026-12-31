@@ -165,6 +165,17 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /** 发送卡片动作请求并归一为卡片结果；主操作与下载控制共用同一协议。 */
+    async function postAction(action, extra = {}) {
+      const response = await fetch(ACTION_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, ...extra }),
+      });
+      const body = await response.json().catch(() => null);
+      return resultFromBody(body, response);
+    }
+
     /** 字节数转可读大小（1024 进制），用于下载进度与速度展示。 */
     function formatSize(bytes) {
       if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -256,15 +267,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Card() {
+    /**
+     * 卡片请求与轮询状态：状态快照、最新请求优先、安装期轮询，以及主操作/下载控制两条独立忙锁。
+     * 只负责取数与请求生命周期；业务文案由宿主返回，卡片只消费派生后的状态与派发函数。
+     */
+    function useCardRequests() {
       const [snapshot, setSnapshot] = React.useState({ data: null, error: null });
-      const snap = snapshot.data;
       const loadId = React.useRef(0);
       const [busy, setBusy] = React.useState('');
       const [controlBusy, setControlBusy] = React.useState('');
       const [actionResult, setResult] = React.useState(null);
-      const result = snapshot.error ?? actionResult;
-      const [target, setTarget] = React.useState('');
       const inFlightRef = React.useRef(false);
       const controlInFlightRef = React.useRef(false);
 
@@ -305,23 +317,13 @@ window.__ModuleLoader__.load({
         void load();
       }, [load]);
 
+      const snap = snapshot.data;
       const status = snap !== null && isRecord(snap.status) ? snap.status : null;
-      const settings = status !== null && isRecord(status.settings) ? status.settings : null;
-      const backends = snap !== null && Array.isArray(snap.backends) ? snap.backends : [];
-      const installed = status !== null && Array.isArray(status.installed) ? status.installed : [];
-      const versions = installed
-        .map((item) => (isRecord(item) && typeof item.version === 'string' ? item.version : ''))
-        .filter((version) => version !== '');
-      const picked = versions.includes(target) ? target : versions.length > 0 ? versions[0] : '';
       const progress =
         status !== null && isRecord(status.progress) && status.progress.active === true
           ? status.progress
           : null;
       const installing = progress !== null;
-      const paused = progress !== null && progress.paused === true;
-      const pausable = progress !== null && progress.pausable === true;
-      const busyNow = busy !== '';
-      const disabled = snap === null || busyNow || installing;
 
       // 安装期间才轮询：装完 installing 变 false，effect 清理定时器后自然停下。
       // 卡片刚发起安装/更新时忙锁已置位但安装动作尚未返回，同样需要轮询才能在
@@ -341,13 +343,7 @@ window.__ModuleLoader__.load({
         setBusy(busyKey || action);
         setResult(null);
         try {
-          const response = await fetch(ACTION_URL, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ action, ...extra }),
-          });
-          const body = await response.json().catch(() => null);
-          setResult(resultFromBody(body, response));
+          setResult(await postAction(action, extra));
         } catch (error) {
           setResult({ kind: 'error', text: readable(error) });
         }
@@ -366,13 +362,7 @@ window.__ModuleLoader__.load({
         setControlBusy(action);
         setResult(null);
         try {
-          const response = await fetch(ACTION_URL, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ action }),
-          });
-          const body = await response.json().catch(() => null);
-          setResult(resultFromBody(body, response));
+          setResult(await postAction(action));
         } catch (error) {
           setResult({ kind: 'error', text: readable(error) });
         }
@@ -380,6 +370,43 @@ window.__ModuleLoader__.load({
         setControlBusy('');
         await load();
       }
+
+      return {
+        snap,
+        status,
+        busy,
+        controlBusy,
+        result: snapshot.error ?? actionResult,
+        progress,
+        installing,
+        run,
+        runInstallControl,
+      };
+    }
+
+    function Card() {
+      const {
+        snap,
+        status,
+        busy,
+        controlBusy,
+        result,
+        progress,
+        installing,
+        run,
+        runInstallControl,
+      } = useCardRequests();
+      const [target, setTarget] = React.useState('');
+      const settings = status !== null && isRecord(status.settings) ? status.settings : null;
+      const backends = snap !== null && Array.isArray(snap.backends) ? snap.backends : [];
+      const installed = status !== null && Array.isArray(status.installed) ? status.installed : [];
+      const versions = installed
+        .map((item) => (isRecord(item) && typeof item.version === 'string' ? item.version : ''))
+        .filter((version) => version !== '');
+      const picked = versions.includes(target) ? target : versions.length > 0 ? versions[0] : '';
+      const paused = progress !== null && progress.paused === true;
+      const pausable = progress !== null && progress.pausable === true;
+      const disabled = snap === null || busy !== '' || installing;
 
       function runSettings(patch) {
         void run('settings', { patch }, 'settings');
