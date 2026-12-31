@@ -14,6 +14,7 @@ import { dshHome, getService, plainConfig } from '@hyzyn/dsh-kit';
 import type { PreviewToolPaths } from './core/preview/pdf.js';
 import type { PreviewDeps, ProbeDeps } from './core/preview/render.js';
 import { fail } from './core/errors.js';
+import { readTaskLedger } from './core/ledger.js';
 import { recoverCommits } from './core/replace.js';
 import { createRuntime, type Runtime } from './core/runtime.js';
 import { assertRealPath, isWithinRoot, sha256File } from './core/paths.js';
@@ -444,6 +445,14 @@ export function apply(
       await assertRealPath(task.workFile, '工作目录草稿');
     } catch (error) {
       return { kind: 'deny', reason: error instanceof Error ? error.message : String(error) };
+    }
+    try {
+      await readTaskLedger(task);
+    } catch (error) {
+      return {
+        kind: 'deny',
+        reason: `无法核验任务台账，已拒绝替换：${error instanceof Error ? error.message : String(error)}`,
+      };
     }
     let sourceHash: string;
     let candidateHash: string;

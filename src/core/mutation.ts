@@ -12,6 +12,9 @@ import type { Task } from './tasks.js';
 
 export const WRITE_LOCK_NAME = 'write-lock.json';
 
+/** 进程内写锁定：回滚失败先锁任务，避免磁盘标记写入失败时后续写覆盖唯一 last-good。 */
+const LOCKED_TASKS = new WeakSet<Task>();
+
 function warningMessages(result: CliResult): string[] {
   const out: string[] = [];
   const data = result.data;
@@ -55,48 +58,101 @@ export function lastGoodPath(t: Task): string {
   return path.join(t.internal, `last-good${path.extname(t.workFile)}`);
 }
 
-async function fileExists(file: string): Promise<boolean> {
-  try {
-    await stat(file);
-    return true;
-  } catch {
-    return false;
-  }
+/** 进程内回滚失败写锁；在磁盘标记缺失（落盘失败）时依然有效，不访问文件系统。 */
+export function hasInMemoryWriteLock(t: Task): boolean {
+  return LOCKED_TASKS.has(t);
 }
 
 async function assertNotWriteLocked(t: Task): Promise<void> {
   const marker = path.join(t.internal, WRITE_LOCK_NAME);
-  if (await fileExists(marker)) {
-    let backup = lastGoodPath(t);
-    let detail = '';
+  let locked = LOCKED_TASKS.has(t);
+  if (!locked) {
     try {
-      const info = JSON.parse(await readFile(marker, 'utf8')) as {
-        backupPath?: string;
-        reason?: string;
-      };
-      if (info.backupPath) backup = info.backupPath;
-      detail = info.reason ? `：${info.reason}` : '';
-    } catch {
-      // 标记损坏仍视为锁定。
+      await stat(marker);
+      locked = true;
+    } catch (err) {
+      // 仅 ENOENT 表示尚未锁定；其余错误无法确认未锁，拒绝写且不掩盖错误。
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
-    throw fail(
-      'write-locked',
-      `上次回滚失败，已锁定后续写以保护备份${detail}；请人工恢复：${backup}`,
-    );
   }
+  if (!locked) return;
+  let backup = lastGoodPath(t);
+  let detail = '';
+  try {
+    const info = JSON.parse(await readFile(marker, 'utf8')) as {
+      backupPath?: string;
+      reason?: string;
+    };
+    if (info.backupPath) backup = info.backupPath;
+    detail = info.reason ? `：${info.reason}` : '';
+  } catch {
+    // 标记损坏或缺失仍视为锁定。
+  }
+  throw fail(
+    'write-locked',
+    `上次回滚失败，已锁定后续写以保护备份${detail}；请人工恢复：${backup}`,
+  );
 }
 
-/** 以临时文件 + rename 原子恢复草稿内容；用于事务回滚与检查点恢复。 */
-export async function restoreFromFile(t: Task, srcFile: string): Promise<string> {
-  const tmp = `${t.workFile}.restore.${process.pid}.${Math.random().toString(16).slice(2)}`;
-  await copyFile(srcFile, tmp, fsConstants.COPYFILE_EXCL);
+/** 复制到临时文件并核对期望哈希后原子改名；任何失败清理本次临时文件，不触碰目标既有内容。 */
+async function copyAndVerify(
+  srcFile: string,
+  destFile: string,
+  expectedSha: string,
+  tmpTag: string,
+  mismatch: () => Error,
+  beforeRename?: () => Promise<void>,
+): Promise<string> {
+  const tmp = `${destFile}.${tmpTag}.${process.pid}.${Math.random().toString(16).slice(2)}`;
   try {
-    await rename(tmp, t.workFile);
+    await copyFile(srcFile, tmp, fsConstants.COPYFILE_EXCL);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      await rm(tmp, { force: true }).catch(() => undefined);
+    }
+    throw err;
+  }
+  try {
+    const sha = await sha256File(tmp);
+    if (sha !== expectedSha) throw mismatch();
+    await beforeRename?.();
+    await rename(tmp, destFile);
+    return sha;
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw err;
   }
-  const sha = await sha256File(t.workFile);
+}
+
+/**
+ * 以临时文件 + rename 原子恢复草稿内容；用于事务回滚与检查点恢复。
+ * 先在临时文件上核对期望哈希，匹配后才 rename 覆盖草稿；传入 currentSha 时覆盖前再复核当前草稿未被外部修改。
+ * 任何失败都清理本次临时文件并保留原草稿。
+ */
+export async function restoreFromFile(
+  t: Task,
+  srcFile: string,
+  expectedSha: string,
+  currentSha?: string,
+): Promise<string> {
+  const sha = await copyAndVerify(
+    srcFile,
+    t.workFile,
+    expectedSha,
+    'restore',
+    () => fail('restore-hash-mismatch', '待恢复文件哈希与预期不一致，已保留原草稿'),
+    currentSha === undefined
+      ? undefined
+      : async () => {
+          const current = await sha256File(t.workFile);
+          if (current !== currentSha) {
+            throw fail(
+              'restore-current-changed',
+              '当前草稿在恢复期间已变化，已中止覆盖以防丢失外部修改',
+            );
+          }
+        },
+  );
   t.draftHash = sha;
   return sha;
 }
@@ -104,12 +160,10 @@ export async function restoreFromFile(t: Task, srcFile: string): Promise<string>
 async function createLastGood(t: Task): Promise<{ path: string; sha256: string }> {
   await mkdir(t.internal, { recursive: true });
   const dest = lastGoodPath(t);
-  const tmp = `${dest}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
   const sha = await sha256File(t.workFile);
-  await copyFile(t.workFile, tmp, fsConstants.COPYFILE_EXCL);
-  await rename(tmp, dest);
-  const check = await sha256File(dest);
-  if (check !== sha) throw fail('backup-failed', '写前快照哈希校验不一致，已中止写入');
+  await copyAndVerify(t.workFile, dest, sha, 'tmp', () =>
+    fail('backup-failed', '写前快照哈希校验不一致，已中止写入'),
+  );
   return { path: dest, sha256: sha };
 }
 
@@ -120,25 +174,32 @@ async function rollbackOrLock(
   cause: unknown,
 ): Promise<never> {
   try {
-    const restored = await restoreFromFile(t, backupPath);
-    if (restored !== backupSha) throw new Error('恢复后哈希仍不匹配');
-    throw cause;
+    await restoreFromFile(t, backupPath, backupSha);
   } catch (err) {
-    if (err === cause) throw cause;
+    // 先写入进程内锁定，再尽力落盘标记；标记写入失败也必须如实报告，不能误称已持久锁定。
+    LOCKED_TASKS.add(t);
     const marker = path.join(t.internal, WRITE_LOCK_NAME);
     const reason = err instanceof Error ? err.message : String(err);
-    await mkdir(t.internal, { recursive: true }).catch(() => undefined);
-    await writeFile(
-      marker,
-      `${JSON.stringify({ backupPath, reason, at: new Date().toISOString() }, null, 2)}\n`,
-      'utf8',
-    ).catch(() => undefined);
+    let markerError: string | undefined;
+    try {
+      await mkdir(t.internal, { recursive: true });
+      await writeFile(
+        marker,
+        `${JSON.stringify({ backupPath, reason, at: new Date().toISOString() }, null, 2)}\n`,
+        'utf8',
+      );
+    } catch (writeErr) {
+      markerError = writeErr instanceof Error ? writeErr.message : String(writeErr);
+    }
     throw fail(
       'rollback-failed',
-      `回滚草稿失败，已锁定后续写并保留备份：${backupPath}（原因：${reason}）`,
+      markerError === undefined
+        ? `回滚草稿失败，已锁定后续写并保留备份：${backupPath}（原因：${reason}）`
+        : `回滚草稿失败，进程内已锁定后续写，但写锁标记写入失败（${markerError}）；请人工恢复并保留备份：${backupPath}（原因：${reason}）`,
       backupPath,
     );
   }
+  throw cause;
 }
 
 function isCliResult(value: unknown): value is CliResult {
@@ -157,52 +218,29 @@ export async function mutate<T>(t: Task, fn: () => Promise<T>): Promise<T> {
   const beforeSet = new Set(beforeWarnings);
   const backup = await createLastGood(t);
 
-  let result: T;
   try {
-    result = await fn();
+    const result = await fn();
+    // 结构化写入结果带 exitCode=2（警告落盘）一律回滚，避免半成品或静默有损。
+    if (isCliResult(result)) {
+      if (result.exitCode === 2) {
+        const detail =
+          result.warnings.map((w) => `${w.code}:${w.message}`).join('; ') || '退出码 2（警告）';
+        throw fail('mutation-warning', `写入产生警告，已回滚草稿：${detail}`);
+      }
+      if (result.exitCode !== 0) {
+        throw fail('mutation-failed', `写入失败（退出码 ${result.exitCode}），已回滚草稿`);
+      }
+    }
+    // 写后校验：新增警告/结构错误一律回滚；既有告警不重复阻止。
+    const afterWarnings = await validateDraft(t);
+    const fresh = afterWarnings.filter((w) => !beforeSet.has(w));
+    if (fresh.length > 0) {
+      throw fail('mutation-warning', `写入后出现新的校验告警，已回滚草稿：${fresh.join('; ')}`);
+    }
+    t.draftHash = await sha256File(t.workFile);
+    return result;
   } catch (err) {
+    // 业务执行或写后任一环节异常都统一回滚/失败锁定；业务 fn 不重放。
     return rollbackOrLock(t, backup.path, backup.sha256, err);
   }
-
-  // 结构化写入结果带 exitCode=2（警告落盘）一律回滚，避免半成品或静默有损。
-  if (isCliResult(result)) {
-    if (result.exitCode === 2) {
-      const detail =
-        result.warnings.map((w) => `${w.code}:${w.message}`).join('; ') || '退出码 2（警告）';
-      return rollbackOrLock(
-        t,
-        backup.path,
-        backup.sha256,
-        fail('mutation-warning', `写入产生警告，已回滚草稿：${detail}`),
-      );
-    }
-    if (result.exitCode !== 0) {
-      return rollbackOrLock(
-        t,
-        backup.path,
-        backup.sha256,
-        fail('mutation-failed', `写入失败（退出码 ${result.exitCode}），已回滚草稿`),
-      );
-    }
-  }
-
-  // 写后校验：新增警告/结构错误一律回滚；既有告警不重复阻止。
-  let afterWarnings: string[];
-  try {
-    afterWarnings = await validateDraft(t);
-  } catch (err) {
-    return rollbackOrLock(t, backup.path, backup.sha256, err);
-  }
-  const fresh = afterWarnings.filter((w) => !beforeSet.has(w));
-  if (fresh.length > 0) {
-    return rollbackOrLock(
-      t,
-      backup.path,
-      backup.sha256,
-      fail('mutation-warning', `写入后出现新的校验告警，已回滚草稿：${fresh.join('; ')}`),
-    );
-  }
-  const sha = await sha256File(t.workFile);
-  t.draftHash = sha;
-  return result;
 }

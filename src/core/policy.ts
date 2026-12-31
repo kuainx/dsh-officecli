@@ -9,10 +9,10 @@
  */
 import { copyFile, mkdir, realpath, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { BatchItem, Json } from './cli.js';
 import { fail } from './errors.js';
+import { sha256Bytes } from './hash.js';
 import type { Context, Task } from './tasks.js';
 import type { GenericDomOperation, Operation, Req } from './requests.js';
 import { normalizeLiteralXpath } from './docx/index.js';
@@ -213,7 +213,7 @@ async function stageMedia(ctx: Context, task: Task, raw: string): Promise<string
     throw fail('tool-denied', `不支持的媒体扩展名：${ext || '(无)'}`);
   }
   const data = await import('node:fs/promises').then((m) => m.readFile(real));
-  const hash = createHash('sha256').update(data).digest('hex').slice(0, 16);
+  const hash = sha256Bytes(data).slice(0, 16);
   const stagedDir = path.join(task.internal, 'media');
   await mkdir(stagedDir, { recursive: true });
   const staged = path.join(stagedDir, `${hash}${ext}`);

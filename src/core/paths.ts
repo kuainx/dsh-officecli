@@ -1,9 +1,8 @@
 /** 文档路径身份校验（设计稿 §5.1）：绝对路径、常规文件、支持格式、realpath 一致与内容哈希。 */
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
+import { sha256File as hashFile } from './hash.js';
 
 export type DocFormat = 'docx' | 'xlsx' | 'pptx';
 
@@ -64,10 +63,9 @@ export async function assertTaskPaths(workspace: string, workFile: string): Prom
   await assertRealPath(workFile, '工作目录草稿');
 }
 
-export async function sha256File(file: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
-  return hash.digest('hex');
+/** 兼容旧单参数签名：可作为回调直接传入，避免第二个参数被误当作取消信号。 */
+export function sha256File(file: string): Promise<string> {
+  return hashFile(file);
 }
 
 /** 校验查询参数并规范为绝对路径；供调用方在读取源内容前授权。 */

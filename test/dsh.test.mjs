@@ -787,3 +787,103 @@ test('替换预审批：源文件祖先换目录联接时拒绝且不弹审批',
     await cleanup(h);
   }
 });
+
+test('替换预审批：路径授权后、弹审批前核验台账，损坏/身份不符时拒绝且不生成票据', async () => {
+  for (const kind of ['corrupt', 'mismatch', 'missing']) {
+    const h = await setup();
+    try {
+      const task = await openTask(h, h.agent, h.pptx, 'edit');
+      const summary = await h.tasks.getTask('sess-1', task);
+      const ledgerPath = path.join(summary.workspaceDir, '.officecli-task.json');
+      const validLedger = await readFile(ledgerPath, 'utf8');
+      if (kind === 'missing') {
+        await rm(ledgerPath, { force: true });
+      } else if (kind === 'corrupt') {
+        await writeFile(ledgerPath, '{broken-ledger');
+      } else {
+        const ledger = JSON.parse(validLedger);
+        ledger.taskId = `${ledger.taskId}-other`;
+        await writeFile(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+      }
+
+      const callId = `call-ledger-${kind}`;
+      const beforeRequests = h.host.approval.state.requests.length;
+      const denied = await h.host.runTool(
+        h.agent,
+        'officecli_replace',
+        { task, confirm: true },
+        { callId },
+      );
+      assert.equal(denied.isError, true, `${kind} 应拒绝`);
+      assert.equal(denied.denied, true, `${kind} 应由 pre-execute 拒绝`);
+      assert.match(denied.text, /台账/, `${kind} 应说明台账问题`);
+      assert.equal(h.host.approval.state.requests.length, beforeRequests, `${kind} 不得弹出审批`);
+      assert.equal(h.recycleCalls.length, 0, `${kind} 不得回收原件`);
+      assert.equal(await readFile(h.pptx, 'utf8'), 'pptx-source-bytes');
+
+      // 恢复有效台账后，以同一执行身份直接执行工具：失败的预审批不得留下授权票据。
+      await writeFile(ledgerPath, validLedger);
+      const def = h.agent.tools.definitions.get('officecli_replace');
+      await assert.rejects(
+        () =>
+          def.execute(
+            { task, confirm: true },
+            { agent: h.agent, callId, signal: new AbortController().signal },
+          ),
+        (err) => err.code === 'approval-denied' || err.code === 'approval-required',
+        `${kind} 不得生成授权票据`,
+      );
+      assert.equal(h.recycleCalls.length, 0);
+    } finally {
+      await cleanup(h);
+    }
+  }
+
+  // 路径授权期间台账被换坏：授权必须先发生，随后读取台账并拒绝，不能弹审批或留票据。
+  const h = await setup();
+  try {
+    const task = await openTask(h, h.agent, h.pptx, 'edit');
+    const summary = await h.tasks.getTask('sess-1', task);
+    const ledgerPath = path.join(summary.workspaceDir, '.officecli-task.json');
+    const validLedger = await readFile(ledgerPath, 'utf8');
+    const authCalls = [];
+    h.deps.authorize = async (filePath, action) => {
+      authCalls.push({ filePath, action });
+      await writeFile(ledgerPath, '{broken-after-authorize');
+    };
+
+    const callId = 'call-ledger-after-authorize';
+    const beforeRequests = h.host.approval.state.requests.length;
+    const denied = await h.host.runTool(
+      h.agent,
+      'officecli_replace',
+      { task, confirm: true },
+      { callId },
+    );
+    assert.deepEqual(
+      authCalls,
+      [{ filePath: h.pptx, action: 'replace' }],
+      '台账核验必须发生在路径授权之后',
+    );
+    assert.equal(denied.isError, true);
+    assert.equal(denied.denied, true);
+    assert.match(denied.text, /台账/);
+    assert.equal(h.host.approval.state.requests.length, beforeRequests);
+    assert.equal(h.recycleCalls.length, 0);
+    assert.equal(await readFile(h.pptx, 'utf8'), 'pptx-source-bytes');
+
+    await writeFile(ledgerPath, validLedger);
+    const def = h.agent.tools.definitions.get('officecli_replace');
+    await assert.rejects(
+      () =>
+        def.execute(
+          { task, confirm: true },
+          { agent: h.agent, callId, signal: new AbortController().signal },
+        ),
+      (err) => err.code === 'approval-denied' || err.code === 'approval-required',
+    );
+    assert.equal(h.recycleCalls.length, 0);
+  } finally {
+    await cleanup(h);
+  }
+});

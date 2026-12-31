@@ -1,8 +1,10 @@
 /** 编辑任务台账与原子读写：`.officecli-task.json` 是清理/恢复的所有权凭据。 */
-import { createHash } from 'node:crypto';
-import { open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { open, rename, rm, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
+import { sha256Bytes } from './hash.js';
+import { samePath } from './paths.js';
+import type { Task } from './tasks.js';
 
 export const LEDGER_NAME = '.officecli-task.json';
 
@@ -12,6 +14,8 @@ export interface Checkpoint {
   sha256: string;
   size: number;
   note?: string;
+  /** 仅普通检查点记录为 true；原始保护副本与老版本记录不作为结构校验凭据。 */
+  validated?: boolean;
   createdAt?: string;
 }
 
@@ -21,6 +25,24 @@ export interface Delivery {
   sha256: string;
   validationWarnings?: string[];
   createdAt?: string;
+  /** 发布结果状态；旧台账条目没有该字段，读取时按兼容的已记录交付处理。 */
+  status?: 'recorded' | 'written-unrecorded';
+  /** 发布后记录、日志或清理失败的告警；成功且无需提示时省略。 */
+  warnings?: string[];
+  /** 发布后失败时可用于核验或恢复的路径与摘要依据。 */
+  recovery?: DeliveryRecovery;
+  /** 文件已发布且已记账，但事务目录清理失败、仍保留恢复依据。 */
+  cleanupPending?: boolean;
+}
+
+export interface DeliveryRecovery {
+  txId?: string;
+  backupPath?: string;
+  journalPath?: string;
+  txDir?: string;
+  candidatePath?: string;
+  ledgerPath?: string;
+  deliveredPath?: string;
 }
 
 export interface Ledger {
@@ -46,18 +68,28 @@ export interface LedgerRead {
 export async function writeLedgerAtomic(ledger: Ledger): Promise<void> {
   const file = path.join(ledger.workspaceDir, LEDGER_NAME);
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-  await writeFile(tmp, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+  const fh = await open(tmp, 'wx');
   try {
+    await writeLedgerContents(fh, ledger);
     await rename(tmp, file);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw err;
   }
+  // 文件已原子提交；部分平台（如 Windows）不支持目录句柄同步。
+  const dir = await open(ledger.workspaceDir, 'r').catch(() => null);
+  if (dir) {
+    await dir.sync().catch(() => undefined);
+    await dir.close().catch(() => undefined);
+  }
 }
 
 export async function writeLedgerExclusive(ledger: Ledger): Promise<void> {
   const file = path.join(ledger.workspaceDir, LEDGER_NAME);
-  const fh = await open(file, 'wx');
+  await writeLedgerContents(await open(file, 'wx'), ledger);
+}
+
+async function writeLedgerContents(fh: FileHandle, ledger: Ledger): Promise<void> {
   try {
     await fh.writeFile(`${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
     await fh.sync();
@@ -69,6 +101,9 @@ export async function writeLedgerExclusive(ledger: Ledger): Promise<void> {
 function isValidFileEntry(value: unknown, checkpoint: boolean): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
+  if (!checkpoint && entry.status !== undefined && entry.status !== 'recorded') return false;
+  if (checkpoint && entry.validated !== undefined && typeof entry.validated !== 'boolean')
+    return false;
   if (
     checkpoint &&
     !(typeof entry.version === 'number' && Number.isInteger(entry.version) && entry.version > 0)
@@ -126,7 +161,7 @@ export async function readLedgerSnapshot(
   } finally {
     await handle.close().catch(() => undefined);
   }
-  const sha256 = createHash('sha256').update(raw).digest('hex');
+  const sha256 = sha256Bytes(raw);
   const text = raw.toString('utf8');
   let data: Ledger;
   try {
@@ -158,4 +193,36 @@ export async function readLedgerSnapshot(
 
 export async function readLedger(workspaceDir: string): Promise<Ledger> {
   return (await readLedgerSnapshot(workspaceDir)).ledger;
+}
+
+/** 纯函数核对台账是否确实属于当前编辑任务；返回具体不符项，null 表示一致。 */
+export function taskLedgerProblem(ledger: Ledger, task: Task): string | null {
+  if (ledger.taskId !== task.taskId) return '任务 ID 不一致';
+  if (ledger.sessionId !== task.sessionId) return '会话 ID 不一致';
+  if (ledger.mode !== 'edit' || task.mode !== 'edit') return '任务模式不是编辑';
+  if (!task.workspaceDir || !samePath(ledger.workspaceDir, task.workspaceDir)) {
+    return '工作目录不一致';
+  }
+  if (!samePath(ledger.workFile, task.workFile)) return '草稿路径不一致';
+  if (typeof ledger.sourcePath !== 'string' || !samePath(ledger.sourcePath, task.source.path)) {
+    return '源文件路径不一致';
+  }
+  return null;
+}
+
+/**
+ * 读取并核对任务台账身份。发布前调用可避免旧台账缺失、损坏或身份不符时
+ * 在文件已落盘后才失败；发布后仍应重新调用，防止操作期间台账被替换。
+ */
+export async function readTaskLedger(task: Task): Promise<Ledger> {
+  if (!task.workspaceDir) {
+    throw fail('ledger-missing', '编辑任务缺少工作目录，无法读取任务台账');
+  }
+  const ledger = await readLedger(task.workspaceDir);
+  const problem = taskLedgerProblem(ledger, task);
+  if (problem) {
+    const file = path.join(task.workspaceDir, LEDGER_NAME);
+    throw fail('ledger-invalid', `任务台账身份与当前任务不一致（${problem}），拒绝继续：${file}`);
+  }
+  return ledger;
 }

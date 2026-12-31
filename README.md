@@ -55,11 +55,17 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 - `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
 - `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；
 - `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
-- `officecli_checkpoint`：`create` 不覆盖历史检查点，`restore` 前自动保护当前草稿；
+- `officecli_checkpoint`：`create` 校验独占副本且不覆盖历史检查点。`restore` 前即使当前草稿损坏也先保护原始字节；这类副本标记为 `validated: false`，它和缺少标记的旧版检查点在恢复前都要通过结构校验；
 - `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
 - `officecli_close`：只读任务立即清理临时副本；编辑任务按 `cleanupMode`（`off`/`auto`/`on`）与三道安全闸门决定清理或保留工作目录；
 - `officecli_list`、`officecli_exec`（受控 CLI 兜底）同样可用；
 - `officecli_replace` 是**额外的授权出口**，不在默认工作流内：需要 `confirm: true` 且宿主批准（独立 MCP 还需显式 `--allow-replace`），仅 Windows 回收站事务可用，非 Windows 或不支持回收站时返回 `recycle-unavailable`，绝不以永久删除兜底。
+
+### 哈希与交付结果
+
+每次 SHA-256 计算遇到异常时最多尝试 **3 次**（首次加 2 次重试），成功即停止。取消或摘要不符不重试。重新计算只读取数据，不会重复编辑、下载、发布或回收原件。写后哈希仍失败时回滚草稿；无法确认回滚时锁定该任务的后续写入并保留备份。
+
+`deliver` 和 `replace` 返回 `status: recorded` 表示已核验并记账。若返回 `written-unrecorded`，文件已写入且核验通过，但登记未完成，请按 `warnings` 和 `recovery` 核查，不要直接重试。若提示发布后校验失败，目标路径可能已有文件，不能把它当作有效交付；请先核对该路径，替换操作还应保留原件备份和事务日志。新版本启动恢复时不会自动清除已发布但记账未确认的候选文件对应的备份。
 
 ## 离线路径与配置覆盖
 

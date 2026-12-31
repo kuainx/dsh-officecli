@@ -1,12 +1,13 @@
 /** 安全另存交付（设计稿 §5.3）：仅源目录或真实子目录，COPYFILE_EXCL 独占，同名自动 (2)…(99)。 */
-import { copyFile, mkdir, realpath, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, realpath, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { fail } from './errors.js';
-import { writeLedgerAtomic, type Delivery } from './ledger.js';
+import { LEDGER_NAME, readTaskLedger, type Delivery } from './ledger.js';
+import { recordDelivery, verifyPublication } from './publication.js';
 import { validateDraft } from './mutation.js';
 import { isWithinRoot, samePath, sha256File } from './paths.js';
-import { refreshLedger, type Context, type Task } from './tasks.js';
+import type { Context, Task } from './tasks.js';
 import type { Req } from './requests.js';
 
 const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -39,11 +40,18 @@ function validateFileName(name: string, format: string): void {
 }
 
 export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promise<Delivery> {
-  if (t.mode !== 'edit' || !t.workspaceDir) throw fail('tool-denied', '只有编辑任务可以交付');
+  const workspaceDir = t.workspaceDir;
+  if (t.mode !== 'edit' || !workspaceDir) throw fail('tool-denied', '只有编辑任务可以交付');
+  // 发布前先读取并核验台账身份：台账缺失、损坏或身份不符时，在创建任何输出前拒绝。
+  await readTaskLedger(t);
   // 先校验草稿；校验失败不产生任何输出文件。
-  const validationWarnings = await validateDraft(t);
   const draftHash = await sha256File(t.workFile);
+  const validationWarnings = await validateDraft(t);
+  if ((await sha256File(t.workFile)) !== draftHash) {
+    throw fail('draft-changed', '校验期间草稿发生变化，未交付文件');
+  }
   const draftStat = await stat(t.workFile);
+  const ledgerPath = path.join(workspaceDir, LEDGER_NAME);
 
   const sourceDir = path.resolve(t.source.dir);
   let targetDir = sourceDir;
@@ -77,6 +85,8 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
         dirs.push(dir);
       }
       for (const d of dirs) await ctx.authorize(d, 'write');
+      // 授权可能等待用户交互，创建目录前重新核对台账。
+      await readTaskLedger(t);
       const realSourceDir = await realpath(sourceDir);
       if (!samePath(realSourceDir, sourceDir)) {
         throw fail('deliver-outside', `源目录真实路径与预期不符：${sourceDir}`);
@@ -92,6 +102,8 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
           throw fail('deliver-outside', `目录真实路径与预期不符：${d}`);
         }
       }
+    } else {
+      await readTaskLedger(t);
     }
     const realTargetDir = await realpath(targetDir);
     if (!samePath(realTargetDir, targetDir)) {
@@ -106,24 +118,17 @@ export async function deliver(ctx: Context, t: Task, req: Req<'deliver'>): Promi
         `复制交付文件失败：${candidate}（${err instanceof Error ? err.message : String(err)}）`,
       );
     }
-    const actual = await sha256File(candidate);
-    const size = (await stat(candidate)).size;
-    if (actual !== draftHash || size !== draftStat.size) {
-      await rm(candidate, { force: true }).catch(() => undefined);
-      throw fail('deliver-verify-failed', `交付文件哈希校验失败，已删除本次新建文件：${candidate}`);
-    }
-    const delivery: Delivery = {
+    const createdAt = new Date().toISOString();
+    const base = {
       path: candidate,
-      size,
+      size: draftStat.size,
       sha256: draftHash,
       validationWarnings: [...validationWarnings],
-      createdAt: new Date().toISOString(),
+      createdAt,
     };
-    const ledger = await refreshLedger(t);
-    ledger.deliveries.push(delivery);
-    await writeLedgerAtomic(ledger);
-    t.ledger = ledger;
-    return delivery;
+    const recovery = { deliveredPath: candidate, ledgerPath };
+    await verifyPublication(base, recovery);
+    return recordDelivery(t, base, recovery);
   }
   throw fail(
     'name-exhausted',

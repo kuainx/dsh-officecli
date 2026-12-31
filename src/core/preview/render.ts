@@ -7,11 +7,10 @@
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { copyFile, lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { abortError, fail, isAbortError } from '../errors.js';
-import { sha256File } from '../paths.js';
+import { sha256Bytes, sha256File } from '../hash.js';
 import type { PreviewMode, Req } from '../requests.js';
 import type { Task } from '../tasks.js';
 import { assertPngFile, htmlShot, parsePngHeader, publishFile, writeFileAtomic } from './html.js';
@@ -641,7 +640,7 @@ function artifactPaths(
   material: string,
   ext: 'pdf' | 'png',
 ): ArtifactPaths {
-  const key = createHash('sha256').update(material, 'utf8').digest('hex').slice(0, 32);
+  const key = sha256Bytes(material).slice(0, 32);
   const base = `${kind}-${key}`;
   return {
     finalPath: path.join(cacheDir, `${base}.${ext}`),
@@ -692,7 +691,7 @@ async function readCachedArtifact(
     if (artifactInfo.size !== meta.bytes) return null;
     const buf = await readFile(paths.finalPath);
     if (buf.length !== meta.bytes) return null;
-    if (createHash('sha256').update(buf).digest('hex') !== meta.sha256) return null;
+    if (sha256Bytes(buf) !== meta.sha256) return null;
     if (ext === 'png') {
       if (
         typeof meta.width !== 'number' ||
@@ -728,7 +727,7 @@ async function publishArtifact(
 ): Promise<CacheMeta> {
   const buf = await readFile(stagedFile);
   if (buf.length === 0) throw fail('preview-render-failed', '渲染产物为空，拒绝发布缓存');
-  const sha256 = createHash('sha256').update(buf).digest('hex');
+  const sha256 = sha256Bytes(buf);
   const meta: CacheMeta = {
     ...expected,
     ...extra,
@@ -787,7 +786,7 @@ function taskFormat(t: Task): string {
   return raw.trim().toLowerCase().replace(/^\./, '');
 }
 
-async function createSnapshot(t: Task, cacheDir: string): Promise<Snapshot> {
+async function createSnapshot(t: Task, cacheDir: string, signal?: AbortSignal): Promise<Snapshot> {
   await mkdir(cacheDir, { recursive: true });
   const dir = await mkdtemp(path.join(cacheDir, '.snapshot-'));
   try {
@@ -795,10 +794,11 @@ async function createSnapshot(t: Task, cacheDir: string): Promise<Snapshot> {
     if (!base) throw new Error('工作副本缺少文件名');
     const file = path.join(dir, base);
     await copyFile(t.workFile, file);
-    const hash = await sha256File(file);
+    const hash = await sha256File(file, signal);
     return { task: { ...t, workFile: file }, hash, dir };
   } catch (err) {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    if (signal?.aborted || isAbortError(err)) throw cancellationError(err);
     throw fail('preview-render-failed', `无法创建一致预览快照：${errorMessage(err)}`);
   }
 }
@@ -1315,7 +1315,7 @@ export async function preview(
 
   await t.cli.flushBeforeExternalRead();
   throwIfAborted(deps.signal);
-  const snap = await createSnapshot(t, cacheDir);
+  const snap = await createSnapshot(t, cacheDir, deps.signal);
   try {
     throwIfAborted(deps.signal);
     if (norm.backend !== 'auto') {

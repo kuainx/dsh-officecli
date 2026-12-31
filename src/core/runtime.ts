@@ -7,7 +7,6 @@
  * - 安装失败不破坏已通过校验的旧版本；不删除旧版本目录。
  * - 显式路径/系统 PATH 优先级仅在允许时生效：DSH 入口绝不自动使用 PATH 中的 officecli。
  */
-import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import {
@@ -35,6 +34,7 @@ import {
   type PauseSource,
 } from './download.js';
 import { OfficeCliError, fail } from './errors.js';
+import { sha256File } from './hash.js';
 
 export const BASELINE_VERSION = '1.0.166';
 export const SMOKE_TIMEOUT_MS = 5000;
@@ -170,11 +170,6 @@ function compareVersions(a: string, b: string): number {
     if (d !== 0) return d > 0 ? 1 : -1;
   }
   return 0;
-}
-
-async function sha256File(file: string): Promise<string> {
-  const buf = await readFile(file);
-  return createHash('sha256').update(buf).digest('hex');
 }
 
 function abortedError(): OfficeCliError {
@@ -445,7 +440,10 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
     return path.join(runtimeRoot, version);
   }
 
-  async function verifyInstalled(version: string): Promise<{ binary: Binary; manifest: Manifest }> {
+  async function verifyInstalled(
+    version: string,
+    signal?: AbortSignal,
+  ): Promise<{ binary: Binary; manifest: Manifest }> {
     if (!VERSION_RE.test(version))
       throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
     const dir = bundleDir(version);
@@ -472,7 +470,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         `OfficeCLI ${version} 二进制体积与安装清单不符，可能被篡改，校验拒绝执行`,
       );
     }
-    const actual = await sha256File(bin);
+    const actual = await sha256File(bin, signal);
     if (actual.toLowerCase() !== String(manifest.sha256).toLowerCase()) {
       throw fail('checksum-mismatch', `OfficeCLI ${version} 二进制哈希被篡改或损坏，拒绝执行`);
     }
@@ -540,7 +538,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         // 锁内重验：仅未安装/二进制缺失才转下载；校验意外或哈希错误不得吞，写 settings 失败不重下。
         let existing: { binary: Binary; manifest: Manifest } | undefined;
         try {
-          existing = await verifyInstalled(version);
+          existing = await verifyInstalled(version, controller.signal);
         } catch (err) {
           if (
             !(err instanceof OfficeCliError) ||

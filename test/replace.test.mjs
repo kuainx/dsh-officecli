@@ -317,7 +317,19 @@ test('prepared / recycled / published 三阶段崩溃恢复确定收敛', async 
         assert.equal(content, 'original-v1', `${stage} 阶段应保留/还原原件`);
       }
       const txDirs = (await readdir(path.join(home, 'commits'))).filter((x) => x.startsWith('tx-'));
-      assert.deepEqual(txDirs, [], `${stage} 收敛后应清理事务目录`);
+      if (stage === 'published') {
+        assert.equal(txDirs.length, 1, '文件已发布但未记账时，应保留恢复证据');
+        assert.match(reports.join(' '), /台账提交未确认/);
+        // 旧版日志未记录台账状态，仍按原有发布恢复规则收尾。
+        const journalPath = path.join(home, 'commits', txDirs[0], 'journal.json');
+        const legacy = JSON.parse(await readFile(journalPath, 'utf8'));
+        delete legacy.recordingPending;
+        await writeFile(journalPath, JSON.stringify(legacy));
+        await recoverCommits(recoveryCtx);
+        assert.equal(fs.existsSync(journalPath), false);
+      } else {
+        assert.deepEqual(txDirs, [], `${stage} 收敛后应清理事务目录`);
+      }
       const locks = await readdir(path.join(home, 'commits', 'locks')).catch(() => []);
       assert.deepEqual(locks, [], `${stage} 不应残留锁`);
     } finally {

@@ -1,11 +1,11 @@
 /** 显式检查点：只增不改的版本化备份、列出与恢复前自动保护（设计稿 §5.2）。 */
-import { copyFile, mkdir, stat } from 'node:fs/promises';
+import { copyFile, mkdir, rm, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { fail } from './errors.js';
 import { writeLedgerAtomic, type Checkpoint } from './ledger.js';
 import { restoreFromFile, validateDraft } from './mutation.js';
-import { sha256File } from './paths.js';
+import { assertRealPath, sha256File } from './paths.js';
 import { refreshLedger, type Task } from './tasks.js';
 import type { Req } from './requests.js';
 
@@ -21,13 +21,13 @@ function requireEdit(t: Task): void {
   if (t.mode !== 'edit' || !t.workspaceDir) throw fail('tool-denied', '检查点仅适用于编辑任务');
 }
 
-async function createCheckpoint(t: Task, note?: string): Promise<Checkpoint> {
-  requireEdit(t);
-  await validateDraft(t);
+/** 只有恢复前保护副本才传 guardHash，直接校验复制出的字节，不要求当前稿结构完好。 */
+async function createCheckpoint(t: Task, note?: string, guardHash?: string): Promise<void> {
   const ledger = await refreshLedger(t);
   const dir = path.join(t.workspaceDir as string, 'checkpoints');
   await mkdir(dir, { recursive: true });
-  const sha = await sha256File(t.workFile);
+  await assertRealPath(dir, '检查点目录');
+  const sha = guardHash ?? (await sha256File(t.workFile));
   const size = (await stat(t.workFile)).size;
   const ext = path.extname(t.workFile);
   const stem = path.basename(t.workFile, ext);
@@ -36,12 +36,6 @@ async function createCheckpoint(t: Task, note?: string): Promise<Checkpoint> {
   let dest = '';
   for (let attempts = 0; attempts < 1000; attempts += 1, version += 1) {
     const candidate = path.join(dir, `${stem}-${stamp(new Date())}-v${version}${ext}`);
-    try {
-      await stat(candidate);
-      continue; // 已存在：递增，绝不覆盖
-    } catch {
-      // 未占用
-    }
     try {
       await copyFile(t.workFile, candidate, fsConstants.COPYFILE_EXCL);
       dest = candidate;
@@ -52,25 +46,27 @@ async function createCheckpoint(t: Task, note?: string): Promise<Checkpoint> {
     }
   }
   if (!dest) throw fail('checkpoint-create-failed', '无法分配未占用的检查点版本号');
-  const check = await sha256File(dest);
-  if (check !== sha) {
-    await import('node:fs/promises')
-      .then((m) => m.rm(dest, { force: true }))
-      .catch(() => undefined);
-    throw fail('checkpoint-create-failed', '检查点备份哈希校验失败');
+  try {
+    if (guardHash === undefined) await validateDraft({ ...t, workFile: dest });
+    if ((await sha256File(dest)) !== sha) {
+      throw fail('checkpoint-create-failed', '检查点备份哈希校验失败');
+    }
+  } catch (err) {
+    await rm(dest, { force: true }).catch(() => undefined);
+    throw err;
   }
   const cp: Checkpoint = {
     version,
     path: dest,
     sha256: sha,
     size,
+    validated: guardHash === undefined,
     ...(note ? { note } : {}),
     createdAt: new Date().toISOString(),
   };
-  ledger.checkpoints.push(cp);
-  await writeLedgerAtomic(ledger);
-  t.ledger = ledger;
-  return cp;
+  const next = { ...ledger, checkpoints: [...ledger.checkpoints, cp] };
+  await writeLedgerAtomic(next);
+  t.ledger = next;
 }
 
 export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Checkpoint[]> {
@@ -98,14 +94,13 @@ export async function checkpoint(t: Task, req: Req<'checkpoint'>): Promise<Check
       throw fail('checkpoint-tampered', `检查点路径不在受管 checkpoints 目录内：${cp.path}`);
     }
     await assertIntegrity(cp);
-    // 恢复前保护当前稿：即使当前稿后来有非法改动也先尽力快照原始字节。
+    if (cp.validated !== true) await validateDraft({ ...t, workFile: cp.path });
+    // 恢复前保护当前稿：只保存并核对原始字节，即使 CLI 对坏稿直接抛错也不影响恢复。
     const currentHash = await sha256File(t.workFile);
     if (currentHash !== cp.sha256) {
-      const guard = await createCheckpoint(t, `恢复 v${version} 前自动备份`);
-      if (guard.sha256 !== currentHash) throw fail('backup-failed', '恢复前自动备份哈希不一致');
+      await createCheckpoint(t, `恢复 v${version} 前自动备份（未校验原始草稿）`, currentHash);
     }
-    const sha = await restoreFromFile(t, cp.path);
-    if (sha !== cp.sha256) throw fail('checkpoint-restore-failed', '恢复后草稿哈希与检查点不一致');
+    await restoreFromFile(t, cp.path, cp.sha256, currentHash);
     const latest = await refreshLedger(t);
     return [...latest.checkpoints].sort((a, b) => a.version - b.version);
   }
@@ -122,6 +117,7 @@ async function assertIntegrity(cp: Checkpoint): Promise<void> {
   if (!info.isFile() || info.size !== cp.size) {
     throw fail('checkpoint-tampered', `检查点文件体积不符，疑似被篡改：${cp.path}`);
   }
+  await assertRealPath(cp.path, '检查点文件');
   const sha = await sha256File(cp.path);
   if (sha !== cp.sha256) {
     throw fail('checkpoint-tampered', `检查点哈希与台账不一致，拒绝恢复：${cp.path}`);

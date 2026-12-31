@@ -5,7 +5,7 @@
  * 恢复只根据可信备份与候选的哈希、目标实际内容做确定性决策；未知占用/可疑日志/活跃锁
  * 一律保留证据并报告，绝不凭日志任意写路径，绝不覆盖后来出现的第三方文件。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import {
   copyFile,
@@ -22,11 +22,13 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fail } from './errors.js';
-import { writeLedgerAtomic, type Delivery } from './ledger.js';
+import { sha256Bytes } from './hash.js';
+import { readTaskLedger, type Delivery, type DeliveryRecovery } from './ledger.js';
+import { recordDelivery, unrecorded, verifyPublication } from './publication.js';
 import { validateDraft } from './mutation.js';
 import { resolveDocument, samePath, sha256File } from './paths.js';
 import { recycle as systemRecycle } from './recycle.js';
-import { refreshLedger, type Context, type Task } from './tasks.js';
+import type { Context, Task } from './tasks.js';
 
 export type CommitState = 'prepared' | 'recycled' | 'published';
 
@@ -38,6 +40,8 @@ export interface CommitJournal {
   backupPath: string;
   candidatePath: string;
   state: CommitState;
+  /** 新事务在回收后、台账提交前保留原件备份。旧版日志没有该字段。 */
+  recordingPending?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -51,7 +55,7 @@ function lockKey(sourcePath: string): string {
     process.platform === 'win32'
       ? path.resolve(sourcePath).toLowerCase()
       : path.resolve(sourcePath);
-  return createHash('sha256').update(norm).digest('hex');
+  return sha256Bytes(norm);
 }
 
 export function commitLockPath(home: string, sourcePath: string): string {
@@ -322,10 +326,6 @@ async function hashIfFile(file: string): Promise<string | null> {
   }
 }
 
-function sha256Buffer(data: Buffer): string {
-  return createHash('sha256').update(data).digest('hex');
-}
-
 function insideDir(child: string, parent: string): boolean {
   return path.dirname(path.resolve(child)) === path.resolve(parent);
 }
@@ -355,17 +355,24 @@ async function readJournal(
     typeof parsed.candidatePath === 'string' &&
     insideDir(parsed.backupPath, txDir) &&
     insideDir(parsed.candidatePath, txDir) &&
+    (parsed.recordingPending === undefined || typeof parsed.recordingPending === 'boolean') &&
     states.includes(parsed.state as CommitState);
   if (!ok) return { journal: parsed as CommitJournal, valid: false, problem: '日志字段或路径可疑' };
   return { journal: parsed as CommitJournal, valid: true };
 }
 
-async function cleanupTx(txDir: string): Promise<void> {
-  await rm(txDir, { recursive: true, force: true }).catch(() => undefined);
+async function cleanupTx(txDir: string): Promise<boolean> {
+  try {
+    await rm(txDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<Delivery> {
-  if (t.mode !== 'edit' || !t.workspaceDir) throw fail('tool-denied', '只有编辑任务可以替换原件');
+  const workspaceDir = t.workspaceDir;
+  if (t.mode !== 'edit' || !workspaceDir) throw fail('tool-denied', '只有编辑任务可以替换原件');
   if (confirm !== true)
     throw fail('confirm-required', '就地替换原件必须显式传入布尔 confirm: true');
   const platform = ctx.platform ?? process.platform;
@@ -385,6 +392,8 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
   const sourcePath = t.source.path;
   // 替换路径授权先于审批哈希与宿主审批回调，避免未授权时读取文档或弹审批。
   await ctx.authorize(sourcePath, 'replace');
+  // 发布前先读取并核验台账身份：台账缺失、损坏或身份不符时，在审批、回收与落盘前拒绝。
+  await readTaskLedger(t);
   // 审批前固定候选哈希：审批、校验、备份与发布必须针对同一份候选字节，
   // 不能在校验后重新选择候选（防止审批消费后换稿绕过审批）。
   const approvedCandidateHash = await sha256File(t.workFile);
@@ -461,21 +470,23 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
     } catch {
       throw fail('candidate-changed', '替换准备期间候选快照无法读取，已中止');
     }
-    if (sha256Buffer(candidateBuffer) !== candidateHash) {
+    if (sha256Bytes(candidateBuffer) !== candidateHash) {
       throw fail('candidate-changed', '替换准备期间候选快照发生变化，已中止');
     }
+    await readTaskLedger(t);
     const recycleFn = ctx.recycle ?? systemRecycle;
     try {
       await recycleFn(sourcePath, { expectedHash: originalHash });
     } catch (err) {
       // 结果不确定时保留事务证据待恢复，绝不继续发布。
       if ((await hashIfFile(sourcePath)) === originalHash) {
-        await cleanupTx(txDir).catch(() => undefined);
+        await cleanupTx(txDir);
         txDir = undefined;
       }
       throw err;
     }
     journal.state = 'recycled';
+    journal.recordingPending = true;
     journal.updatedAt = new Date().toISOString();
     await writeJournal(txDir, journal);
     await ctx.onReplaceStage?.('recycled', journal);
@@ -496,36 +507,64 @@ export async function replace(ctx: Context, t: Task, confirm: boolean): Promise<
       }
       throw fail('publish-failed', `发布候选草稿失败，备份已保留：${backupPath}`);
     }
-    if ((await sha256File(sourcePath)) !== candidateHash) {
-      throw fail('publish-verify-failed', '发布后哈希校验失败，备份已保留待恢复');
-    }
-    journal.state = 'published';
-    journal.updatedAt = new Date().toISOString();
-    await writeJournal(txDir, journal);
-    await ctx.onReplaceStage?.('published', journal);
-
-    const delivery: Delivery = {
+    const createdAt = new Date().toISOString();
+    const base = {
       path: sourcePath,
       size: candidateBuffer.length,
       sha256: candidateHash,
       validationWarnings: [...validationWarnings],
-      createdAt: new Date().toISOString(),
+      createdAt,
     };
-    const ledger = await refreshLedger(t);
-    ledger.deliveries.push(delivery);
-    ledger.sourceHash = candidateHash;
-    await writeLedgerAtomic(ledger);
-    t.ledger = ledger;
+    const recovery: DeliveryRecovery = {
+      txId,
+      backupPath,
+      journalPath: path.join(createdTxDir, 'journal.json'),
+      txDir: createdTxDir,
+      candidatePath,
+    };
+    await verifyPublication(base, recovery);
+    journal.state = 'published';
+    journal.updatedAt = new Date().toISOString();
+    try {
+      await writeJournal(createdTxDir, journal);
+    } catch (err) {
+      return unrecorded(base, recovery, '发布事务日志写入', err);
+    }
+    // 崩溃注入：onReplaceStage('published') 抛出仍须向上传播并交由恢复流程处理。
+    await ctx.onReplaceStage?.('published', journal);
+
+    const delivery = await recordDelivery(t, base, recovery);
+    if (delivery.status !== 'recorded') return delivery;
     t.source = { ...t.source, sha256: candidateHash, size: candidateBuffer.length };
     t.draftHash = candidateHash;
-    await cleanupTx(txDir);
+    journal.recordingPending = false;
+    journal.updatedAt = new Date().toISOString();
+    try {
+      await writeJournal(createdTxDir, journal);
+    } catch {
+      return {
+        ...delivery,
+        cleanupPending: true,
+        recovery,
+        warnings: [`替换已记账，事务日志收尾失败，请人工核查：${createdTxDir}`],
+      };
+    }
+    const cleaned = await cleanupTx(createdTxDir);
+    if (!cleaned) {
+      return {
+        ...delivery,
+        cleanupPending: true,
+        recovery,
+        warnings: [`原件已替换并记账，事务目录清理失败，请核查：${createdTxDir}`],
+      };
+    }
     txDir = undefined;
     return delivery;
   } finally {
     await releaseLock(lock);
     if (txDir && !journalWritten) {
       // 尚未写出事务日志（无恢复依据）的临时目录不保留。
-      await cleanupTx(txDir).catch(() => undefined);
+      await cleanupTx(txDir);
     }
   }
 }
@@ -551,7 +590,7 @@ async function restoreBackupExclusive(
   try {
     if (!(await statRegular(backupPath))) return false;
     const backup = await readFile(backupPath);
-    if (sha256Buffer(backup) !== expectedHash) return false;
+    if (sha256Bytes(backup) !== expectedHash) return false;
     if (await sourceParentProblem(sourcePath)) return false;
     await writeFile(sourcePath, backup, { flag: 'wx' });
     return (await hashIfFile(sourcePath)) === expectedHash;
@@ -617,8 +656,8 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
         );
       };
       const finalize = async (msg: string): Promise<void> => {
-        await cleanupTx(txDir);
-        reports.push(msg);
+        if (await cleanupTx(txDir)) reports.push(msg);
+        else reports.push(`事务 ${journal.txId} 文件已核验，事务目录清理失败：${txDir}`);
       };
       const restore = async (): Promise<boolean> => {
         // 写入前仍先授权再复核源父目录真实路径：授权回调内重定向会被 realpath 拦住。
@@ -640,7 +679,11 @@ export async function recoverCommits(ctx: Context): Promise<string[]> {
         return true;
       };
 
-      if (journal.state === 'prepared') {
+      if (journal.recordingPending && srcHash === journal.candidateHash) {
+        reports.push(
+          `事务 ${journal.txId} 文件已发布，台账提交未确认，请人工核查；保留备份：${journal.backupPath}`,
+        );
+      } else if (journal.state === 'prepared') {
         if (srcExists) {
           if (srcHash === journal.sourceHash || srcHash === journal.candidateHash) {
             await finalize(`事务 ${journal.txId} 原件仍在，已取消未完成事务`);

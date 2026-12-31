@@ -10,11 +10,12 @@
  * - 代理只作用于本模块创建的 EnvHttpProxyAgent / 传入的 dispatcher，绝不修改 process.env
  *   或调用 setGlobalDispatcher 改变进程全局代理。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { mkdir, open, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
+import { sha256File } from './hash.js';
 import { releaseTag } from './release.js';
 
 /** 默认源顺序（空 source 时使用）。 */
@@ -809,7 +810,7 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
     }
     if (signal.aborted) throw abortError();
 
-    // 2) 下载固定版本资产并在 dir 下 wx 独占创建 .part 临时文件，边写边算 SHA256。
+    // 2) 下载固定版本资产并在 dir 下 wx 独占创建 .part；关闭后再对完整文件流式计算 SHA256。
     //    暂停：中止在途请求、保留 .part 与已写字节；恢复：带 Range: bytes=<offset>- 续传。
     await mkdir(dir, { recursive: true });
     const tempPath = path.join(dir, `.part.${process.pid}.${randomBytes(8).toString('hex')}`);
@@ -819,7 +820,6 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
 
     try {
       let offset = 0;
-      let hash = createHash('sha256');
       let prefixChunks: Buffer[] = [];
       let prefixLen = 0;
       let restarts = 0;
@@ -834,7 +834,6 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
           );
         }
         offset = 0;
-        hash = createHash('sha256');
         prefixChunks = [];
         prefixLen = 0;
         if (fh) await fh.truncate(0);
@@ -917,7 +916,6 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
               break;
             }
             const chunk = next.value;
-            hash.update(chunk);
             if (prefixLen < PREFIX_CAPTURE_BYTES) {
               const take = chunk.subarray(
                 0,
@@ -977,7 +975,18 @@ export function createDownloader(deps: DownloadDeps = {}): Downloader {
           `资产 ${asset} 体积仅 ${offset} 字节，小于最小 1 MiB 门禁，疑似截断或错误页`,
         );
       }
-      const actualSha = hash.digest('hex');
+      // .part 已完整关闭：流式 SHA256 仅对完整文件计算；哈希异常不重试下载或换源。
+      let actualSha: string;
+      try {
+        actualSha = await sha256File(tempPath, signal);
+      } catch (err) {
+        if (signal.aborted || isAbortLike(err)) throw abortError();
+        throw fail(
+          'hash-failed',
+          `资产 ${asset} SHA256 计算失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (signal.aborted) throw abortError();
       if (actualSha.toLowerCase() !== expectedSha.toLowerCase()) {
         throw fail(
           'checksum-mismatch',

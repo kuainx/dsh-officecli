@@ -176,8 +176,7 @@ test('同根双实例：等待同版安装成功的等待者复用结果且只�
 
 test('校验已装版本期间取消：不得写入激活设置', async () => {
   const home = await tempHome();
-  const fsPromises = fs.promises;
-  const originalReadFile = fsPromises.readFile;
+  const originalStream = fs.createReadStream;
   try {
     const fd = fakeDownloader();
     const rt = createRuntime(home, baseDeps(fd.downloader));
@@ -187,13 +186,21 @@ test('校验已装版本期间取消：不得写入激活设置', async () => {
 
     const bin167 = path.resolve(path.join(home, 'runtime', '1.0.167', 'officecli.exe'));
     const abortC = new AbortController();
-    const readMock = mock.method(fsPromises, 'readFile', async (target, ...rest) => {
-      if (path.resolve(String(target)) === bin167) abortC.abort();
-      return originalReadFile(target, ...rest);
+    const streams = [];
+    const readMock = mock.method(fs, 'createReadStream', (target, ...rest) => {
+      const stream = originalStream(target, ...rest);
+      if (path.resolve(String(target)) === bin167) {
+        streams.push(stream);
+        abortC.abort();
+      }
+      return stream;
     });
     syncBuiltinESMExports();
     try {
       await assert.rejects(rt.install('1.0.167', abortC.signal), (e) => e.code === 'aborted');
+      assert.equal(streams.length, 1);
+      assert.equal(streams[0].closed, true);
+      assert.equal(streams[0].bytesRead, 0, '取消后不应继续读取已装二进制');
     } finally {
       readMock.mock.restore();
       syncBuiltinESMExports();

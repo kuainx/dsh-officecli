@@ -3,7 +3,7 @@
  * 三道闸门：① 台账证明目录由本插件创建；② 最新草稿已有工作目录外哈希一致的交付，或显式 discard；
  * ③ 目录内无未登记文件、无符号链接/目录联接。任一不满足即保留并给出原因。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   fstatSync,
@@ -17,7 +17,9 @@ import {
 import { lstat, mkdir, readdir, realpath, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { readLedgerSnapshot, LEDGER_NAME, type Ledger } from './ledger.js';
-import { assertRealPath, assertTaskPaths, isWithinRoot, sha256File } from './paths.js';
+import { sha256Bytes, sha256File } from './hash.js';
+import { hasInMemoryWriteLock } from './mutation.js';
+import { assertRealPath, assertTaskPaths, isWithinRoot } from './paths.js';
 import type { CloseOptions, CloseResult, Context, Task } from './tasks.js';
 
 const READ_TEMP_RE = /^dsh-officecli-read-[0-9a-f]{8}(?:-\d+)?$/;
@@ -132,7 +134,7 @@ function hashFileSync(p: string, label: string): FileHashResult {
         ) {
           result = { ok: false, reason: `${label}读取期间已变化：${p}` };
         } else {
-          result = { ok: true, hash: createHash('sha256').update(buffer).digest('hex') };
+          result = { ok: true, hash: sha256Bytes(buffer) };
         }
       }
     }
@@ -605,6 +607,16 @@ export async function closeTask(
     await t.cli.disposeTask();
   } catch {
     // 释放失败不阻止关闭流程，但下面清理仍按安全闸门执行。
+  }
+
+  // 进程内回滚失败写锁优先于 discard/清理模式，保留工作区及 last-good 待人工恢复；磁盘标记在已授权的 gate3 中处理。
+  if (t.mode === 'edit' && hasInMemoryWriteLock(t)) {
+    return {
+      taskId: t.taskId,
+      retained: true,
+      reason: '存在进程内回滚失败写锁，保留工作区及 last-good 待人工恢复',
+      workspaceDir: t.workspaceDir,
+    };
   }
 
   if (t.mode === 'read') {

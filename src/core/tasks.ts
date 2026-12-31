@@ -7,7 +7,7 @@ import path from 'node:path';
 import { StatelessCliExecutor, type BatchItem, type CliResult } from './cli.js';
 import { closeTask, dirIdentity, sameIdentity, type DirIdentity } from './cleanup.js';
 import { fail } from './errors.js';
-import { readLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
+import { readTaskLedger, writeLedgerExclusive, type Ledger } from './ledger.js';
 import {
   assertRealPath,
   assertTaskPaths,
@@ -166,6 +166,21 @@ function validateMode(mode: unknown): 'read' | 'edit' {
 export function createTasks(): Tasks {
   const sessions = new Map<string, Map<string, Task>>();
   const queues = new WeakMap<Task, Promise<void>>();
+  const closePromises = new WeakMap<Task, Promise<CloseResult>>();
+  interface SessionGate {
+    opens: Set<Promise<Task>>;
+    closingAll: Promise<CloseResult[]> | null;
+  }
+  const gates = new Map<string, SessionGate>();
+
+  const sessionGate = (sessionId: string): SessionGate => {
+    let gate = gates.get(sessionId);
+    if (!gate) {
+      gate = { opens: new Set(), closingAll: null };
+      gates.set(sessionId, gate);
+    }
+    return gate;
+  };
 
   const sessionMap = (sessionId: string): Map<string, Task> => {
     let m = sessions.get(sessionId);
@@ -176,10 +191,10 @@ export function createTasks(): Tasks {
     return m;
   };
 
-  const newId = (map: Map<string, Task>): string => {
+  const newId = (map?: Map<string, Task>): string => {
     for (let i = 0; i < 32; i += 1) {
       const id = randomBytes(4).toString('hex');
-      if (!map.has(id)) return id;
+      if (!map?.has(id)) return id;
     }
     throw fail('task-id-exhausted', '无法生成唯一任务 ID');
   };
@@ -199,15 +214,13 @@ export function createTasks(): Tasks {
       throw fail('source-changed', '复制期间源文件被外部修改，已中止并回收本次副本');
   }
 
-  async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
-    const mode = validateMode(modeInput);
+  async function openTask(ctx: Context, filePath: string, mode: 'read' | 'edit'): Promise<Task> {
     const absPath = normalizeDocumentPath(filePath, ctx.cwd);
     await ctx.authorize(absPath, 'read');
     if (mode === 'edit') await ctx.authorize(absPath, 'write');
     const doc = await resolveDocument(absPath, ctx.cwd);
     const binary = await ctx.runtime.resolve(ctx.entry, undefined);
-    const map = sessionMap(ctx.sessionId);
-    const taskId = newId(map);
+    const taskId = newId(sessions.get(ctx.sessionId));
     const at = ctx.now ? ctx.now() : new Date();
 
     if (mode === 'read') {
@@ -266,7 +279,8 @@ export function createTasks(): Tasks {
           closed: false,
           closing: false,
         };
-        map.set(taskId, task);
+        // 提交时重新取得当前会话表，避免并发关闭最后一个任务后写入已移除的旧表。
+        sessionMap(ctx.sessionId).set(taskId, task);
         return task;
       } catch (err) {
         if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -353,13 +367,29 @@ export function createTasks(): Tasks {
         closed: false,
         closing: false,
       };
-      map.set(taskId, task);
+      // 提交时重新取得当前会话表，避免并发关闭最后一个任务后写入已移除的旧表。
+      sessionMap(ctx.sessionId).set(taskId, task);
       return task;
     } catch (err) {
       if (workspace && sameIdentity(await dirIdentity(workspace), workspaceIdentity)) {
         await rm(workspace, { recursive: true, force: true }).catch(() => undefined);
       }
       throw err;
+    }
+  }
+
+  async function open(ctx: Context, filePath: string, modeInput?: 'read' | 'edit'): Promise<Task> {
+    const mode = validateMode(modeInput);
+    const gate = sessionGate(ctx.sessionId);
+    if (gate.closingAll) throw fail('session-closing', '当前会话正在关闭，拒绝新打开任务');
+    // 先登记再进入可重入的授权回调。
+    const run = Promise.resolve().then(() => openTask(ctx, filePath, mode));
+    gate.opens.add(run);
+    try {
+      return await run;
+    } finally {
+      gate.opens.delete(run);
+      if (!gate.closingAll && !gate.opens.size) gates.delete(ctx.sessionId);
     }
   }
 
@@ -414,30 +444,26 @@ export function createTasks(): Tasks {
 
   async function close(ctx: Context, id: string, options: CloseOptions = {}): Promise<CloseResult> {
     const task = findTask(ctx, id);
-    if (task.closing || task.closed) {
-      // 幂等：返回已结束状态
-      return {
-        taskId: task.taskId,
-        retained: Boolean(task.workspaceDir),
-        reason: task.closed ? '任务已关闭' : '任务正在关闭',
-        workspaceDir: task.workspaceDir,
-      };
-    }
+    const inflight = closePromises.get(task);
+    if (inflight) return inflight;
     task.closing = true;
-    // 等待已排队操作结束；之后不再接受新操作。
-    const tail = queues.get(task);
-    if (tail) await tail;
-    let result: CloseResult;
-    try {
-      result = await closeTask(ctx, task, options);
-    } catch (err) {
-      // 仅异常中断时解除 closing，让任务可重试；正常保留也是关闭成功。
-      task.closing = false;
-      throw err;
-    }
-    task.closed = true;
-    map_delete(ctx.sessionId, id);
-    return result;
+    const run = (async (): Promise<CloseResult> => {
+      try {
+        // 等待已排队操作结束；之后不再接受新操作。
+        await queues.get(task);
+        const result = await closeTask(ctx, task, options);
+        task.closed = true;
+        map_delete(ctx.sessionId, id);
+        return result;
+      } catch (err) {
+        // 仅异常中断时解除 closing，让任务可重试；正常保留也是关闭成功。
+        task.closing = false;
+        closePromises.delete(task);
+        throw err;
+      }
+    })();
+    closePromises.set(task, run);
+    return run;
   }
 
   function map_delete(sessionId: string, id: string): void {
@@ -448,43 +474,54 @@ export function createTasks(): Tasks {
   }
 
   async function closeSession(ctx: Context): Promise<CloseResult[]> {
-    const map = sessions.get(ctx.sessionId);
-    if (!map) return [];
-    const pending = [...map.values()];
-    const results: CloseResult[] = [];
-    for (const task of pending) {
-      const id = task.taskId;
-      let result: CloseResult;
+    const sessionId = ctx.sessionId;
+    const gate = sessionGate(sessionId);
+    if (gate.closingAll) return gate.closingAll;
+    gate.closingAll = (async (): Promise<CloseResult[]> => {
       try {
-        result = await close(ctx, id, {});
-      } catch (err) {
-        result = {
-          taskId: id,
-          retained: true,
-          reason: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
-          workspaceDir: task.workspaceDir,
-        };
-      }
-      results.push(result);
-      if (
-        task.mode === 'edit' &&
-        result.retained &&
-        (!result.workspaceDir ||
-          !task.workspaceDir ||
-          !samePath(result.workspaceDir, task.workspaceDir))
-      ) {
-        try {
-          const lastKnown = result.workspaceDir ?? task.lastKnownLocation ?? task.workspaceDir;
-          const location = result.workspaceDir
-            ? `草稿目录已移位，实际位置：${result.workspaceDir}`
-            : `草稿目录无法定位，请人工核查（最后已知位置：${lastKnown ?? '未知'}）`;
-          console.warn(`[dsh-officecli] 任务 ${id} 关闭后保留草稿：${location}`);
-        } catch {
-          // 诊断日志失败不得影响关闭结果。
+        // 已开始的 open 允许完成并纳入本次关闭；关闭期间的新 open 在入口拒绝。
+        await Promise.allSettled(gate.opens);
+        const map = sessions.get(sessionId);
+        const pending = map ? [...map.values()] : [];
+        const results: CloseResult[] = [];
+        for (const task of pending) {
+          const id = task.taskId;
+          let result: CloseResult;
+          try {
+            result = await (closePromises.get(task) ?? close(ctx, id));
+          } catch (err) {
+            result = {
+              taskId: id,
+              retained: true,
+              reason: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
+              workspaceDir: task.workspaceDir,
+            };
+          }
+          results.push(result);
+          if (
+            task.mode === 'edit' &&
+            result.retained &&
+            (!result.workspaceDir ||
+              !task.workspaceDir ||
+              !samePath(result.workspaceDir, task.workspaceDir))
+          ) {
+            try {
+              const lastKnown = result.workspaceDir ?? task.lastKnownLocation ?? task.workspaceDir;
+              const location = result.workspaceDir
+                ? `草稿目录已移位，实际位置：${result.workspaceDir}`
+                : `草稿目录无法定位，请人工核查（最后已知位置：${lastKnown ?? '未知'}）`;
+              console.warn(`[dsh-officecli] 任务 ${id} 关闭后保留草稿：${location}`);
+            } catch {
+              // 诊断日志失败不得影响关闭结果。
+            }
+          }
         }
+        return results;
+      } finally {
+        gates.delete(sessionId);
       }
-    }
-    return results;
+    })();
+    return gate.closingAll;
   }
 
   return {
@@ -505,7 +542,7 @@ export function createTasks(): Tasks {
 /** 重新读取工作目录台账（供恢复/清理模块使用，避免依赖任务内存中的旧对象）。 */
 export async function refreshLedger(task: Task): Promise<Ledger> {
   if (!task.workspaceDir) return task.ledger;
-  const ledger = await readLedger(task.workspaceDir);
+  const ledger = await readTaskLedger(task);
   task.ledger = ledger;
   return ledger;
 }

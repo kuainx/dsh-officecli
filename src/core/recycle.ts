@@ -146,7 +146,7 @@ try {
 }
 `;
 
-const DELETE_SCRIPT = `
+export const DELETE_SCRIPT = `
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8
 try {
@@ -158,9 +158,32 @@ try {
   $full=[System.IO.Path]::GetFullPath($p)
   if ($full -ne $p) { Write-Output '{"ok":false,"error":"path-changed"}'; exit 4 }
   if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { Write-Output '{"ok":false,"error":"missing"}'; exit 2 }
-  $sha=[System.Security.Cryptography.SHA256]::Create()
-  $stream=[System.IO.File]::OpenRead($full)
-  try { $hash=([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant() } finally { $stream.Dispose(); $sha.Dispose() }
+  $hash=$null
+  $hashAttempts=0
+  $hashFailure=$null
+  for ($i=1; $i -le 3; $i++) {
+    $hashAttempts=$i
+    $sha=$null
+    $stream=$null
+    try {
+      $sha=[System.Security.Cryptography.SHA256]::Create()
+      $stream=[System.IO.File]::OpenRead($full)
+      $hash=([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant()
+      $hashFailure=$null
+      break
+    } catch {
+      $hash=$null
+      $hashFailure=$_
+    } finally {
+      if ($null -ne $stream) { $stream.Dispose() }
+      if ($null -ne $sha) { $sha.Dispose() }
+    }
+  }
+  if ($null -eq $hash) {
+    $detail=if ($null -ne $hashFailure) { $hashFailure.Exception.Message } else { 'unknown' }
+    Write-Output (@{ok=$false; error=('hash-read-failed after ' + $hashAttempts + ' attempts: ' + $detail)} | ConvertTo-Json -Compress)
+    exit 6
+  }
   if ($hash -ne $expected.ToLowerInvariant()) { Write-Output '{"ok":false,"error":"hash-changed"}'; exit 5 }
   [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($full,'OnlyErrorDialogs','SendToRecycleBin')
   if (Test-Path -LiteralPath $full) { Write-Output '{"ok":false,"error":"still-exists"}'; exit 3 }
