@@ -209,6 +209,16 @@ MCP 取消只影响对应请求。排队时取消不会执行该操作；编辑�
 
 ## 开发与验证
 
+### DOCX 保存兼容性
+
+`edit`、`exec` 和 `styles` 仍只通过 OfficeCLI 写草稿。实测 1.0.166 在首次保存时可能删除段落文字方向 `tb`、`tbV`、`lrV`、`rlV`，即使 `validate` 零错误。插件在同一写事务中用原生 `raw-set` 替换正文或样式中的相关 `pPr`，分别写成 `lrTb`、`lrTbV`、`tbLrV`、`tbRlV`，再执行用户操作。批量操作合并执行，独立命令先回读预处理结果。只有已验证版本在比较时接受段落缩进、对齐、制表位和方向的标准别名，不把表格对齐当成段落对齐。
+
+冲突缩进、未知版本遇到需转换的方向、无法安全定位的方向或超过 1000 项 / 4 MiB 的预处理会拒绝写入。保存后复核方向、缩进、制表位、对齐以及表格边框和边距等属性；不能确认时回滚并报 `write-unverified`。复杂结构重排、直接改受保护属性可能被保守拒绝，可拆成单步定位；这不是对整个 OOXML 包的无损保证。
+
+`npm run test:compat` 运行离线样本和故障测试。指定 `OFFICECLI_BIN` 后，`npm run test:compat:probe` 直接探测原生行为，`npm run test:compat:integration` 通过插件验证交付重开、检查点恢复和冲突拒绝。可用 `OFFICECLI_ALT_BIN` 加入另一版本；探测结果不会自动激活规则。新增版本前先比较原生差异，再更新 [版本规则](src/core/docx/compat-profile.ts) 并通过真实验收。仅在有意刷新四份固定样本时执行 `npm run fixtures:compat -- --force`。
+
+### 常用命令
+
 ```bash
 npm run check          # 构建并运行默认测试，不要求真实 OfficeCLI
 npm run test:integration  # 构建并依次运行以下两项真实冒烟，需同时满足两项环境要求

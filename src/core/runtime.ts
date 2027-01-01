@@ -207,6 +207,15 @@ async function resolveRealNoRedirect(
   return { real, info };
 }
 
+/**
+ * 冒烟探测的精确版本解析：仅接受整段输出为 officecli/vX.Y.Z 的正式版本。
+ * 预发布/诊断/失败输出一律返回 unknown，避免被当成正式版或用于选择已验证配置。
+ */
+function probedVersion(probe: { ok: boolean; output: string }): string {
+  if (!probe.ok) return 'unknown';
+  return /^(?:officecli\s+)?v?(\d+\.\d+\.\d+)$/i.exec(probe.output.trim())?.[1] ?? 'unknown';
+}
+
 function makeDefaultRunVersion(timeoutMs: number) {
   return async (
     bin: string,
@@ -232,13 +241,7 @@ function makeDefaultRunVersion(timeoutMs: number) {
         if (settled) return;
         settled = true;
         const output = `${stdout}\n${stderr}`.trim();
-        if (
-          ok &&
-          expectedVersion &&
-          !new RegExp(
-            `(^|\\D)${expectedVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\D|$)`,
-          ).test(output)
-        ) {
+        if (ok && expectedVersion && probedVersion({ ok: true, output }) !== expectedVersion) {
           resolve({ ok: false, output });
           return;
         }
@@ -527,7 +530,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         ]);
         if (smokeTimer) clearTimeout(smokeTimer);
         checkAborted();
-        if (!smoke.ok) {
+        if (!smoke.ok || probedVersion(smoke) !== version) {
           throw fail(
             'smoke-failed',
             `OfficeCLI ${version} 冒烟检查失败（--version 输出异常或超时）：${smoke.output.slice(0, 200)}`,
@@ -593,10 +596,9 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
       throw fail('invalid-binary', `显式指定的 officecli 文件过小，拒绝执行：${real}`);
     await checkNativeFile(real);
     const probe = await runVersion(real);
-    const m = /(\d+\.\d+\.\d+)/.exec(probe.output);
     return {
       path: abs,
-      version: m?.[1] ?? 'unknown',
+      version: probedVersion(probe),
       asset: assetFor(platform, arch, platform === 'linux' ? (deps.libc ?? 'glibc') : undefined),
     };
   }
@@ -612,9 +614,8 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         if (info.size < 1024) continue;
         await checkNativeFile(real);
         const probe = await runVersion(real);
-        if (!probe.ok && !/\d+\.\d+\.\d+/.test(probe.output)) continue;
-        const m = /(\d+\.\d+\.\d+)/.exec(probe.output);
-        return { path: candidate, version: m?.[1] ?? 'unknown', asset: await resolveAsset() };
+        if (!probe.ok) continue;
+        return { path: candidate, version: probedVersion(probe), asset: await resolveAsset() };
       } catch {
         // 尝试下一个 PATH 项。
       }
@@ -758,7 +759,7 @@ export function createRuntime(home: string, deps: RuntimeDeps = {}): Runtime {
         throw fail('invalid-version', `无效的版本号：${JSON.stringify(version)}`);
       const { binary } = await verifyInstalled(version);
       const smoke = await runVersion(binary.path, version);
-      if (!smoke.ok)
+      if (!smoke.ok || probedVersion(smoke) !== version)
         throw fail(
           'smoke-failed',
           `回退目标 ${version} 冒烟检查失败：${smoke.output.slice(0, 200)}`,

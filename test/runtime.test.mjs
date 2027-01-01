@@ -175,6 +175,50 @@ test('新版本冒烟失败，旧版本仍可执行；现有版本被改会被�
   }
 });
 
+test('受管安装与回退冒烟只接受精确版本输出', async () => {
+  const home = await tempHome();
+  try {
+    const ambiguousProbes = [
+      [true, '1.0.166-rc1'],
+      [true, 'officecli 1.0.166-rc1'],
+      [true, '诊断：期望 1.0.166，但进程启动失败'],
+      [true, 'officecli v1.0.166\n警告：更新检查失败'],
+      [false, '1.0.166'],
+    ];
+    for (const [ok, output] of ambiguousProbes) {
+      const rt = createRuntime(
+        home,
+        baseDeps(fakeDownloader().downloader, {
+          runVersion: async () => ({ ok, output }),
+        }),
+      );
+      await assert.rejects(rt.install('1.0.166'), (e) => e.code === 'smoke-failed');
+      assert.equal((await rt.readSettings()).runtimeVersion, '');
+      assert.equal(existsSync(path.join(home, 'runtime', '1.0.166')), false);
+    }
+
+    const good = createRuntime(home, baseDeps(fakeDownloader().downloader));
+    assert.equal((await good.install('1.0.166')).version, '1.0.166');
+    assert.equal((await good.install('1.0.167')).version, '1.0.167');
+
+    for (const [ok, output] of ambiguousProbes) {
+      const bad = createRuntime(
+        home,
+        baseDeps(fakeDownloader().downloader, {
+          runVersion: async () => ({ ok, output }),
+        }),
+      );
+      await assert.rejects(bad.rollback('1.0.166'), (e) => e.code === 'smoke-failed');
+      assert.equal((await bad.readSettings()).runtimeVersion, '1.0.167');
+    }
+    const back = await good.rollback('1.0.166');
+    assert.equal(back.version, '1.0.166');
+    assert.equal((await good.readSettings()).runtimeVersion, '1.0.166');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 async function installedPair(t) {
   const home = await tempHome();
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -414,6 +458,20 @@ test('check/rollback/configure 与 MCP 离线查找规则', async () => {
     const rtPath = createRuntime(home, baseDeps(fd.downloader, { env }));
     const explicit = await rtPath.resolve('dsh', sys);
     assert.equal(explicit.path, sys);
+    for (const [ok, output, expected] of [
+      [true, 'OfficeCLI v1.0.166\r\n', '1.0.166'],
+      [true, '1.0.166-rc1', 'unknown'],
+      [false, '1.0.166', 'unknown'],
+    ]) {
+      const probe = createRuntime(
+        home,
+        baseDeps(fd.downloader, {
+          env,
+          runVersion: async () => ({ ok, output }),
+        }),
+      );
+      assert.equal((await probe.resolve('dsh', sys)).version, expected);
+    }
 
     // 显式路径无效必须报错，不回退
     await assert.rejects(rtPath.resolve('dsh', path.join(binDir, 'missing.exe')));
@@ -444,6 +502,42 @@ test('check/rollback/configure 与 MCP 离线查找规则', async () => {
   } finally {
     await rm(home, { recursive: true, force: true });
     await rm(binDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP 的 PATH 查找跳过探测失败候选并使用精确版本', async () => {
+  const home = await tempHome();
+  const badDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-path-bad-'));
+  const goodDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-path-good-'));
+  try {
+    const exe = process.platform === 'win32' ? 'officecli.exe' : 'officecli';
+    const bad = path.join(badDir, exe);
+    const good = path.join(goodDir, exe);
+    await writeFile(bad, PE_X64);
+    await writeFile(good, PE_X64);
+    await chmod(bad, 0o755);
+    await chmod(good, 0o755);
+    const env = { PATH: [badDir, goodDir].join(path.delimiter) };
+    let probes = 0;
+    const rt = createRuntime(
+      home,
+      baseDeps(fakeDownloader().downloader, {
+        env,
+        runVersion: async () => {
+          probes += 1;
+          if (probes === 1) return { ok: false, output: '诊断：期望 1.0.166，但进程退出失败' };
+          return { ok: true, output: 'OfficeCLI v1.0.166\r\n' };
+        },
+      }),
+    );
+    const found = await rt.resolve('mcp');
+    assert.equal(found.path, good);
+    assert.equal(found.version, '1.0.166');
+    assert.equal(probes, 2);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(badDir, { recursive: true, force: true });
+    await rm(goodDir, { recursive: true, force: true });
   }
 });
 

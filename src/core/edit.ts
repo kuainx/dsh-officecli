@@ -21,7 +21,8 @@ import { mutate } from './mutation.js';
 import { planEdit, planExec, type Intent } from './policy.js';
 import type { Operation, Req } from './requests.js';
 import type { Context, Task } from './tasks.js';
-import { indexDocx, type DocIndex, type Location } from './docx/index.js';
+import { indexDocx, readZipXmlEntries, type DocIndex, type Location } from './docx/index.js';
+import { planCompatibility } from './docx/compat.js';
 import { compareFormula } from './docx/compare.js';
 import { assertRawSetAllowed, planWrite, type WriteCheck, type WritePlan } from './docx/write.js';
 import { enforceStyleGuard, snapshotStyleGuard } from './docx/style-edit.js';
@@ -422,22 +423,40 @@ function verifyCheck(after: DocIndex, check: WriteCheck): void {
   }
 }
 
+async function writeGuard(t: Task, signal?: AbortSignal) {
+  const zip = await readZipXmlEntries(t.workFile);
+  const guard = await snapshotStyleGuard(t.workFile, t.binary.version, zip);
+  const compat = planCompatibility(t, zip, false, signal);
+  return {
+    ...compat,
+    async check(context: string, items: BatchItem[]) {
+      const after = await readZipXmlEntries(t.workFile);
+      enforceStyleGuard(
+        guard,
+        await snapshotStyleGuard(t.workFile, t.binary.version, after),
+        context,
+      );
+      compat.verify(after, items);
+    },
+  };
+}
+
 async function runDocxWrite(t: Task, ops: Operation[], signal?: AbortSignal): Promise<CliResult> {
   return await mutate<CliResult>(
     t,
     {
       prepare: async () => {
-        const styleGuard = await snapshotStyleGuard(t.workFile);
+        const guard = await writeGuard(t, signal);
         const before = await indexDocx(t);
         const plan = await planWrite(t, before, ops, signal);
         return async () => {
           if (plan.items.length === 0) {
             return { exitCode: 0, data: { ok: true }, warnings: [], items: [] };
           }
-          const res = await t.cli.runBatch(t.workFile, plan.items, signal);
+          const res = await guard.batch(plan.items);
           if (res.exitCode === 0) {
             await verifyDocxWrite(t, before, plan);
-            enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '编辑');
+            await guard.check('编辑', plan.items);
           }
           return res;
         };
@@ -666,7 +685,7 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
     t,
     {
       prepare: async () => {
-        const styleGuard = await snapshotStyleGuard(t.workFile);
+        const guard = await writeGuard(t, ctx.signal);
         if (intent.kind === 'raw') {
           const before = await indexDocx(t, {
             part: intent.part,
@@ -682,6 +701,7 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
           });
           const expected = predictRawSetWrite(before, intent);
           return async () => {
+            await guard.beforeCommand();
             const res = await t.cli.runCommand(
               t.workFile,
               'raw-set',
@@ -690,7 +710,7 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
             );
             if (res.exitCode === 0) {
               await verifyRawSetWrite(t, expected, { part: intent.part, xml: intent.xml });
-              enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '执行');
+              await guard.check('执行', [{ command: 'raw-set', action: intent.action }]);
             }
             return res;
           };
@@ -699,9 +719,20 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
           const index = await indexDocx(t);
           guardDirectDocxWriteArgs(index, intent.verb, intent.args);
           return async () => {
+            await guard.beforeCommand();
             const res = await t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
             if (res.exitCode === 0) {
-              enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '执行');
+              await guard.check('执行', [
+                {
+                  command: intent.verb,
+                  path: intent.args[0],
+                  props: Object.fromEntries(
+                    intent.args
+                      .filter((v, i) => intent.args[i - 1] === '--prop')
+                      .map((v) => v.split('=')),
+                  ),
+                },
+              ]);
             }
             return res;
           };

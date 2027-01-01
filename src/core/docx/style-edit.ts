@@ -8,6 +8,7 @@
  *   被改写或删除时拒绝，允许新建样式与普通文档改动。
  */
 import { XMLSerializer } from '@xmldom/xmldom';
+import { compatProfile, paragraphAlias, legacyDirections } from './compat-profile.js';
 import type { BatchItem } from '../cli.js';
 import { fail } from '../errors.js';
 import type {
@@ -395,7 +396,7 @@ function serializedStyle(el: XmlNodeLike): string {
   return new XMLSerializer().serializeToString(el as never);
 }
 
-function canonicalChildren(node: XmlNodeLike): unknown[] {
+function canonicalChildren(node: XmlNodeLike, aliases: boolean): unknown[] {
   const out: unknown[] = [];
   const list = node.childNodes;
   if (!list) return out;
@@ -411,7 +412,7 @@ function canonicalChildren(node: XmlNodeLike): unknown[] {
     if (!child) continue;
     const type = child.nodeType;
     if (type === 1) {
-      out.push(canonicalNode(child));
+      out.push(canonicalNode(child, aliases));
       continue;
     }
     if (type === 3 || type === 4) {
@@ -440,7 +441,7 @@ function canonicalChildren(node: XmlNodeLike): unknown[] {
 }
 
 /** 规范化语义树：忽略命名空间声明、元素间格式空白、属性顺序；保留有效文本/CDATA、注释、PI 与命名空间语义。 */
-function canonicalNode(node: XmlNodeLike): unknown {
+function canonicalNode(node: XmlNodeLike, aliases = false): unknown {
   const attrs: Array<[string, string]> = [];
   const list = node.attributes;
   if (list) {
@@ -450,21 +451,24 @@ function canonicalNode(node: XmlNodeLike): unknown {
       const rawName = item.name ?? '';
       if (rawName === 'xmlns' || rawName.startsWith('xmlns:')) continue;
       const local = item.localName ?? rawName.split(':').pop() ?? rawName;
-      attrs.push([`${item.namespaceURI ?? ''}|${local}`, item.value ?? '']);
+      const value = item.value ?? '';
+      const [key, normalized] =
+        aliases && item.namespaceURI === W_NS ? paragraphAlias(node, local, value) : [local, value];
+      attrs.push([`${item.namespaceURI ?? ''}|${key}`, normalized]);
     }
   }
   attrs.sort((a, b) =>
     a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
   );
-  return [`${nsOf(node)}|${localOf(node)}`, attrs, canonicalChildren(node)];
+  return [`${nsOf(node)}|${localOf(node)}`, attrs, canonicalChildren(node, aliases)];
 }
 
 export function canonicalStyleNode(el: XmlNodeLike): string {
   return JSON.stringify(canonicalNode(el));
 }
 
-export function canonicalStylesRoot(root: XmlNodeLike): string {
-  return JSON.stringify(canonicalNode(root));
+export function canonicalStylesRoot(root: XmlNodeLike, version?: string): string {
+  return JSON.stringify(canonicalNode(root, compatProfile(version)?.aliases));
 }
 
 /* ------------------------------ 读取/解析 ------------------------------ */
@@ -1478,9 +1482,26 @@ function validateUpdateInput(op: StyleUpdateOperation): void {
 function applyOperationsInternal(
   pkg: StylesPackage,
   operations: StyleWriteOperation[],
+  version?: string,
 ): StyleApplyPlan {
   const doc = pkg.stylesDoc;
   const root = pkg.stylesRoot;
+  // Changed styles and copies serialize their own fragments after the compatibility prefix.
+  const profile = compatProfile(version);
+  if (profile) {
+    for (const el of Array.from(doc.getElementsByTagNameNS(W_NS, 'textDirection')) as AnyEl[]) {
+      const value = attr(el, 'val') ?? '';
+      const legacy = legacyDirections.get(value);
+      if (
+        legacy &&
+        profile.lostDirections.has(value) &&
+        el.parentNode &&
+        nsOf(el.parentNode) === W_NS &&
+        localOf(el.parentNode) === 'pPr'
+      )
+        el.setAttributeNS?.(W_NS, 'w:val', legacy);
+    }
+  }
   const originalSlots = collectStyleSlots(root);
   // 原文档重复 ID 直接拒绝任何写入（无法唯一定位目标）。
   const originalIds = new Set<string>();
@@ -1733,14 +1754,15 @@ function applyOperationsInternal(
       xml: serializedStyle(slot.el),
     });
   }
-  return { results: ctx.results, items, expectedRoot: canonicalStylesRoot(root) };
+  return { results: ctx.results, items, expectedRoot: canonicalStylesRoot(root, version) };
 }
 
 export function applyStyleOperations(
   pkg: StylesPackage,
   operations: StyleWriteOperation[],
+  version?: string,
 ): StyleApplyPlan {
-  return applyOperationsInternal(pkg, operations);
+  return applyOperationsInternal(pkg, operations, version);
 }
 
 export function readStyleFingerprints(pkg: StylesPackage): Map<string, string> {
@@ -1770,14 +1792,18 @@ export interface StyleGuardSnapshot {
   duplicates: string[];
 }
 
-export async function snapshotStyleGuard(file: string): Promise<StyleGuardSnapshot> {
+export async function snapshotStyleGuard(
+  file: string,
+  version?: string,
+  source?: StylesPackage['zip'],
+): Promise<StyleGuardSnapshot> {
   const empty: StyleGuardSnapshot = {
     present: false,
     valid: false,
     styles: new Map(),
     duplicates: [],
   };
-  const zip = await readZipXmlEntries(file);
+  const zip = source ?? (await readZipXmlEntries(file));
   const optionalEntry = (name: string): Buffer | undefined => zip.entries.get(name.toLowerCase());
   const rootRelsBytes = optionalEntry('_rels/.rels');
   if (!rootRelsBytes) return empty;
@@ -1826,7 +1852,7 @@ export async function snapshotStyleGuard(file: string): Promise<StyleGuardSnapsh
       continue;
     }
     styles.set(slot.id, {
-      canonical: canonicalStyleNode(slot.el),
+      canonical: canonicalStylesRoot(slot.el, version),
       type: slot.type,
       customStyle: slot.customStyle,
       isDefault: slot.isDefault,

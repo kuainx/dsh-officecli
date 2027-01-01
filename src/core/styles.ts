@@ -20,6 +20,7 @@ import type {
 } from './requests.js';
 import type { Task } from './tasks.js';
 import { readDocxStyles } from './docx/index.js';
+import { planCompatibility } from './docx/compat.js';
 import type { StyleCatalogEntry } from './docx/styles.js';
 import {
   applyStyleOperations,
@@ -347,7 +348,8 @@ async function writeStyles(t: Task, req: StylesReq, signal?: AbortSignal): Promi
         const pkg = await loadStylesPackage(t.workFile);
         const originalSlots = collectStyleSlots(pkg.stylesRoot);
         const scan = scanContentReferences(pkg);
-        const plan = applyStyleOperations(pkg, operations);
+        const compat = planCompatibility(t, pkg.zip, true, signal);
+        const plan = applyStyleOperations(pkg, operations, t.binary.version);
         const results = plan.results.map((entry) => {
           const impact = usageImpact(originalSlots, scan, entry.id);
           return {
@@ -365,7 +367,7 @@ async function writeStyles(t: Task, req: StylesReq, signal?: AbortSignal): Promi
               results: results as unknown as Json,
             } as Json;
           }
-          const res = await t.cli.runBatch(t.workFile, plan.items, signal);
+          const res = await compat.batch(plan.items);
           if (res.exitCode !== 0) {
             const detail =
               res.warnings.map((warning) => `${warning.code}:${warning.message}`).join('; ') ||
@@ -376,7 +378,8 @@ async function writeStyles(t: Task, req: StylesReq, signal?: AbortSignal): Promi
             throw fail('mutation-failed', `样式写入失败（${detail}），已回滚草稿`);
           }
           const afterPkg = await loadStylesPackage(t.workFile);
-          if (canonicalStylesRoot(afterPkg.stylesRoot) !== plan.expectedRoot) {
+          compat.verify(afterPkg.zip);
+          if (canonicalStylesRoot(afterPkg.stylesRoot, t.binary.version) !== plan.expectedRoot) {
             throw fail(
               'write-unverified',
               '写入回读校验失败：样式部件内容与预期不一致，已回滚草稿',
