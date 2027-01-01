@@ -4,7 +4,7 @@
  *
  *   OFFICECLI_BIN=<officecli 二进制路径> node test/generators/generate-documents.mjs [--force]
  *
- * - 使用 OFFICECLI_BIN 创建四份冒烟样本，独立打包原生公式与样式样本，统一验证和登记。
+ * - 使用 OFFICECLI_BIN 创建四份冒烟样本，独立打包原生公式、样式与样式继承样本，统一验证和登记。
  * - 子进程在隔离临时目录中运行且只接收相对路径；生成后检查样本 ZIP 内不包含本机绝对路径等元数据。
  * - 目标已存在时默认拒绝覆盖，只有显式传入 --force 才覆盖；冒烟测试不会调用本脚本。
  */
@@ -29,6 +29,7 @@ import { PNG } from 'pngjs';
 import yauzl from 'yauzl';
 import { buildDocx as packDocx } from '../fixtures/docx.mjs';
 import { cases } from './formula-cases.mjs';
+import { buildStyleInheritance } from './style-inheritance.mjs';
 import { buildTextStyles } from './text-styles.mjs';
 import {
   DOCUMENTS_DIR,
@@ -593,6 +594,15 @@ async function main(argv) {
           return { file, validateErrors: await validateFile(run, file, file) };
         },
       },
+      {
+        name: DOCUMENT_FIXTURES.inheritance,
+        format: 'docx',
+        async build() {
+          const file = DOCUMENT_FIXTURES.inheritance;
+          await writeFile(path.join(workDir, file), await buildStyleInheritance());
+          return { file, validateErrors: await validateFile(run, file, file) };
+        },
+      },
     ];
     const needles = sensitiveNeedles([
       PROJECT_ROOT,
@@ -629,6 +639,9 @@ async function main(argv) {
         generatorSha256: sha256(await readFile(SCRIPT_PATH)),
         stylesGeneratorSha256: sha256(
           await readFile(new URL('./text-styles.mjs', import.meta.url)),
+        ),
+        styleInheritanceGeneratorSha256: sha256(
+          await readFile(new URL('./style-inheritance.mjs', import.meta.url)),
         ),
         formulaCasesSha256: sha256(JSON.stringify(cases)),
         binary: 'OFFICECLI_BIN',

@@ -27,6 +27,7 @@ import { createTasks } from '../../lib/src/core/tasks.js';
 import { createTools } from '../../lib/src/core/tools.js';
 import { verifyFormulas } from './formulas.mjs';
 import { verifyNativeOmml } from './native-omml.mjs';
+import { verifyStyleInheritance } from './style-inheritance.mjs';
 import { verifyTextStyles } from './text-styles.mjs';
 import { verifyFormatStyles } from './format-styles.mjs';
 
@@ -130,6 +131,7 @@ async function prerequisiteProblems(env) {
       DOCUMENT_FIXTURES.chinese,
       DOCUMENT_FIXTURES.complex,
       DOCUMENT_FIXTURES.styles,
+      DOCUMENT_FIXTURES.inheritance,
     ])),
   );
   for (const rel of [
@@ -407,6 +409,7 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv, manifest) {
 
   try {
     await verifyTextStyles(call, await stageValidatedFixture(DOCUMENT_FIXTURES.styles));
+    await verifyStyleInheritance(call, await stageValidatedFixture(DOCUMENT_FIXTURES.inheritance));
     const chinese = await verifyFormulas(
       call,
       await stageValidatedFixture(DOCUMENT_FIXTURES.chinese),

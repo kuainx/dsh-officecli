@@ -8,13 +8,17 @@
 
 1. 仅在有意更新基准时，从仓库根目录设置 `OFFICECLI_BIN` 指向已核验的 OfficeCLI，运行 `npm run fixtures:generate -- --force`。不加 `--force` 时拒绝覆盖。不要同时运行生成器或冒烟测试。
 2. 检查 `manifest.json` 中的生成器摘要、二进制版本与摘要、各文档大小、SHA-256 和校验结果。文档包含时间戳，即使输入相同，重新生成也不保证字节相同。
-3. 检查文档内容及元数据，复跑默认和真实集成测试，将七份文档和清单一并提交。若生成器提示恢复未完成，请先检查提示目录中的备份，勿提交暂存目录。
+3. 检查文档内容及元数据，复跑默认和真实集成测试，将八份文档和清单一并提交。若生成器提示恢复未完成，请先检查提示目录中的备份，勿提交暂存目录。
 
 ## 文字和对象样式
 
 `text-styles.docx` 由[原生生成器](../../generators/text-styles.mjs)构造。STYLE-01–14 为单项格式，15–22 覆盖组合、相邻文字和公式，23–28 对照段落及字符样式、直接覆盖、显式关闭与未设置。离线测试核对直接格式和 XML 来源，不推算 Word 最终渲染样式。特别是 STYLE-28 对比继承与直接设置，不代表 `color=none` 会删除直接格式。
 
 [Word 验收](../../integration/text-styles.mjs)仅允许目标文字或属性变化，逐段比较草稿、交付件和恢复后的内容。[跨格式验收](../../integration/format-styles.mjs)在修改内容前设置样式，交付后独立解析 PPT 标题、段落与形状填充，以及 Excel 单元格的字体、填充、边框、数字格式和相邻公式。
+
+## 样式继承
+
+`style-inheritance.docx` 由[原生生成器](../../generators/style-inheritance.mjs)构造。INHERIT-01–08 覆盖 docDefaults、Normal→Mid→Leaf 多级段落样式与 CharBase→CharLeaf 多级字符样式、中文字体的 ascii/hAnsi/eastAsia/cs 分槽、直接格式覆盖、显式关闭、同段混合多个来源的 run，以及只应用文档默认值的段落。[离线测试](../../style-inheritance.test.mjs)核对清单、生成器摘要、effective/full 逐字段值与 compact styleHints；[真实读验收](../../integration/style-inheritance.mjs)在只读任务中核对相同期望。
 
 ## 中文与有损公式专项
 

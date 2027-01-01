@@ -150,6 +150,8 @@ npm run smoke:office   # 需要 OFFICECLI_BIN；可再加 OFFICECLI_ALT_BIN 输�
 npm run smoke:stdio    # 需要 DSH_OFFICECLI_TEST_BIN 与可用的 OFFICECLI_BIN（或 PATH）
 ```
 
+默认测试包含 [DOCX 兼容快照](test/compatibility.test.mjs)：按文档和模式分别核对五份旧样本 `basic`、`direct` 的索引 `blocks` 与 `parts`（含字段顺序）。若摘要变化，先确认样本字节，再比较对应模式的索引内容；只有确认是预期兼容性变更时才人工更新摘要。生成样本不会刷新这些快照。
+
 两项冒烟使用 [固定文档样本](test/fixtures/documents/README.md)，先校验并复制到各自的工作目录，再通过正常任务入口打开。双版本对比使用相同的输入字节。常规测试不重新生成样本，也不下载运行时。
 
 本地验证可将 `DSH_OFFICECLI_TEST_BIN` 指向本仓库构建的 `lib/src/bin/officecli-plugin.js`；验证发布包时应改用消费目录内实际安装的入口。冒烟脚本在缺少二进制、构建产物或运行资源时会明确列出原因并退出非零，不会空跑通过。验收记录与未验证项见 [docs/acceptance.md](docs/acceptance.md)。
