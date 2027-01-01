@@ -4,5 +4,10 @@
   "printWidth": 100,
   "arrowParens": "always",
   "trailingComma": "all",
-  "ignorePatterns": ["lib/**", "node_modules/**", "package-lock.json"]
+  "ignorePatterns": [
+    "lib/**",
+    "node_modules/**",
+    "package-lock.json",
+    "test/fixtures/compat/manifest.json"
+  ]
 }

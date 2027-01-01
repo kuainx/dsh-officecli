@@ -1,0 +1,184 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "generator": "test/generators/compat.mjs",
+    "generatorSha256": "fae96d2dc3804c08d132627d99140fc55212637ae7814de0569416f638caa972",
+    "base": "assets/empty.docx",
+    "baseSha256": "8193cea2f9498802d12f524ff2455683bb8bdb72727b336eac983f11041e6fb2",
+    "deterministic": true
+  },
+  "fixtures": {
+    "old.docx": {
+      "mode": "old",
+      "target": {
+        "paragraph": "/body/p[1]",
+        "run": "/body/p[1]/r[1]",
+        "text": "Compat target ABC"
+      },
+      "styleIds": [
+        "Normal",
+        "CompatBase",
+        "Case0",
+        "Case1",
+        "Case2",
+        "Case3",
+        "Case4",
+        "Case5",
+        "Derived",
+        "Emphasis",
+        "CompatRemovable",
+        "CompatTableBase",
+        "CompatTable"
+      ],
+      "directions": {
+        "body": [
+          "btLr",
+          "lrTb",
+          "lrTbV",
+          "tbLrV",
+          "tbRl",
+          "tbRlV"
+        ],
+        "styles": [
+          "btLr",
+          "lrTb",
+          "lrTbV",
+          "tbLrV",
+          "tbRl",
+          "tbRlV"
+        ]
+      },
+      "bytes": 17062,
+      "sha256": "88ed8ec239cc32c2e84d16b6aa39cd797aa568d35639af833094ac7baa6694e9"
+    },
+    "new.docx": {
+      "mode": "new",
+      "target": {
+        "paragraph": "/body/p[1]",
+        "run": "/body/p[1]/r[1]",
+        "text": "Compat target ABC"
+      },
+      "styleIds": [
+        "Normal",
+        "CompatBase",
+        "Case0",
+        "Case1",
+        "Case2",
+        "Case3",
+        "Case4",
+        "Case5",
+        "Derived",
+        "Emphasis",
+        "CompatRemovable",
+        "CompatTableBase",
+        "CompatTable"
+      ],
+      "directions": {
+        "body": [
+          "lr",
+          "tb",
+          "tbV",
+          "lrV",
+          "rl",
+          "rlV"
+        ],
+        "styles": [
+          "lr",
+          "tb",
+          "tbV",
+          "lrV",
+          "rl",
+          "rlV"
+        ]
+      },
+      "bytes": 17003,
+      "sha256": "045b11c811cd121c51933a7e9b04debb2a59a40d1e37496ea93b41cdc720eb10"
+    },
+    "mixed.docx": {
+      "mode": "mixed",
+      "target": {
+        "paragraph": "/body/p[1]",
+        "run": "/body/p[1]/r[1]",
+        "text": "Compat target ABC"
+      },
+      "styleIds": [
+        "Normal",
+        "CompatBase",
+        "Case0",
+        "Case1",
+        "Case2",
+        "Case3",
+        "Case4",
+        "Case5",
+        "Derived",
+        "Emphasis",
+        "CompatRemovable",
+        "CompatTableBase",
+        "CompatTable"
+      ],
+      "directions": {
+        "body": [
+          "lr",
+          "lrTb",
+          "tbV",
+          "tbLrV",
+          "tbRl",
+          "rlV"
+        ],
+        "styles": [
+          "btLr",
+          "tb",
+          "lrTbV",
+          "lrV",
+          "rl",
+          "tbRlV"
+        ]
+      },
+      "bytes": 16947,
+      "sha256": "1b4d12a27c94c768a5fe5166ee60877928f11e734ee81a3a982479c06e98f935"
+    },
+    "conflict.docx": {
+      "mode": "conflict",
+      "target": {
+        "paragraph": "/body/p[1]",
+        "run": "/body/p[1]/r[1]",
+        "text": "Compat target ABC"
+      },
+      "styleIds": [
+        "Normal",
+        "CompatBase",
+        "Case0",
+        "Case1",
+        "Case2",
+        "Case3",
+        "Case4",
+        "Case5",
+        "Derived",
+        "Emphasis",
+        "CompatRemovable",
+        "CompatTableBase",
+        "CompatTable"
+      ],
+      "directions": {
+        "body": [
+          "lr",
+          "tb",
+          "tbV",
+          "lrV",
+          "rl",
+          "rlV"
+        ],
+        "styles": [
+          "lrTb",
+          "lrTbV",
+          "tbLrV",
+          "tbRl",
+          "tbRlV",
+          "btLr"
+        ]
+      },
+      "bytes": 18907,
+      "sha256": "93fd455b584bb99bcff0a045678d991294048bf106aa6318cd2953eb7e3a95ff"
+    }
+  }
+}
