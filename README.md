@@ -106,9 +106,12 @@ MCP 取消只影响对应请求。排队时取消不会执行该操作；编辑�
 ## 开发与验证
 
 ```bash
-npm run check          # 构建并运行全部单元/集成测试
+npm run check          # 构建并运行默认测试，不要求真实 OfficeCLI
+npm run test:integration  # 构建并依次运行以下两项真实冒烟，需同时满足两项环境要求
 npm run smoke:office   # 需要 OFFICECLI_BIN；可再加 OFFICECLI_ALT_BIN 输出双版本差异
 npm run smoke:stdio    # 需要 DSH_OFFICECLI_TEST_BIN 与可用的 OFFICECLI_BIN（或 PATH）
 ```
 
-冒烟脚本在缺少二进制、构建产物或运行资源时会明确列出原因并退出非零，不会空跑通过。验收记录与未验证项见 [docs/acceptance.md](docs/acceptance.md)。
+两项冒烟使用 [固定文档样本](test/fixtures/documents/README.md)，先校验并复制到各自的工作目录，再通过正常任务入口打开。双版本对比使用相同的输入字节。常规测试不重新生成样本，也不下载运行时。
+
+本地验证可将 `DSH_OFFICECLI_TEST_BIN` 指向本仓库构建的 `lib/src/bin/officecli-plugin.js`；验证发布包时应改用消费目录内实际安装的入口。冒烟脚本在缺少二进制、构建产物或运行资源时会明确列出原因并退出非零，不会空跑通过。验收记录与未验证项见 [docs/acceptance.md](docs/acceptance.md)。

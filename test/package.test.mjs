@@ -156,6 +156,12 @@ test('prepack 只构建且两条冒烟脚本指向真实集成入口', async () 
   assert.equal(pkg.scripts?.prepack, 'npm run build');
   assert.equal(pkg.scripts?.['smoke:office'], 'node test/integration/office.mjs');
   assert.equal(pkg.scripts?.['smoke:stdio'], 'node test/integration/stdio.mjs');
+  assert.equal(pkg.scripts?.['fixtures:generate'], 'node test/generators/generate-documents.mjs');
+  assert.equal(
+    pkg.scripts?.['test:integration'],
+    'npm run build && npm run smoke:stdio && npm run smoke:office',
+    '集成测试只消费样本，不应隐式重建基准',
+  );
   for (const rel of ['test/integration/office.mjs', 'test/integration/stdio.mjs']) {
     const info = await stat(path.join(ROOT, rel));
     assert.equal(info.isFile(), true, `缺少冒烟脚本 ${rel}`);

@@ -4,57 +4,37 @@
  *
  * - 由环境变量 OFFICECLI_BIN 指定主测试二进制（基线 1.0.166）；可选 OFFICECLI_ALT_BIN 指定目标最新版，两次运行后输出差异。
  * - 环境未就绪（缺二进制/缺编译产物）时明确列出原因并退出 1，不以空跑通过。
- * - 通过真实 officecli 合成 DOCX/PPTX/XLSX（文字、表格、样式、批注、图片、公式、幻灯片、单元格公式），
- *   再用共享核心 createTools 全链路打开、读取、编辑、检查点、预览、交付、关闭，核对：
+ * - 使用 test/fixtures/documents 中固定的 DOCX/PPTX/XLSX 样本（由生成脚本显式用 OFFICECLI_BIN 生成），
+ *   先按 manifest.json 核验并独占复制到工作目录，再用共享核心 createTools 全链路打开、读取、编辑、
+ *   检查点、预览、交付、关闭，核对：
  *   OMML 与无损判定、修改后回读、validate、原件哈希、预览缓存与写锁释放。
  * - 不依赖 DSH 宿主；不修改用户真实文档，全部产物位于临时目录并在结束时清理。
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PNG } from 'pngjs';
+import {
+  DOCUMENT_FIXTURES,
+  documentFixtureProblems,
+  readDocumentManifest,
+  stageDocumentFixture,
+} from '../fixtures/documents.mjs';
 import { commitLockPath } from '../../lib/src/core/replace.js';
 import { createRuntime } from '../../lib/src/core/runtime.js';
 import { createTasks } from '../../lib/src/core/tasks.js';
 import { createTools } from '../../lib/src/core/tools.js';
+import { verifyFormulas } from './formulas.mjs';
+import { verifyNativeOmml } from './native-omml.mjs';
+import { verifyTextStyles } from './text-styles.mjs';
+import { verifyFormatStyles } from './format-styles.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const OMML_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PREVIEW_BACKENDS = ['word-com', 'libreoffice', 'html'];
-const FORMULAS = [
-  'a+b=c',
-  'x^2+y^2=r^2',
-  '\\frac{a+b}{c}',
-  '\\sqrt{x+1}',
-  'E=mc^2',
-  '\\alpha+\\beta=\\gamma',
-  '\\sum_{i=1}^{n} i',
-  '\\prod_{k=1}^{n} k',
-  '\\int_{0}^{1} x dx',
-  'x_{1}+x_{2}',
-  '\\frac{1}{2}',
-  '\\sin(x)+\\cos(y)',
-  '\\lim_{x\\to 0} \\frac{\\sin x}{x}',
-  '(a+b)^2',
-  '\\sqrt{\\frac{a}{b}}',
-  'e^{i\\pi}+1=0',
-  '\\vec{v}',
-  '\\overline{AB}',
-  '\\hat{x}',
-  'a \\le b \\le c',
-  '\\frac{x^2}{y^3}',
-  '\\sqrt{a^2+b^2}',
-];
-const XML_EQUATIONS = [
-  // 前置上下标 m:sPre（officecli 1.0.166 转换器不覆盖，预期判有损并保留 OMML）
-  `<m:oMath xmlns:m="${OMML_NS}"><m:sPre><m:sub><m:r><m:t>a</m:t></m:r></m:sub><m:sup><m:r><m:t>b</m:t></m:r></m:sup><m:e><m:r><m:t>X</m:t></m:r></m:e></m:sPre></m:oMath>`,
-  // 幻影占位 m:phant（同上）
-  `<m:oMath xmlns:m="${OMML_NS}"><m:phant><m:phantPr><m:show m:val="0"/></m:phantPr><m:e><m:r><m:t>H</m:t></m:r></m:e></m:phant><m:r><m:t>=1</m:t></m:r></m:oMath>`,
-];
-const TOTAL_EQUATIONS = FORMULAS.length + XML_EQUATIONS.length;
+const TOTAL_EQUATIONS = 24; // 固定样本 smoke-formulas.docx：22 条 LaTeX 公式 + 2 条原生复杂 OMML
 
 function out(line) {
   process.stdout.write(`${line}\n`);
@@ -142,6 +122,16 @@ async function prerequisiteProblems(env) {
       problems.push(`OFFICECLI_ALT_BIN 指向的文件不存在：${abs}`);
     }
   }
+  problems.push(
+    ...(await documentFixtureProblems([
+      DOCUMENT_FIXTURES.docx,
+      DOCUMENT_FIXTURES.pptx,
+      DOCUMENT_FIXTURES.xlsx,
+      DOCUMENT_FIXTURES.chinese,
+      DOCUMENT_FIXTURES.complex,
+      DOCUMENT_FIXTURES.styles,
+    ])),
+  );
   for (const rel of [
     'lib/src/core/runtime.js',
     'lib/src/core/tasks.js',
@@ -158,9 +148,8 @@ async function prerequisiteProblems(env) {
   return problems;
 }
 
-function createCliRunner(binPath, cliEnv, scratchDir) {
-  let batchSeq = 0;
-  async function runCli(args, timeout = 120000) {
+function createCliRunner(binPath, cliEnv) {
+  return function runCli(args, timeout = 120000) {
     const result = spawnSync(binPath, args, {
       encoding: 'utf8',
       env: cliEnv,
@@ -202,28 +191,7 @@ function createCliRunner(binPath, cliEnv, scratchDir) {
       throw new Error(`officecli ${args.slice(0, 3).join(' ')} 返回失败：${String(detail)}`);
     }
     return parsed.data ?? parsed;
-  }
-
-  async function runBatch(file, items) {
-    batchSeq += 1;
-    const batchPath = path.join(scratchDir, `batch-${batchSeq}.json`);
-    await writeFile(batchPath, JSON.stringify(items), 'utf8');
-    return await runCli(['batch', file, '--input', batchPath, '--stop-on-error', '--json']);
-  }
-
-  return { runCli, runBatch };
-}
-
-async function writePixelPng(file) {
-  const png = new PNG({ width: 48, height: 32 });
-  for (let i = 0; i < png.data.length; i += 4) {
-    png.data[i] = 40;
-    png.data[i + 1] = 120;
-    png.data[i + 2] = 200;
-    png.data[i + 3] = 255;
-  }
-  await writeFile(file, PNG.sync.write(png));
-  return file;
+  };
 }
 
 function validateErrors(validation, label) {
@@ -235,150 +203,10 @@ function validateErrors(validation, label) {
   return errors.length;
 }
 
-async function buildDocx(run, workDir, pngPath) {
-  const file = path.join(workDir, 'smoke-formulas.docx');
-  await run.runCli(['create', file, '--json']);
-  const items = [
-    {
-      command: 'add',
-      parent: '/body',
-      type: 'paragraph',
-      props: { text: 'Smoke 文档标题', style: 'Heading1' },
-    },
-    {
-      command: 'add',
-      parent: '/body',
-      type: 'paragraph',
-      props: {
-        text: '正文段落：文字、样式与混排公式。',
-        bold: true,
-        color: '#1F4E79',
-        size: '14pt',
-        align: 'center',
-      },
-    },
-    { command: 'add', parent: '/body', type: 'paragraph', props: { text: '表格段落' } },
-    {
-      command: 'add',
-      parent: '/body',
-      type: 'table',
-      props: {
-        rows: 3,
-        cols: 3,
-        data: 'H1,H2,H3;R1C1,R1C2,R1C3;R2C1,R2C2,R2C3',
-        style: 'medium2',
-        width: '80%',
-      },
-    },
-    {
-      command: 'add',
-      parent: '/styles',
-      type: 'style',
-      props: {
-        id: 'SmokeAccent',
-        name: 'Smoke Accent',
-        type: 'paragraph',
-        basedOn: 'Normal',
-        font: 'Georgia',
-        size: '13pt',
-        bold: true,
-        color: '#C00000',
-      },
-    },
-    { command: 'add', parent: '/body', type: 'paragraph', props: { text: '自定义样式段落' } },
-    { command: 'set', path: '/body/p[4]', props: { style: 'SmokeAccent' } },
-    {
-      command: 'add',
-      parent: '/body/p[2]',
-      type: 'comment',
-      props: { text: '这是一条批注', author: '测试者', initials: 'T' },
-    },
-    { command: 'add', parent: '/body', type: 'paragraph', props: { text: '图片段落：' } },
-    {
-      command: 'add',
-      parent: '/body/p[5]',
-      type: 'picture',
-      props: { src: pngPath, width: '2cm', height: '1.5cm', alt: '测试图片' },
-    },
-    { command: 'add', parent: '/body', type: 'paragraph', props: { text: '公式测试段落' } },
-  ];
-  for (const [index, formula] of FORMULAS.entries()) {
-    items.push({
-      command: 'add',
-      parent: '/body',
-      type: 'equation',
-      props: { mode: index % 2 === 0 ? 'display' : 'inline', formula },
-    });
-  }
-  for (const xml of XML_EQUATIONS) {
-    items.push({
-      command: 'add',
-      parent: '/body',
-      type: 'equation',
-      props: { mode: 'inline', formula: 'placeholder', xml },
-    });
-  }
-  await run.runBatch(file, items);
-  const validation = await run.runCli(['validate', file, '--json']);
-  return { file, validateErrors: validateErrors(validation, 'DOCX 合成') };
-}
-
-async function buildPptx(run, workDir) {
-  const file = path.join(workDir, 'smoke.pptx');
-  await run.runCli(['create', file, '--json']);
-  await run.runBatch(file, [
-    {
-      command: 'add',
-      parent: '/',
-      type: 'slide',
-      props: { title: '幻灯片标题', text: '第一页正文' },
-    },
-    {
-      command: 'add',
-      parent: '/slide[1]',
-      type: 'table',
-      props: { rows: 2, cols: 2, data: 'A,B;1,2' },
-    },
-    { command: 'add', parent: '/', type: 'slide', props: { title: '第二页' } },
-  ]);
-  const validation = await run.runCli(['validate', file, '--json']);
-  return { file, validateErrors: validateErrors(validation, 'PPTX 合成') };
-}
-
-async function buildXlsx(run, workDir, pngPath) {
-  const file = path.join(workDir, 'smoke.xlsx');
-  await run.runCli(['create', file, '--json']);
-  await run.runBatch(file, [
-    { command: 'set', path: '/Sheet1/A1', props: { value: '项目', bold: true, fill: '#D9E2F3' } },
-    { command: 'set', path: '/Sheet1/B1', props: { value: '数量', bold: true } },
-    { command: 'set', path: '/Sheet1/A2', props: { value: 'Alpha' } },
-    { command: 'set', path: '/Sheet1/B2', props: { value: '10' } },
-    { command: 'set', path: '/Sheet1/C2', props: { formula: 'SUM(B2:B3)' } },
-    { command: 'set', path: '/Sheet1/A3', props: { value: 'Beta' } },
-    { command: 'set', path: '/Sheet1/B3', props: { value: '20' } },
-    {
-      command: 'add',
-      parent: '/Sheet1/A1',
-      type: 'comment',
-      props: { text: '单元格批注', author: '测试者', initials: 'T' },
-    },
-    {
-      command: 'add',
-      parent: '/Sheet1/E1',
-      type: 'picture',
-      props: { src: pngPath, width: '2cm', height: '1.5cm' },
-    },
-  ]);
-  const validation = await run.runCli(['validate', file, '--json']);
-  return { file, validateErrors: validateErrors(validation, 'XLSX 合成') };
-}
-
-async function runVersion(versionRoot, binPath, label, env, cliEnv) {
+async function runVersion(versionRoot, binPath, label, env, cliEnv, manifest) {
   const workDir = path.join(versionRoot, 'work');
-  const scratchDir = path.join(versionRoot, 'scratch');
   const homeDir = path.join(versionRoot, 'home');
   await mkdir(workDir, { recursive: true });
-  await mkdir(scratchDir, { recursive: true });
   await mkdir(homeDir, { recursive: true });
 
   const baseRuntime = createRuntime(path.join(homeDir, 'runtime-data'), {
@@ -387,7 +215,15 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     arch: process.arch,
   });
   const binary = await baseRuntime.resolve('mcp', binPath);
-  const run = createCliRunner(binary.path, cliEnv, scratchDir);
+  const runCli = createCliRunner(binary.path, cliEnv);
+  async function stageValidatedFixture(name) {
+    const staged = await stageDocumentFixture(name, workDir, manifest);
+    const validation = runCli(['validate', staged.path, '--json']);
+    check((await sha256File(staged.path)) === staged.sha256, `validate 修改了输入：${name}`);
+    const errors = validateErrors(validation, name);
+    check(errors === 0, `${name} 初始校验有 ${errors} 个错误`);
+    return { ...staged, validateErrors: errors };
+  }
 
   const previewDeps = { env: cliEnv, platform: process.platform, officeCliPath: binary.path };
   const pythonOverride = env.OFFICECLI_PYTHON?.trim();
@@ -462,7 +298,10 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
 
     const edited = await call('officecli_edit', {
       task: editTask,
-      operations: [{ op: 'set', path: editPath, props: editProps }],
+      operations: [
+        { op: 'set', path: editPath, props: options.styleProps },
+        { op: 'set', path: editPath, props: editProps },
+      ],
     });
     check(edited.data.exitCode === 0, `${label} 编辑返回退出码 ${String(edited.data.exitCode)}`);
 
@@ -479,6 +318,7 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     const deliveredHash = await sha256File(delivered.path);
     check(delivered.sha256 === deliveredHash, `${label} 交付哈希与实际文件不一致`);
     check(deliveredHash !== sourceHash, `${label} 编辑后交付文件哈希与原件相同，修改未生效`);
+    await verifyFormatStyles(format, sourcePath, delivered.path);
     check(
       Array.isArray(delivered.validationWarnings) && delivered.validationWarnings.length === 0,
       `${label} 交付 validationWarnings 非空：${JSON.stringify(delivered.validationWarnings)}`,
@@ -566,12 +406,21 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
   };
 
   try {
-    const pngPath = await writePixelPng(path.join(scratchDir, 'pixel.png'));
-
+    await verifyTextStyles(call, await stageValidatedFixture(DOCUMENT_FIXTURES.styles));
+    const chinese = await verifyFormulas(
+      call,
+      await stageValidatedFixture(DOCUMENT_FIXTURES.chinese),
+      'CN',
+      binary.version,
+    );
+    const complexInput = await stageValidatedFixture(DOCUMENT_FIXTURES.complex);
+    const complex = await verifyFormulas(call, complexInput, 'LOSS', binary.version);
+    // 上一个任务已关闭并复核原件摘要；原生编辑从同一输入创建独立草稿。
+    await verifyNativeOmml(call, complexInput);
+    summary.formulas = { ...chinese, ...complex };
     /* ------------------------------ DOCX ------------------------------ */
-    const docxBuilt = await buildDocx(run, workDir, pngPath);
-    const docxPath = docxBuilt.file;
-    const docxHash = await sha256File(docxPath);
+    const docxBuilt = await stageValidatedFixture(DOCUMENT_FIXTURES.docx);
+    const { path: docxPath, sha256: docxHash } = docxBuilt;
     const opened = await call('officecli_open', { path: docxPath, mode: 'edit' });
     const taskId = opened.data.taskId;
     const workspaceDir = opened.data.workspaceDir;
@@ -921,9 +770,8 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     };
 
     /* ------------------------------ PPTX ------------------------------ */
-    const pptxBuilt = await buildPptx(run, workDir);
-    const pptxPath = pptxBuilt.file;
-    const pptxHash = await sha256File(pptxPath);
+    const pptxBuilt = await stageValidatedFixture(DOCUMENT_FIXTURES.pptx);
+    const { path: pptxPath, sha256: pptxHash } = pptxBuilt;
     const pptxOpen = await call('officecli_open', { path: pptxPath, mode: 'read' });
     const pptxTask = pptxOpen.data.taskId;
     check(pptxOpen.data.format === 'pptx', `PPTX open format 异常：${pptxOpen.data.format}`);
@@ -984,6 +832,14 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
       sourceHash: pptxHash,
       fileName: 'smoke-edited.pptx',
       editPath: '/slide[1]/shape[@id=2]',
+      styleProps: {
+        bold: true,
+        italic: true,
+        color: '#C00000',
+        fill: '#FFEE00',
+        align: 'center',
+        underline: true,
+      },
       editProps: { text: pptxEditedTitle },
       expectedText: pptxEditedTitle,
     });
@@ -998,9 +854,8 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
     };
 
     /* ------------------------------ XLSX ------------------------------ */
-    const xlsxBuilt = await buildXlsx(run, workDir, pngPath);
-    const xlsxPath = xlsxBuilt.file;
-    const xlsxHash = await sha256File(xlsxPath);
+    const xlsxBuilt = await stageValidatedFixture(DOCUMENT_FIXTURES.xlsx);
+    const { path: xlsxPath, sha256: xlsxHash } = xlsxBuilt;
     const xlsxOpen = await call('officecli_open', { path: xlsxPath, mode: 'read' });
     const xlsxTask = xlsxOpen.data.taskId;
     check(xlsxOpen.data.format === 'xlsx', `XLSX open format 异常：${xlsxOpen.data.format}`);
@@ -1059,6 +914,14 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv) {
       sourceHash: xlsxHash,
       fileName: 'smoke-edited.xlsx',
       editPath: '/Sheet1/B2',
+      styleProps: {
+        bold: true,
+        italic: true,
+        'font.color': '#C00000',
+        fill: '#FFEE00',
+        border: 'thin',
+        numFmt: '0.00',
+      },
       editProps: { value: xlsxEditedValue },
       expectedText: xlsxEditedValue,
     });
@@ -1085,7 +948,7 @@ function printSummary(result) {
   out(`二进制: ${result.binPath}`);
   out(`环境: 平台=${result.platform}，Node=${result.node}`);
   out(
-    `DOCX: 公式 ${docx.totalEquations}（无损 ${docx.lossless}，有损 ${docx.lossy}）；合成 validate 错误 ${docx.builtValidateErrors}；content 公式标记 ${docx.markerCount}`,
+    `DOCX: 公式 ${docx.totalEquations}（无损 ${docx.lossless}，有损 ${docx.lossy}）；初始 validate 错误 ${docx.builtValidateErrors}；content 公式标记 ${docx.markerCount}`,
   );
   for (const item of docx.lossyDetails) {
     out(
@@ -1158,8 +1021,13 @@ function printDifference(base, alt) {
       `预览总页数不同：${JSON.stringify(base.docx.preview.totalPages)} vs ${JSON.stringify(alt.docx.preview.totalPages)}`,
     );
   }
+  for (const [id, entry] of Object.entries(base.formulas)) {
+    const a = JSON.stringify(entry),
+      b = JSON.stringify(alt.formulas[id]);
+    if (a !== b) diffs.push(`${id} 公式往返不同：${a} vs ${b}`);
+  }
   const validateValues = [
-    ['DOCX 合成', base.docx.builtValidateErrors, alt.docx.builtValidateErrors],
+    ['DOCX 初始', base.docx.builtValidateErrors, alt.docx.builtValidateErrors],
     ['DOCX 编辑后', base.docx.validateErrors, alt.docx.validateErrors],
     ['PPTX', base.pptx.validateErrors, alt.pptx.validateErrors],
     ['XLSX', base.xlsx.validateErrors, alt.xlsx.validateErrors],
@@ -1214,7 +1082,9 @@ async function run() {
     const primaryLabel = '基线';
     const primaryRoot = path.join(root, 'baseline');
     await mkdir(primaryRoot, { recursive: true });
-    result = await runVersion(primaryRoot, primaryBin, primaryLabel, env, cliEnv);
+    // 两次运行固定同一份清单；中途更新样本不得造成跨输入比较。
+    const manifest = await readDocumentManifest();
+    result = await runVersion(primaryRoot, primaryBin, primaryLabel, env, cliEnv, manifest);
     printSummary(result);
 
     const rawAlt = env.OFFICECLI_ALT_BIN?.trim();
@@ -1223,13 +1093,13 @@ async function run() {
       const altLabel = '目标';
       const altRoot = path.join(root, 'target');
       await mkdir(altRoot, { recursive: true });
-      altResult = await runVersion(altRoot, altBin, altLabel, env, cliEnv);
+      altResult = await runVersion(altRoot, altBin, altLabel, env, cliEnv, manifest);
       printSummary(altResult);
       printDifference(result, altResult);
     } else {
       out('未设置 OFFICECLI_ALT_BIN：仅验证单一版本；可用该变量指定目标最新版以输出双版本差异。');
     }
-    out('smoke:office 通过（真实文档合成、公式双态读写、校验与清理）');
+    out('smoke:office 通过（固定文档样本、公式双态读写、校验与清理）');
     return 0;
   } finally {
     env.TEMP = previousTemp;

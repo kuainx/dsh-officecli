@@ -31,6 +31,8 @@
     "test:one": "node --test --experimental-test-isolation=none",
     "test": "node --test --experimental-test-isolation=none \"test/*.test.mjs\"",
     "check": "npm run build && npm test",
+    "test:integration": "npm run build && npm run smoke:stdio && npm run smoke:office",
+    "fixtures:generate": "node test/generators/generate-documents.mjs",
     "smoke:office": "node test/integration/office.mjs",
     "smoke:stdio": "node test/integration/stdio.mjs",
     "lint": "oxlint src test",

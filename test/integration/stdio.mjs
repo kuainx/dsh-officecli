@@ -3,17 +3,20 @@
  * T23 独立 MCP 发布包冒烟（npm run smoke:stdio）：
  *
  * - 由环境变量 DSH_OFFICECLI_TEST_BIN 指定“已安装包”的 bin 入口；未指定或路径不存在时明确失败并列原因。
- * - 真实启动 `dsh-officecli mcp` 子进程，完成握手、tools/list（恰好 10 项）、打开合成两页 DOCX、
- *   预览两张 PNG、默认拒绝原件替换与关闭清理。
+ * - 真实启动 `dsh-officecli mcp` 子进程，完成握手、tools/list（恰好 10 项）、打开固定的两页 DOCX
+ *   样本（按 manifest.json 核验并独占复制到工作目录）、预览两张 PNG、默认拒绝原件替换与关闭清理。
  * - 不依赖 DSH 宿主模块；stdout 只按 MCP JSON-RPC 协议解析，stderr 诊断独立收集。
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import yauzl from 'yauzl';
-import yazl from 'yazl';
+import {
+  DOCUMENT_FIXTURES,
+  documentFixtureProblems,
+  stageDocumentFixture,
+} from '../fixtures/documents.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const EXPECTED_TOOLS = [
@@ -54,73 +57,6 @@ function parsePng(buffer, label) {
   const height = buffer.readUInt32BE(20);
   if (width <= 0 || height <= 0) throw new Error(`${label} PNG 尺寸非法：${width}x${height}`);
   return { width, height };
-}
-
-async function readZipEntries(file) {
-  const buffer = await readFile(file);
-  return await new Promise((resolve, reject) => {
-    yauzl.fromBuffer(buffer, { lazyEntries: true }, (openErr, zip) => {
-      if (openErr || !zip) {
-        reject(new Error(`无法打开模板 ZIP：${openErr?.message ?? '未知错误'}`));
-        return;
-      }
-      const entries = [];
-      zip.on('error', reject);
-      zip.on('end', () => resolve(entries));
-      zip.on('entry', (entry) => {
-        zip.openReadStream(entry, (streamErr, stream) => {
-          if (streamErr || !stream) {
-            reject(new Error(`无法读取 ZIP 条目 ${entry.fileName}：${streamErr?.message ?? ''}`));
-            return;
-          }
-          const chunks = [];
-          stream.on('data', (chunk) => chunks.push(chunk));
-          stream.on('end', () => {
-            entries.push([entry.fileName, Buffer.concat(chunks)]);
-            zip.readEntry();
-          });
-          stream.on('error', reject);
-        });
-      });
-      zip.readEntry();
-    });
-  });
-}
-
-async function writeZipEntries(entries) {
-  return await new Promise((resolve, reject) => {
-    const zip = new yazl.ZipFile();
-    const chunks = [];
-    zip.outputStream.on('data', (chunk) => chunks.push(chunk));
-    zip.outputStream.on('error', reject);
-    zip.outputStream.on('end', () => resolve(Buffer.concat(chunks)));
-    for (const [name, data] of entries) zip.addBuffer(data, name);
-    zip.end();
-  });
-}
-
-async function buildTwoPageDocx(template, target) {
-  const entries = await readZipEntries(template);
-  const body =
-    '<w:body>' +
-    '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="48"/></w:rPr>' +
-    '<w:t xml:space="preserve">Smoke 两页预览 · 第 1 页</w:t></w:r></w:p>' +
-    '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' +
-    '<w:p><w:r><w:t xml:space="preserve">Smoke 两页预览 · 第 2 页</w:t></w:r></w:p>' +
-    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>' +
-    '<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"/></w:sectPr>' +
-    '</w:body>';
-  let patched = false;
-  const next = entries.map(([name, data]) => {
-    if (name !== 'word/document.xml') return [name, data];
-    const xml = data.toString('utf8');
-    if (!/<w:body>[\s\S]*<\/w:body>/.test(xml))
-      throw new Error('模板 word/document.xml 缺少 w:body');
-    patched = true;
-    return [name, Buffer.from(xml.replace(/<w:body>[\s\S]*<\/w:body>/, body), 'utf8')];
-  });
-  if (!patched) throw new Error('模板缺少 word/document.xml');
-  await writeFile(target, await writeZipEntries(next));
 }
 
 class RpcClient {
@@ -270,12 +206,7 @@ async function prerequisiteProblems(env) {
       );
     }
   }
-  const template = path.join(PROJECT_ROOT, 'assets', 'empty.docx');
-  try {
-    await access(template);
-  } catch {
-    problems.push(`缺少合成两页 DOCX 所需模板：${template}`);
-  }
+  problems.push(...(await documentFixtureProblems([DOCUMENT_FIXTURES.twoPages])));
   return problems;
 }
 
@@ -324,8 +255,8 @@ async function run() {
     // 父进程的 os.tmpdir() 会决定只读任务副本位置；与子进程统一到本次隔离临时目录。
     env.TEMP = childTemp;
     env.TMP = childTemp;
-    const docxPath = path.join(workDir, 'two-pages.docx');
-    await buildTwoPageDocx(path.join(PROJECT_ROOT, 'assets', 'empty.docx'), docxPath);
+    const docxFixture = await stageDocumentFixture(DOCUMENT_FIXTURES.twoPages, workDir);
+    const docxPath = docxFixture.path;
     const docxHash = await sha256File(docxPath);
 
     const binPath = path.resolve(env.DSH_OFFICECLI_TEST_BIN.trim());
