@@ -18,6 +18,7 @@ export const DOCUMENT_FIXTURES = Object.freeze({
   complex: 'formulas-complex.docx',
   styles: 'text-styles.docx',
   inheritance: 'style-inheritance.docx',
+  themeStyles: 'theme-styles.docx',
 });
 export const REGENERATE_COMMAND =
   'OFFICECLI_BIN=<officecli 二进制路径> node test/generators/generate-documents.mjs --force';

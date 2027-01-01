@@ -8,8 +8,9 @@
  *   `doubleStrike`（dstrike）不是 toggle，所有来源的 true/false 都直接赋值。
  * - 字体按 ascii/hAnsi/eastAsia/cs 分槽继承；显式 auto/none/nil 作为有效值保留并覆盖
  *   低优先级声明。
- * - 主题字体/主题颜色、带 tblStyle 的表格条件格式无法在本地计算：受影响的字段不输出并
- *   标 partial；缺失/异常/重复/循环/超深的样式链有界降级，不抛出读取错误。
+ * - 主题字体/主题颜色按已解析的主题与 settings 解析（见 theme.ts）；仍无法解析的字段
+ *   不输出且标 partial，绝不把同层 fallback 当作有效值；带 tblStyle 的表格条件格式不计算。
+ *   缺失/异常/重复/循环/超深的样式链有界降级，不抛出读取错误。
  * - 不读取磁盘或解压 ZIP；样式部件由 indexDocx 在已读取的 ZIP 与安全关系中提供。
  */
 import { W_NS, attr, childEls, localOf, nsOf, type XmlNodeLike } from './xml.js';
@@ -21,6 +22,7 @@ import {
   type FormatSources,
   type SegmentFormat,
 } from './format.js';
+import { createThemeResolver, type ThemeResolver, type ThemeUse } from './theme.js';
 
 export const MAX_STYLE_DEPTH = 32;
 
@@ -51,10 +53,27 @@ interface ChainResult {
   warnings: string[];
 }
 
-type ToggleKey = 'bold' | 'italic' | 'strike' | 'boldCs' | 'italicCs';
+type ToggleKey =
+  | 'bold'
+  | 'italic'
+  | 'strike'
+  | 'boldCs'
+  | 'italicCs'
+  | 'caps'
+  | 'smallCaps'
+  | 'hidden';
 type FontKey = 'ascii' | 'hAnsi' | 'eastAsia' | 'cs';
 
-const TOGGLE_KEYS: readonly ToggleKey[] = ['bold', 'italic', 'strike', 'boldCs', 'italicCs'];
+const TOGGLE_KEYS: readonly ToggleKey[] = [
+  'bold',
+  'italic',
+  'strike',
+  'boldCs',
+  'italicCs',
+  'caps',
+  'smallCaps',
+  'hidden',
+];
 const FONT_KEYS: readonly FontKey[] = ['ascii', 'hAnsi', 'eastAsia', 'cs'];
 const FONT_THEME_ATTRS: Record<FontKey, string> = {
   ascii: 'asciiTheme',
@@ -74,14 +93,52 @@ function nonEmptyAttr(node: XmlNodeLike, name: string): string | undefined {
   return value !== undefined && value.trim() !== '' ? value : undefined;
 }
 
-/** `themeColor`/`themeFill` 等取值为 `none` 时不是真实主题引用。 */
-function themeRef(node: XmlNodeLike, base: string, modifiers: string[]): boolean {
-  const baseValue = nonEmptyAttr(node, base);
-  if (baseValue !== undefined) return baseValue.trim().toLowerCase() !== 'none';
-  return modifiers.some((name) => {
-    const value = nonEmptyAttr(node, name);
-    return value !== undefined && value.trim().toLowerCase() !== 'none';
-  });
+interface ColorThemeRef {
+  ref: string;
+  tint?: string;
+  shade?: string;
+}
+
+/**
+ * 读取颜色主题引用。`themeColor`/`themeFill` 等取值为 `none` 时不是真实主题引用；
+ * 基础属性缺失但 tint/shade 修饰存在时仍按主题引用处理（不泄漏 fallback）。
+ */
+function colorThemeRef(
+  node: XmlNodeLike,
+  base: string,
+  tintName: string,
+  shadeName: string,
+): ColorThemeRef | undefined {
+  const baseValue = attr(node, base);
+  const tint = attr(node, tintName);
+  const shade = attr(node, shadeName);
+  if (baseValue !== undefined) {
+    if (baseValue.trim().toLowerCase() === 'none') return undefined;
+    // 显式空白引用也是无效引用：返回空 token，由主题解析报 partial，不能退回 fallback。
+    const result: ColorThemeRef = { ref: baseValue };
+    if (tint !== undefined) result.tint = tint;
+    if (shade !== undefined) result.shade = shade;
+    return result;
+  }
+  if (tint !== undefined) {
+    const result: ColorThemeRef = { ref: tintName, tint };
+    if (shade !== undefined) result.shade = shade;
+    return result;
+  }
+  if (shade !== undefined) return { ref: shadeName, shade };
+  return undefined;
+}
+
+/** 字体主题引用；`none` 不是真实主题引用。 */
+function fontThemeRef(node: XmlNodeLike, name: string): string | undefined {
+  const value = attr(node, name);
+  if (value === undefined) return undefined;
+  // 与颜色一致，显式空白字体主题引用按无效引用处理，不能退回同层/低优先级字体。
+  return value.trim().toLowerCase() === 'none' ? undefined : value;
+}
+
+function withTheme(source: FormatSource, theme: ThemeUse): FormatSource {
+  return { ...source, theme };
 }
 
 function childByLocal(node: XmlNodeLike, local: string): XmlNodeLike | undefined {
@@ -96,7 +153,6 @@ class FormatMerger {
   private readonly toggleSources: Partial<Record<ToggleKey, FormatSource>> = {};
   private readonly fonts: Partial<Record<FontKey, string>> = {};
   private readonly fontSources: NonNullable<FormatSources['fonts']> = {};
-  private readonly fontUnknown = new Set<FontKey>();
   private underlineStyle: string | undefined;
   private underlineColor: string | undefined;
   private underlineStyleSource: FormatSource | undefined;
@@ -107,12 +163,20 @@ class FormatMerger {
   private shadingPatternSource: FormatSource | undefined;
   private shadingFillSource: FormatSource | undefined;
   private shadingColorSource: FormatSource | undefined;
-  private colorUnknown = false;
-  private underlineColorUnknown = false;
-  private shadingFillUnknown = false;
-  private shadingColorUnknown = false;
+  private readonly themeUnknown = new Map<string, string>();
 
-  constructor(private readonly warnings: Set<string>) {}
+  constructor(
+    private readonly warnings: Set<string>,
+    private readonly theme: ThemeResolver,
+  ) {}
+
+  private clearThemeUnknown(field: string): void {
+    this.themeUnknown.delete(field);
+  }
+
+  private markThemeUnknown(field: string, reason: string): void {
+    this.themeUnknown.set(field, reason);
+  }
 
   applyRPr(rPr: XmlNodeLike | undefined, source: FormatSource, precomputed?: DirectFormat): void {
     if (!rPr) return;
@@ -136,7 +200,7 @@ class FormatMerger {
     if (fields.color !== undefined) {
       this.effective.color = fields.color;
       this.sources.color = source;
-      this.colorUnknown = false;
+      this.clearThemeUnknown('color');
     }
     if (fields.doubleStrike !== undefined) {
       this.effective.doubleStrike = fields.doubleStrike;
@@ -158,99 +222,149 @@ class FormatMerger {
       this.effective.fontSizeCsPt = fields.fontSizeCsPt;
       this.sources.fontSizeCsPt = source;
     }
+    if (fields.spacingPt !== undefined) {
+      this.effective.spacingPt = fields.spacingPt;
+      this.sources.spacingPt = source;
+    }
+    if (fields.scalePercent !== undefined) {
+      this.effective.scalePercent = fields.scalePercent;
+      this.sources.scalePercent = source;
+    }
     if (fields.fonts !== undefined) {
       for (const key of FONT_KEYS) {
         const value = fields.fonts[key];
         if (value === undefined) continue;
         this.fonts[key] = value;
         this.fontSources[key] = source;
-        this.fontUnknown.delete(key);
+        this.clearThemeUnknown(`fonts.${key}`);
       }
     }
     if (fields.underline !== undefined) {
       const underline = fields.underline;
+      const disabled = underline.style?.trim().toLowerCase() === 'none';
       if (underline.style !== undefined) {
         this.underlineStyle = underline.style;
         this.underlineStyleSource = source;
         // 显式 none 表示关闭下划线，同时清除低优先级颜色。
-        if (underline.style.trim().toLowerCase() === 'none') {
+        if (disabled) {
           this.underlineColor = undefined;
           this.underlineColorSource = undefined;
-          this.underlineColorUnknown = false;
+          this.clearThemeUnknown('underline.color');
         }
       }
-      if (underline.color !== undefined) {
+      if (!disabled && underline.color !== undefined) {
         this.underlineColor = underline.color;
         this.underlineColorSource = source;
-        this.underlineColorUnknown = false;
+        this.clearThemeUnknown('underline.color');
       }
     }
     if (fields.shading !== undefined) {
       const shading = fields.shading;
+      const disabled = shading.pattern?.trim().toLowerCase() === 'nil';
       if (shading.pattern !== undefined) {
         this.shadingPattern = shading.pattern;
         this.shadingPatternSource = source;
         // 显式 nil 表示无底纹，同时清除低优先级填充/前景色。
-        if (shading.pattern.trim().toLowerCase() === 'nil') {
+        if (disabled) {
           this.shadingFill = undefined;
           this.shadingColor = undefined;
           this.shadingFillSource = undefined;
           this.shadingColorSource = undefined;
-          this.shadingFillUnknown = false;
-          this.shadingColorUnknown = false;
+          this.clearThemeUnknown('shading.fill');
+          this.clearThemeUnknown('shading.color');
         }
       }
-      if (shading.fill !== undefined) {
+      if (!disabled && shading.fill !== undefined) {
         this.shadingFill = shading.fill;
         this.shadingFillSource = source;
-        this.shadingFillUnknown = false;
+        this.clearThemeUnknown('shading.fill');
       }
-      if (shading.color !== undefined) {
+      if (!disabled && shading.color !== undefined) {
         this.shadingColor = shading.color;
         this.shadingColorSource = source;
-        this.shadingColorUnknown = false;
+        this.clearThemeUnknown('shading.color');
       }
     }
-    this.applyThemeUnknowns(rPr);
+    this.applyThemeRefs(rPr, source);
   }
 
-  /** 主题属性无法本地解析：覆盖低优先级具体值，并把该字段标为未知。 */
-  private applyThemeUnknowns(rPr: XmlNodeLike): void {
+  /**
+   * 按主题解析 rPr 中的真实主题引用：成功则覆盖同层/低优先级 fallback，
+   * 失败则擦除具体值并记录可定位诊断原因（保留供 finish 输出）。
+   */
+  private applyThemeRefs(rPr: XmlNodeLike, source: FormatSource): void {
     for (const e of childEls(rPr)) {
       if (nsOf(e) !== W_NS) continue;
       const local = localOf(e);
       if (local === 'rFonts') {
         for (const key of FONT_KEYS) {
-          if (!themeRef(e, FONT_THEME_ATTRS[key], [])) continue;
-          this.fontUnknown.add(key);
-          delete this.fonts[key];
-          delete this.fontSources[key];
+          const ref = fontThemeRef(e, FONT_THEME_ATTRS[key]);
+          if (ref === undefined) continue;
+          const resolved = this.theme.resolveFont(key, ref);
+          if (resolved.ok) {
+            this.fonts[key] = resolved.value;
+            this.fontSources[key] = withTheme(source, resolved.theme);
+            this.clearThemeUnknown(`fonts.${key}`);
+          } else {
+            this.markThemeUnknown(`fonts.${key}`, resolved.reason);
+            delete this.fonts[key];
+            delete this.fontSources[key];
+          }
         }
       } else if (local === 'color') {
-        if (themeRef(e, 'themeColor', [])) {
-          this.colorUnknown = true;
+        const ref = colorThemeRef(e, 'themeColor', 'themeTint', 'themeShade');
+        if (ref === undefined) continue;
+        const resolved = this.theme.resolveColor(ref.ref, ref.tint, ref.shade);
+        if (resolved.ok) {
+          this.effective.color = resolved.value;
+          this.sources.color = withTheme(source, resolved.theme);
+          this.clearThemeUnknown('color');
+        } else {
+          this.markThemeUnknown('color', resolved.reason);
           delete this.effective.color;
           delete this.sources.color;
         }
       } else if (local === 'u') {
-        if (
-          themeRef(e, 'themeColor', ['themeTint', 'themeShade']) &&
-          (nonEmptyAttr(e, 'val')?.trim().toLowerCase() ?? '') !== 'none'
-        ) {
-          this.underlineColorUnknown = true;
+        if ((nonEmptyAttr(e, 'val')?.trim().toLowerCase() ?? '') === 'none') continue;
+        const ref = colorThemeRef(e, 'themeColor', 'themeTint', 'themeShade');
+        if (ref === undefined) continue;
+        const resolved = this.theme.resolveColor(ref.ref, ref.tint, ref.shade);
+        if (resolved.ok) {
+          this.underlineColor = resolved.value;
+          this.underlineColorSource = withTheme(source, resolved.theme);
+          this.clearThemeUnknown('underline.color');
+        } else {
+          this.markThemeUnknown('underline.color', resolved.reason);
           this.underlineColor = undefined;
           this.underlineColorSource = undefined;
         }
       } else if (local === 'shd') {
-        if (themeRef(e, 'themeFill', ['themeFillTint', 'themeFillShade'])) {
-          this.shadingFillUnknown = true;
-          this.shadingFill = undefined;
-          this.shadingFillSource = undefined;
+        if ((nonEmptyAttr(e, 'val')?.trim().toLowerCase() ?? '') === 'nil') continue;
+        const fillRef = colorThemeRef(e, 'themeFill', 'themeFillTint', 'themeFillShade');
+        if (fillRef !== undefined) {
+          const resolved = this.theme.resolveColor(fillRef.ref, fillRef.tint, fillRef.shade);
+          if (resolved.ok) {
+            this.shadingFill = resolved.value;
+            this.shadingFillSource = withTheme(source, resolved.theme);
+            this.clearThemeUnknown('shading.fill');
+          } else {
+            this.markThemeUnknown('shading.fill', resolved.reason);
+            this.shadingFill = undefined;
+            this.shadingFillSource = undefined;
+          }
         }
-        if (themeRef(e, 'themeColor', ['themeTint', 'themeShade'])) {
-          this.shadingColorUnknown = true;
-          this.shadingColor = undefined;
-          this.shadingColorSource = undefined;
+        const colorRef = colorThemeRef(e, 'themeColor', 'themeTint', 'themeShade');
+        if (colorRef !== undefined) {
+          const resolved = this.theme.resolveColor(colorRef.ref, colorRef.tint, colorRef.shade);
+          if (resolved.ok) {
+            this.shadingColor = resolved.value;
+            this.shadingColorSource = withTheme(source, resolved.theme);
+            this.clearThemeUnknown('shading.color');
+          } else {
+            this.markThemeUnknown('shading.color', resolved.reason);
+            this.shadingColor = undefined;
+            this.shadingColorSource = undefined;
+          }
         }
       }
     }
@@ -267,7 +381,7 @@ class FormatMerger {
     const fonts: Partial<Record<FontKey, string>> = {};
     const fontSources: NonNullable<FormatSources['fonts']> = {};
     for (const key of FONT_KEYS) {
-      if (this.fontUnknown.has(key)) continue;
+      if (this.themeUnknown.has(`fonts.${key}`)) continue;
       const value = this.fonts[key];
       if (value === undefined) continue;
       fonts[key] = value;
@@ -284,7 +398,7 @@ class FormatMerger {
       underline.style = this.underlineStyle;
       if (this.underlineStyleSource) underlineSources.style = this.underlineStyleSource;
     }
-    if (this.underlineColor !== undefined && !this.underlineColorUnknown) {
+    if (this.underlineColor !== undefined && !this.themeUnknown.has('underline.color')) {
       underline.color = this.underlineColor;
       if (this.underlineColorSource) underlineSources.color = this.underlineColorSource;
     }
@@ -302,11 +416,11 @@ class FormatMerger {
       shading.pattern = this.shadingPattern;
       if (this.shadingPatternSource) shadingSources.pattern = this.shadingPatternSource;
     }
-    if (this.shadingFill !== undefined && !this.shadingFillUnknown) {
+    if (this.shadingFill !== undefined && !this.themeUnknown.has('shading.fill')) {
       shading.fill = this.shadingFill;
       if (this.shadingFillSource) shadingSources.fill = this.shadingFillSource;
     }
-    if (this.shadingColor !== undefined && !this.shadingColorUnknown) {
+    if (this.shadingColor !== undefined && !this.themeUnknown.has('shading.color')) {
       shading.color = this.shadingColor;
       if (this.shadingColorSource) shadingSources.color = this.shadingColorSource;
     }
@@ -314,18 +428,23 @@ class FormatMerger {
       this.effective.shading = shading;
       this.sources.shading = shadingSources;
     }
-    if (this.colorUnknown) {
+    if (this.themeUnknown.has('color')) {
       delete this.effective.color;
       delete this.sources.color;
     }
-    if (
-      this.colorUnknown ||
-      this.underlineColorUnknown ||
-      this.shadingFillUnknown ||
-      this.shadingColorUnknown ||
-      this.fontUnknown.size > 0
-    ) {
+    if (this.themeUnknown.size > 0) {
       this.warnings.add('theme-not-resolved');
+      for (const field of [...this.themeUnknown.keys()].sort()) {
+        this.warnings.add(`theme-not-resolved:${field}:${this.themeUnknown.get(field)}`);
+      }
+    }
+    if (this.effective.caps === true && this.effective.smallCaps === true) {
+      // caps 与 smallCaps 互斥：保留 direct 原始值，有效值及来源一并省略并告警。
+      delete this.effective.caps;
+      delete this.effective.smallCaps;
+      delete this.sources.caps;
+      delete this.sources.smallCaps;
+      this.warnings.add('caps-smallcaps-conflict');
     }
     return { effective: this.effective, sources: this.sources };
   }
@@ -338,8 +457,14 @@ class DocxStyleResolver implements StyleResolver {
   private readonly chainCache = new Map<string, ChainResult>();
   private readonly duplicateIds = new Set<string>();
   private docDefaultsRPr: XmlNodeLike | undefined;
+  private readonly theme: ThemeResolver;
 
-  constructor(root: XmlNodeLike | undefined, state: StylesPartState) {
+  constructor(
+    root: XmlNodeLike | undefined,
+    state: StylesPartState,
+    theme: ThemeResolver = createThemeResolver(undefined, 'missing'),
+  ) {
+    this.theme = theme;
     if (state === 'missing') {
       this.baseWarnings.push('styles-part-missing');
       return;
@@ -444,7 +569,7 @@ class DocxStyleResolver implements StyleResolver {
       warnings,
     );
     if (context.inStyledTable === true) warnings.add('table-conditional-not-resolved');
-    const merger = new FormatMerger(warnings);
+    const merger = new FormatMerger(warnings, this.theme);
     merger.applyRPr(this.docDefaultsRPr, { kind: 'documentDefaults' });
     for (const def of paragraphChain) {
       if (def.rPr) merger.applyRPr(def.rPr, { kind: 'paragraphStyle', styleId: def.id });
@@ -470,6 +595,7 @@ class DocxStyleResolver implements StyleResolver {
 export function createStyleResolver(
   stylesRoot: XmlNodeLike | undefined,
   state: StylesPartState = 'ok',
+  theme?: ThemeResolver,
 ): StyleResolver {
-  return new DocxStyleResolver(stylesRoot, state);
+  return new DocxStyleResolver(stylesRoot, state, theme);
 }

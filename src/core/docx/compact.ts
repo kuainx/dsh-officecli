@@ -160,6 +160,27 @@ function collectFormatting(acc: StyleAccumulator, fields: DirectFormat): boolean
     addStyleHint(acc, 'italicCs:off');
     explicitOff = true;
   }
+  if (fields.caps === true) addStyleHint(acc, 'caps');
+  else if (fields.caps === false) {
+    addStyleHint(acc, 'caps:off');
+    explicitOff = true;
+  }
+  if (fields.smallCaps === true) addStyleHint(acc, 'smallCaps');
+  else if (fields.smallCaps === false) {
+    addStyleHint(acc, 'smallCaps:off');
+    explicitOff = true;
+  }
+  if (fields.hidden === true) addStyleHint(acc, 'hidden');
+  else if (fields.hidden === false) {
+    addStyleHint(acc, 'hidden:off');
+    explicitOff = true;
+  }
+  if (fields.spacingPt !== undefined) {
+    addStyleHint(acc, `spacing:${Number(fields.spacingPt.toFixed(2))}pt`);
+  }
+  if (fields.scalePercent !== undefined) {
+    addStyleHint(acc, `scale:${fields.scalePercent}%`);
+  }
   if (fields.underline !== undefined) {
     const style = fields.underline.style;
     if (style === 'none') {
@@ -233,6 +254,14 @@ function determinableDirect(format: SegmentFormat): DirectFormat {
   if (direct.boldCs !== undefined && effective.boldCs === direct.boldCs) out.boldCs = direct.boldCs;
   if (direct.italicCs !== undefined && effective.italicCs === direct.italicCs)
     out.italicCs = direct.italicCs;
+  if (direct.caps !== undefined && effective.caps === direct.caps) out.caps = direct.caps;
+  if (direct.smallCaps !== undefined && effective.smallCaps === direct.smallCaps)
+    out.smallCaps = direct.smallCaps;
+  if (direct.hidden !== undefined && effective.hidden === direct.hidden) out.hidden = direct.hidden;
+  if (direct.spacingPt !== undefined && effective.spacingPt === direct.spacingPt)
+    out.spacingPt = direct.spacingPt;
+  if (direct.scalePercent !== undefined && effective.scalePercent === direct.scalePercent)
+    out.scalePercent = direct.scalePercent;
   if (direct.color !== undefined && effective.color === direct.color) out.color = direct.color;
   if (direct.highlight !== undefined && effective.highlight === direct.highlight)
     out.highlight = direct.highlight;

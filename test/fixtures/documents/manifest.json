@@ -2,9 +2,10 @@
   "schemaVersion": 1,
   "source": {
     "generator": "test/generators/generate-documents.mjs",
-    "generatorSha256": "46feba50c9b45a22ad8ef921db6d66d2c9cc99762eae943b20cd1989f20e4d13",
+    "generatorSha256": "874ea188807049b6bf45c1e184b8c39363046f4e0531ccc637e2d4af06bcbf09",
     "stylesGeneratorSha256": "b239918688bb8a2a8bc99ec593a0993e2e2b466dec5032542876fcdda4b85f34",
     "styleInheritanceGeneratorSha256": "7370cd0659b02a9b02a857cb4d2289ce192b04af79c9010c909772ad9bd8cf0e",
+    "themeStylesGeneratorSha256": "4a35e435713323bca4977da827d8230f1a0b103ad6aaec1be52f3fe72908026f",
     "formulaCasesSha256": "6d4ccf96fb7264e315ad111bf52f37eded13e428ef84e6e23ccc352a2c6462c7",
     "binary": "OFFICECLI_BIN",
     "version": "1.0.166",
@@ -57,6 +58,12 @@
       "format": "docx",
       "bytes": 2199,
       "sha256": "a0377ab8d89ce430073a0dd8fe66b09e30c85a49c5d13f155995e5fa778fae61",
+      "validateErrors": 0
+    },
+    "theme-styles.docx": {
+      "format": "docx",
+      "bytes": 3476,
+      "sha256": "2ced7f58888da778a5ebd47ef69def20dc802a1744609d3030b98bfa9449e5ad",
       "validateErrors": 0
     }
   }

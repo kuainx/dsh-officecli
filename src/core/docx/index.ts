@@ -15,6 +15,7 @@ import { sha256File } from '../paths.js';
 import type { Task } from '../tasks.js';
 import { readRunFormat, type SegmentFormat } from './format.js';
 import { createStyleResolver, type StyleResolver } from './styles.js';
+import { createThemeResolver, type ThemePartState, type ThemeResolver } from './theme.js';
 import type { FormatDetail } from '../requests.js';
 import {
   A_NS,
@@ -1391,18 +1392,42 @@ export interface IndexDocxOptions {
 function loadStyleResolver(
   rels: Array<{ id: string; type: string; target: string }>,
   optionalEntry: (name: string) => Buffer | undefined,
+  theme?: ThemeResolver,
 ): StyleResolver {
   const rel = rels.find((r) => r.type === `${R_NS}/styles`);
-  if (!rel) return createStyleResolver(undefined, 'missing');
+  if (!rel) return createStyleResolver(undefined, 'missing', theme);
   const bytes = optionalEntry(rel.target);
-  if (!bytes) return createStyleResolver(undefined, 'missing');
+  if (!bytes) return createStyleResolver(undefined, 'missing', theme);
   try {
     const doc = parseXmlStrict(bytes, rel.target);
-    return createStyleResolver(doc.documentElement as XmlNodeLike, 'ok');
+    return createStyleResolver(doc.documentElement as XmlNodeLike, 'ok', theme);
   } catch {
     // 异常样式部件不阻断正文读取：有界降级为 partial。
-    return createStyleResolver(undefined, 'invalid');
+    return createStyleResolver(undefined, 'invalid', theme);
   }
+}
+
+/** 按主文档 /theme、/settings 关系在已读 ZIP 中解析主题与设置；异常有界降级。 */
+function loadThemeResolver(
+  rels: Array<{ id: string; type: string; target: string }>,
+  optionalEntry: (name: string) => Buffer | undefined,
+): ThemeResolver {
+  const load = (kind: 'theme' | 'settings'): { root?: XmlNodeLike; state: ThemePartState } => {
+    const rel = rels.find((r) => r.type === `${R_NS}/${kind}`);
+    if (!rel) return { state: 'missing' };
+    const bytes = optionalEntry(rel.target);
+    // settings 关系存在却缺目标部件时不能套用缺省映射/脚本，按异常部件降级。
+    if (!bytes) return { state: kind === 'settings' ? 'invalid' : 'missing' };
+    try {
+      const doc = parseXmlStrict(bytes, rel.target);
+      return { root: doc.documentElement as XmlNodeLike, state: 'ok' };
+    } catch {
+      return { state: 'invalid' };
+    }
+  };
+  const theme = load('theme');
+  const settings = load('settings');
+  return createThemeResolver(theme.root, theme.state, settings.root, settings.state);
 }
 
 export async function indexDocx(
@@ -1445,10 +1470,10 @@ export async function indexDocx(
         relsPathFor(mainPart),
       )
     : [];
-  const resolver =
-    detail === 'effective' || detail === 'full'
-      ? loadStyleResolver(rels, optionalEntry)
-      : undefined;
+  const themed = detail === 'effective' || detail === 'full';
+  const resolver = themed
+    ? loadStyleResolver(rels, optionalEntry, loadThemeResolver(rels, optionalEntry))
+    : undefined;
   const builder = new IndexBuilder(mainDoc, '/document', '/document', detail, resolver);
   const blocks = builder.processBodyContainer(body);
 

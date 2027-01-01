@@ -317,7 +317,7 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
       includeOmml: sBool('是否附带原始 OMML（默认 false）'),
       formatDetail: sEnum(
         FORMAT_DETAILS,
-        'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）、direct（显式直接格式与字符样式引用）、effective（docDefaults/段落样式/字符样式/直接格式继承后的有效格式，附 resolution 与 warnings）、full（effective 之外再给出 direct、characterStyle 与逐字段 sources）；query 仅可靠支持可唯一定位的段落；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
+        'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）、direct（显式直接格式与字符样式引用）、effective（docDefaults/段落样式/字符样式/直接格式继承后的有效格式，按主文档 theme/settings 解析主题颜色、明暗变换、主题字体及底纹/下划线，附 resolution 与 warnings）、full（effective 之外再给出 direct、characterStyle 与逐字段 sources，主题值来源保留 theme 元数据）；均含字符间距/缩放/大小写/隐藏等高级字段。未解析主题（含显式空白引用/映射、settings 关系缺目标部件）以 theme-not-resolved:<field>:<reason> 诊断且不将 fallback 当有效值；caps 与 smallCaps 互斥冲突告警 caps-smallcaps-conflict；query 仅可靠支持可唯一定位的段落；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
       ),
     },
     required: ['task'],

@@ -8,6 +8,7 @@
  * - 依赖共享的 XML 工具模块，不引用索引模块，避免与 index.ts 形成循环依赖。
  */
 import { W_NS, attr, childEls, localOf, nsOf, type XmlNodeLike } from './xml.js';
+import type { ThemeUse } from './theme.js';
 
 export interface DirectShading {
   /** `w:shd/@w:val`，如 clear、solid、pct10。 */
@@ -50,6 +51,14 @@ export interface DirectFormat {
   fontSizePt?: number;
   fontSizeCsPt?: number;
   verticalAlign?: string;
+  /** `w:spacing/@w:val`（twips，带符号）换算为磅。 */
+  spacingPt?: number;
+  /** `w:w/@w:val` 字符缩放百分比（1–600）。 */
+  scalePercent?: number;
+  /** `w:caps`、`w:smallCaps`、`w:vanish`；样式链中按 toggle 处理。 */
+  caps?: boolean;
+  smallCaps?: boolean;
+  hidden?: boolean;
 }
 
 export type FormatResolution = 'complete' | 'partial';
@@ -60,6 +69,8 @@ export type FormatSourceKind = 'documentDefaults' | 'paragraphStyle' | 'characte
 export interface FormatSource {
   kind: FormatSourceKind;
   styleId?: string;
+  /** 取值经主题解析得到时保留主题引用与解析元数据。 */
+  theme?: ThemeUse;
 }
 
 /** full 模式下逐字段（含字体槽位、下划线与底纹子属性）标注来源。 */
@@ -75,6 +86,11 @@ export interface FormatSources {
   verticalAlign?: FormatSource;
   fontSizePt?: FormatSource;
   fontSizeCsPt?: FormatSource;
+  spacingPt?: FormatSource;
+  scalePercent?: FormatSource;
+  caps?: FormatSource;
+  smallCaps?: FormatSource;
+  hidden?: FormatSource;
   fonts?: {
     ascii?: FormatSource;
     hAnsi?: FormatSource;
@@ -142,7 +158,36 @@ function halfPointsToPt(value: string | undefined): number | undefined {
   return halfPoints / 2;
 }
 
-type OnOffKey = 'bold' | 'italic' | 'strike' | 'doubleStrike' | 'boldCs' | 'italicCs';
+/** 带符号 twips 换算为磅；只接受安全整数，避免猜测小数写法。 */
+function twipsToPt(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const raw = value.trim();
+  if (!/^[+-]?[0-9]+$/.test(raw)) return undefined;
+  const twips = Number(raw);
+  if (!Number.isSafeInteger(twips)) return undefined;
+  return twips === 0 ? 0 : twips / 20;
+}
+
+/** 字符缩放百分比：只接受 1–600 的十进制整数。 */
+function scalePercent(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const raw = value.trim();
+  if (!/^[0-9]+$/.test(raw)) return undefined;
+  const percent = Number(raw);
+  if (!Number.isSafeInteger(percent) || percent < 1 || percent > 600) return undefined;
+  return percent;
+}
+
+type OnOffKey =
+  | 'bold'
+  | 'italic'
+  | 'strike'
+  | 'doubleStrike'
+  | 'boldCs'
+  | 'italicCs'
+  | 'caps'
+  | 'smallCaps'
+  | 'hidden';
 
 function setOnOff(target: DirectFormat, key: OnOffKey, node: XmlNodeLike): void {
   if (target[key] !== undefined) return;
@@ -191,6 +236,15 @@ export function readRunFormat(run: XmlNodeLike | undefined): SegmentFormat {
         break;
       case 'iCs':
         setOnOff(direct, 'italicCs', e);
+        break;
+      case 'caps':
+        setOnOff(direct, 'caps', e);
+        break;
+      case 'smallCaps':
+        setOnOff(direct, 'smallCaps', e);
+        break;
+      case 'vanish':
+        setOnOff(direct, 'hidden', e);
         break;
       case 'color': {
         if (direct.color !== undefined) break;
@@ -252,6 +306,18 @@ export function readRunFormat(run: XmlNodeLike | undefined): SegmentFormat {
         if (direct.verticalAlign !== undefined) break;
         const value = valueAttr(e, 'val');
         if (value && value.trim() !== '') direct.verticalAlign = value;
+        break;
+      }
+      case 'spacing': {
+        if (direct.spacingPt !== undefined) break;
+        const pt = twipsToPt(valueAttr(e, 'val'));
+        if (pt !== undefined) direct.spacingPt = pt;
+        break;
+      }
+      case 'w': {
+        if (direct.scalePercent !== undefined) break;
+        const percent = scalePercent(valueAttr(e, 'val'));
+        if (percent !== undefined) direct.scalePercent = percent;
         break;
       }
       default:

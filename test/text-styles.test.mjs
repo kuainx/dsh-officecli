@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { indexDocx } from '../lib/src/core/docx/index.js';
+import { compactBlocks } from '../lib/src/core/docx/compact.js';
 import {
   DOCUMENTS_DIR,
   DOCUMENT_FIXTURES,
@@ -321,6 +322,12 @@ test('直接格式边界：显式关闭、auto、色彩归一、双删除线、c
 
 const STYLES_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles';
 const stylesDoc = (inner) => `<w:styles xmlns:w="${W_NS}">${inner}</w:styles>`;
+const THEME_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme';
+const SETTINGS_TYPE =
+  'http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings';
+const themeDoc = (inner) =>
+  `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Test"><a:themeElements>${inner}</a:themeElements></a:theme>`;
+const settingsDoc = (inner) => `<w:settings xmlns:w="${W_NS}">${inner}</w:settings>`;
 const run = (text, rPr = '') =>
   `<w:r>${rPr === '' ? '' : `<w:rPr>${rPr}</w:rPr>`}<w:t>${text}</w:t></w:r>`;
 const para = (inner, pStyle) =>
@@ -332,24 +339,41 @@ const para = (inner, pStyle) =>
 async function indexStyles({
   body = '',
   styles,
+  theme,
+  settings,
   parts = {},
   rels = [],
   stylesRelType = STYLES_TYPE,
+  themeRelType = THEME_TYPE,
+  settingsRelType = SETTINGS_TYPE,
   detail = 'effective',
   workFile: existing,
 } = {}) {
   let workFile = existing;
   let dir;
   if (workFile === undefined) {
+    const allRels = [
+      ...rels,
+      ...(styles === undefined
+        ? []
+        : [{ id: 'rIdStyles', type: stylesRelType, target: 'styles.xml' }]),
+      ...(theme === undefined
+        ? []
+        : [{ id: 'rIdTheme', type: themeRelType, target: 'theme/theme1.xml' }]),
+      ...(settings === undefined
+        ? []
+        : [{ id: 'rIdSettings', type: settingsRelType, target: 'settings.xml' }]),
+    ];
+    const allParts = {
+      ...(typeof styles === 'string' ? { 'word/styles.xml': styles } : {}),
+      ...(typeof theme === 'string' ? { 'word/theme/theme1.xml': theme } : {}),
+      ...(typeof settings === 'string' ? { 'word/settings.xml': settings } : {}),
+      ...parts,
+    };
     const fixture = await buildDocx({
       body,
-      rels: [
-        ...rels,
-        ...(styles === undefined
-          ? []
-          : [{ id: 'rIdStyles', type: stylesRelType, target: 'styles.xml' }]),
-      ],
-      parts: { ...(typeof styles === 'string' ? { 'word/styles.xml': styles } : {}), ...parts },
+      rels: allRels,
+      parts: allParts,
     });
     dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-styles-'));
     workFile = path.join(dir, 'draft.docx');
@@ -631,8 +655,23 @@ test('样式继承：显式 auto/none/nil、字体分槽覆盖与下划线/底�
       ),
     ) +
     para(run('乙', '<w:u w:color="00FF00"/><w:shd w:fill="00FFFF"/>')) +
-    para(run('丙'));
+    para(run('丙')) +
+    para(
+      run(
+        '关闭时的同层备用色仅保留在 direct',
+        '<w:u w:val="none" w:color="FF0000" w:themeColor="accent1"/>' +
+          '<w:shd w:val="nil" w:color="ABCDEF" w:fill="FFFF00" w:themeFill="accent2"/>',
+      ),
+    );
   const { blocks } = await indexStyles({ styles, body, detail: 'full' });
+  const off = blocks[3].segments[0].format;
+  assert.equal(off.resolution, 'complete');
+  assert.equal(off.direct.underline.color, '#FF0000');
+  assert.equal(off.direct.shading.fill, '#FFFF00');
+  assert.deepEqual(off.effective.underline, { style: 'none' });
+  assert.deepEqual(off.effective.shading, { pattern: 'nil' });
+  assert.deepEqual(off.sources.underline, { style: { kind: 'direct' } });
+  assert.deepEqual(off.sources.shading, { pattern: { kind: 'direct' } });
   const first = blocks[0].segments[0].format;
   assert.deepEqual(first.effective, {
     bold: false,
@@ -871,7 +910,13 @@ test('样式 partial：主题字体/颜色/底纹不猜测，直接格式可补�
   assert.equal('color' in t1.effective, false);
   assert.equal('fill' in t1.effective.shading, false);
   assert.equal(t1.resolution, 'partial');
-  assert.deepEqual(t1.warnings, ['theme-not-resolved']);
+  assert.deepEqual(t1.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:theme-part-missing',
+    'theme-not-resolved:fonts.ascii:theme-part-missing',
+    'theme-not-resolved:shading.color:theme-part-missing',
+    'theme-not-resolved:shading.fill:theme-part-missing',
+  ]);
   assert.deepEqual(t1.sources.shading, {
     pattern: { kind: 'paragraphStyle', styleId: 'Normal' },
   });
@@ -1092,7 +1137,10 @@ test('样式主题：下划线主题色擦除继承/同层 fallback，themeColor
   // 下划线颜色主题未知：继承色被擦除、style 仍保留，字段缺失且 partial。
   assert.deepEqual(formats[0].effective, { underline: { style: 'double' } });
   assert.equal(formats[0].resolution, 'partial');
-  assert.deepEqual(formats[0].warnings, ['theme-not-resolved']);
+  assert.deepEqual(formats[0].warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:underline.color:theme-part-missing',
+  ]);
   assert.deepEqual(formats[0].sources.underline, {
     style: { kind: 'paragraphStyle', styleId: 'UnderTheme' },
   });
@@ -1112,7 +1160,10 @@ test('样式主题：下划线主题色擦除继承/同层 fallback，themeColor
   for (const format of [formats[2], formats[3]]) {
     assert.deepEqual(format.effective, { underline: { style: 'single' } });
     assert.equal(format.resolution, 'partial');
-    assert.deepEqual(format.warnings, ['theme-not-resolved']);
+    assert.deepEqual(format.warnings, [
+      'theme-not-resolved',
+      'theme-not-resolved:underline.color:theme-part-missing',
+    ]);
     assert.equal('color' in format.sources.underline, false);
   }
   assert.deepEqual(formats[2].sources.underline, {
@@ -1155,7 +1206,10 @@ test('样式主题：下划线主题色擦除继承/同层 fallback，themeColor
     underline: { style: 'single', color: '#FF0000' },
   });
   assert.equal(formats[7].resolution, 'partial');
-  assert.deepEqual(formats[7].warnings, ['theme-not-resolved']);
+  assert.deepEqual(formats[7].warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:theme-part-missing',
+  ]);
   assert.equal('color' in formats[7].effective, false);
   assert.equal('color' in formats[7].sources, false);
 
@@ -1210,4 +1264,757 @@ test('pStyle 继承只认 W_NS 属性，保留顶层 style 旧兼容；样式关
   assert.deepEqual(wrongRel.blocks[0].segments[0].format.effective, {});
   assert.deepEqual(wrongRel.blocks[0].segments[0].format.resolution, 'partial');
   assert.deepEqual(wrongRel.blocks[0].segments[0].format.warnings, ['styles-part-missing']);
+});
+
+const colorScheme = (inner) => `<a:clrScheme name="Test">${inner}</a:clrScheme>`;
+const fontScheme = (major, minor) =>
+  `<a:fontScheme name="Test"><a:majorFont>${major}</a:majorFont><a:minorFont>${minor}</a:minorFont></a:fontScheme>`;
+const fontEntry = (script, typeface) => `<a:font script="${script}" typeface="${typeface}"/>`;
+
+test('样式主题：颜色角色/映射/tint/shade/sysClr 解析，fallback 被主题覆盖并保留来源元数据', async () => {
+  const theme = themeDoc(
+    colorScheme(
+      `<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>` +
+        `<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>` +
+        `<a:dk2><a:srgbClr val="1F497D"/></a:dk2>` +
+        `<a:lt2><a:srgbClr val="EEECE1"/></a:lt2>` +
+        `<a:accent1><a:srgbClr val="4472C4"/></a:accent1>` +
+        `<a:accent2><a:srgbClr val="ED7D31"/></a:accent2>` +
+        `<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>` +
+        `<a:hlink><a:srgbClr val="0563C1"/></a:hlink>` +
+        `<a:folHlink><a:srgbClr val="954F72"/></a:folHlink>`,
+    ),
+  );
+  const settings = settingsDoc(`<w:clrSchemeMapping w:t1="dark2" w:hyperlink="accent2"/>`);
+  const styles = stylesDoc(`
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>
+    <w:style w:type="paragraph" w:styleId="ThemeColor">
+      <w:rPr><w:color w:themeColor="accent1"/></w:rPr>
+    </w:style>
+  `);
+  const colorRun = (rPr) => para(run('色', rPr), 'ThemeColor');
+  const body =
+    para(run('tint', '<w:color w:val="FF0000" w:themeColor="accent1" w:themeTint="99"/>')) +
+    para(run('shade', '<w:color w:val="FF0000" w:themeColor="accent1" w:themeShade="BF"/>')) +
+    para(
+      run(
+        'tintShade',
+        '<w:color w:val="FF0000" w:themeColor="accent1" w:themeTint="99" w:themeShade="00"/>',
+      ),
+    ) +
+    para(run('text1', '<w:color w:val="FF0000" w:themeColor="text1"/>')) +
+    para(run('background1', '<w:color w:val="FF0000" w:themeColor="background1"/>')) +
+    para(run('hyperlink', '<w:color w:val="FF0000" w:themeColor="hyperlink"/>')) +
+    para(run('followed', '<w:color w:val="FF0000" w:themeColor="followedHyperlink"/>')) +
+    para(run('underline', '<w:u w:val="single" w:color="00FF00" w:themeColor="accent2"/>')) +
+    para(
+      run(
+        'shading',
+        '<w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent1" w:themeFillTint="99" ' +
+          'w:color="00FF00" w:themeColor="accent2" w:themeShade="BF"/>',
+      ),
+    ) +
+    para(run('directOverride', '<w:color w:val="123456"/>'), 'ThemeColor') +
+    colorRun('<w:color w:val="FF0000" w:themeColor="accent3"/>') +
+    para(run('underlineOnly', '<w:u w:themeColor="accent1"/>')) +
+    para(run('fillOnly', '<w:shd w:val="clear" w:themeFill="accent1"/>'));
+  const { blocks } = await indexStyles({
+    styles,
+    theme,
+    settings,
+    detail: 'full',
+    body,
+  });
+  const seg = (n) => blocks[n].segments[0];
+  const fmt = (n) => seg(n).format;
+  const themeColor = (ref, scheme, extra = {}) => ({
+    kind: 'color',
+    ref,
+    scheme,
+    ...extra,
+  });
+
+  assert.deepEqual(fmt(0).effective, { color: '#8FAADC' });
+  assert.deepEqual(fmt(0).sources.color, {
+    kind: 'direct',
+    theme: themeColor('accent1', 'accent1', { tint: '99' }),
+  });
+  assert.equal(fmt(0).resolution, 'complete');
+  assert.equal('warnings' in fmt(0), false);
+  // 同层 concrete fallback 不被当作有效值；shade 被 tint 忽略。
+  assert.deepEqual(fmt(1).effective, { color: '#2F5496' });
+  assert.deepEqual(fmt(1).sources.color, {
+    kind: 'direct',
+    theme: themeColor('accent1', 'accent1', { shade: 'BF' }),
+  });
+  assert.deepEqual(fmt(2).effective, { color: '#8FAADC' });
+  assert.deepEqual(fmt(2).sources.color, {
+    kind: 'direct',
+    theme: themeColor('accent1', 'accent1', { tint: '99' }),
+  });
+  // clrSchemeMapping：t1→dark2、hyperlink→accent2；其余缺省用标准映射。
+  assert.deepEqual(fmt(3).effective, { color: '#1F497D' });
+  assert.deepEqual(fmt(3).sources.color, {
+    kind: 'direct',
+    theme: themeColor('text1', 'dk2'),
+  });
+  assert.deepEqual(fmt(4).effective, { color: '#FFFFFF' });
+  assert.deepEqual(fmt(4).sources.color, {
+    kind: 'direct',
+    theme: themeColor('background1', 'lt1'),
+  });
+  assert.deepEqual(fmt(5).effective, { color: '#ED7D31' });
+  assert.deepEqual(fmt(5).sources.color, {
+    kind: 'direct',
+    theme: themeColor('hyperlink', 'accent2'),
+  });
+  assert.deepEqual(fmt(6).effective, { color: '#954F72' });
+  assert.deepEqual(fmt(6).sources.color, {
+    kind: 'direct',
+    theme: themeColor('followedHyperlink', 'folHlink'),
+  });
+  assert.deepEqual(fmt(7).effective, { underline: { style: 'single', color: '#ED7D31' } });
+  assert.deepEqual(fmt(7).sources.underline, {
+    style: { kind: 'direct' },
+    color: { kind: 'direct', theme: themeColor('accent2', 'accent2') },
+  });
+  assert.deepEqual(fmt(8).effective, {
+    shading: { pattern: 'clear', fill: '#8FAADC', color: '#C55A11' },
+  });
+  assert.deepEqual(fmt(8).sources.shading, {
+    pattern: { kind: 'direct' },
+    fill: {
+      kind: 'direct',
+      theme: themeColor('accent1', 'accent1', { tint: '99' }),
+    },
+    color: {
+      kind: 'direct',
+      theme: themeColor('accent2', 'accent2', { shade: 'BF' }),
+    },
+  });
+  // 更高优先级直接具体值覆盖样式主题色并恢复完整。
+  assert.deepEqual(fmt(9).effective, { color: '#123456' });
+  assert.deepEqual(fmt(9).sources.color, { kind: 'direct' });
+  assert.equal(fmt(9).resolution, 'complete');
+  assert.equal('warnings' in fmt(9), false);
+  assert.deepEqual(fmt(10).effective, { color: '#A5A5A5' });
+  assert.deepEqual(fmt(10).sources.color, {
+    kind: 'direct',
+    theme: themeColor('accent3', 'accent3'),
+  });
+  assert.deepEqual(fmt(11).effective, { underline: { color: '#4472C4' } });
+  assert.deepEqual(fmt(12).effective, { shading: { pattern: 'clear', fill: '#4472C4' } });
+
+  const compact = compactBlocks(blocks, () => undefined);
+  assert.deepEqual(compact[0].styleHints, ['color:#8FAADC']);
+  assert.deepEqual(compact[7].styleHints, ['underline:single']);
+  assert.deepEqual(compact[8].styleHints, ['shading:clear', 'shading:#8FAADC']);
+  assert.deepEqual(compact[11].styleHints, ['underlineColor:#4472C4']);
+  assert.deepEqual(compact[12].styleHints, ['shading:clear', 'shading:#4472C4']);
+});
+
+test('样式主题：未解析颜色/字体不泄漏 fallback，字段诊断可定位且被明确覆盖后清除', async () => {
+  const theme = themeDoc(
+    colorScheme(
+      `<a:accent1><a:srgbClr val="4472C4"/></a:accent1>` +
+        `<a:accent2><a:srgbClr val="XYZ"/></a:accent2>` +
+        `<a:accent3><a:sysClr val="windowText"/></a:accent3>`,
+    ),
+  );
+  const settings = settingsDoc(`<w:clrSchemeMapping w:accent4="bogusRole"/>`);
+  const styles = stylesDoc(`
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>
+    <w:style w:type="paragraph" w:styleId="ThemeBad">
+      <w:basedOn w:val="Normal"/>
+      <w:rPr><w:color w:val="FF0000" w:themeColor="accent5"/></w:rPr>
+    </w:style>
+  `);
+  const { blocks } = await indexStyles({
+    styles,
+    theme,
+    settings,
+    detail: 'full',
+    body:
+      para(run('badTint', '<w:color w:val="FF0000" w:themeColor="accent1" w:themeTint="GG"/>')) +
+      para(run('missingRole', '<w:color w:val="FF0000" w:themeColor="accent5"/>')) +
+      para(run('badSrgb', '<w:color w:val="FF0000" w:themeColor="accent2"/>')) +
+      para(run('noLastClr', '<w:color w:val="FF0000" w:themeColor="accent3"/>')) +
+      para(run('badMapping', '<w:color w:val="FF0000" w:themeColor="accent4"/>')) +
+      para(run('unknownToken', '<w:color w:val="FF0000" w:themeColor="bogus"/>')) +
+      para(run('underline', '<w:u w:val="single" w:color="00FF00" w:themeColor="accent5"/>')) +
+      para(run('fill', '<w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent5"/>')) +
+      para(run('overridden', '<w:color w:val="010203"/>'), 'ThemeBad') +
+      para(run('resolvedOverride', '<w:color w:val="00FF00" w:themeColor="accent1"/>'), 'ThemeBad'),
+  });
+  const fmt = (n) => blocks[n].segments[0].format;
+  const expectUnresolved = (n, field, reason) => {
+    assert.equal(fmt(n).resolution, 'partial');
+    assert.deepEqual(fmt(n).warnings, [
+      'theme-not-resolved',
+      `theme-not-resolved:${field}:${reason}`,
+    ]);
+  };
+
+  assert.deepEqual(fmt(0).effective, {});
+  expectUnresolved(0, 'color', 'tint-invalid:GG');
+  assert.deepEqual(fmt(1).effective, {});
+  expectUnresolved(1, 'color', 'color-role-missing:accent5');
+  assert.deepEqual(fmt(2).effective, {});
+  expectUnresolved(2, 'color', 'color-invalid:accent2');
+  assert.deepEqual(fmt(3).effective, {});
+  expectUnresolved(3, 'color', 'color-invalid:accent3');
+  assert.deepEqual(fmt(4).effective, {});
+  expectUnresolved(4, 'color', 'mapping-invalid:bogusRole');
+  assert.deepEqual(fmt(5).effective, {});
+  expectUnresolved(5, 'color', 'color-role-missing:bogus');
+  assert.deepEqual(fmt(6).effective, { underline: { style: 'single' } });
+  expectUnresolved(6, 'underline.color', 'color-role-missing:accent5');
+  assert.equal('color' in fmt(6).sources.underline, false);
+  assert.deepEqual(fmt(7).effective, { shading: { pattern: 'clear' } });
+  expectUnresolved(7, 'shading.fill', 'color-role-missing:accent5');
+  assert.equal('fill' in fmt(7).sources.shading, false);
+  // 直接具体值/成功主题值覆盖后不再保留过期诊断。
+  assert.deepEqual(fmt(8).effective, { color: '#010203' });
+  assert.equal(fmt(8).resolution, 'complete');
+  assert.equal('warnings' in fmt(8), false);
+  assert.deepEqual(fmt(9).effective, { color: '#4472C4' });
+  assert.equal(fmt(9).resolution, 'complete');
+  assert.equal('warnings' in fmt(9), false);
+
+  // 主题部件异常/关系不匹配：有界降级，不阻断正文，也不泄漏 fallback。
+  const invalidTheme = await indexStyles({
+    styles,
+    theme: '<w:notTheme xmlns:w="urn:not-theme"/>',
+    body: para(run('invalid', '<w:color w:val="FF0000" w:themeColor="accent1"/>')),
+  });
+  assert.deepEqual(invalidTheme.blocks[0].segments[0].format.effective, {});
+  assert.deepEqual(invalidTheme.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:theme-part-invalid',
+  ]);
+  const wrongRel = await indexStyles({
+    styles,
+    theme,
+    themeRelType: 'urn:example/theme',
+    body: para(run('wrongRel', '<w:color w:val="FF0000" w:themeColor="accent1"/>')),
+  });
+  assert.deepEqual(wrongRel.blocks[0].segments[0].format.effective, {});
+  assert.deepEqual(wrongRel.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:theme-part-missing',
+  ]);
+  // 缺少 settings 时颜色映射使用 Word 标准默认值。
+  const defaultMapping = await indexStyles({
+    styles,
+    theme,
+    body: para(run('default', '<w:color w:val="FF0000" w:themeColor="accent1"/>')),
+  });
+  assert.deepEqual(defaultMapping.blocks[0].segments[0].format.effective, { color: '#4472C4' });
+});
+
+test('样式主题：显式空白映射/主题引用与缺失 settings 部件不泄漏 fallback', async () => {
+  const styles = stylesDoc('<w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>');
+  const theme = themeDoc(
+    colorScheme(
+      '<a:dk1><a:srgbClr val="111111"/></a:dk1>' +
+        '<a:accent1><a:srgbClr val="4472C4"/></a:accent1>',
+    ) +
+      fontScheme(
+        '<a:latin typeface="Major Latin"/><a:ea typeface="Major EA"/>',
+        '<a:latin typeface="Minor Latin"/>',
+      ),
+  );
+  const { blocks } = await indexStyles({
+    styles,
+    theme,
+    settings: settingsDoc('<w:clrSchemeMapping w:t1="" w:t2="   "/>'),
+    detail: 'full',
+    body:
+      para(run('emptyColor', '<w:color w:val="FF0000" w:themeColor=""/>')) +
+      para(run('emptyFill', '<w:shd w:val="clear" w:fill="FFFF00" w:themeFill=""/>')) +
+      para(run('spaceColor', '<w:u w:val="single" w:color="00FF00" w:themeColor="   "/>')) +
+      para(run('emptyFont', '<w:rFonts w:ascii="Fallback" w:asciiTheme=""/>')) +
+      para(run('emptyText1', '<w:color w:val="FF0000" w:themeColor="text1"/>')) +
+      para(run('spaceText2', '<w:color w:val="FF0000" w:themeColor="text2"/>')),
+  });
+  const fmt = (n) => blocks[n].segments[0].format;
+  const expectUnresolved = (n, field, reason) => {
+    assert.equal(fmt(n).resolution, 'partial');
+    assert.deepEqual(fmt(n).warnings, [
+      'theme-not-resolved',
+      `theme-not-resolved:${field}:${reason}`,
+    ]);
+  };
+
+  assert.deepEqual(fmt(0).effective, {});
+  expectUnresolved(0, 'color', 'color-role-missing:themeColor');
+  assert.deepEqual(fmt(1).effective, { shading: { pattern: 'clear' } });
+  expectUnresolved(1, 'shading.fill', 'color-role-missing:themeColor');
+  assert.equal('fill' in fmt(1).sources.shading, false);
+  assert.deepEqual(fmt(2).effective, { underline: { style: 'single' } });
+  expectUnresolved(2, 'underline.color', 'color-role-missing:themeColor');
+  assert.equal('color' in fmt(2).sources.underline, false);
+  assert.deepEqual(fmt(3).effective, {});
+  expectUnresolved(3, 'fonts.ascii', 'font-role-missing:themeFont');
+  assert.deepEqual(fmt(4).effective, {});
+  expectUnresolved(4, 'color', 'mapping-invalid:empty');
+  assert.deepEqual(fmt(5).effective, {});
+  expectUnresolved(5, 'color', 'mapping-invalid:empty');
+
+  // settings 关系存在但目标部件缺失：按 invalid 处理，不套缺省映射也不猜脚本。
+  const noEaTheme = themeDoc(
+    colorScheme('<a:dk1><a:srgbClr val="111111"/></a:dk1>') +
+      fontScheme('<a:latin typeface="Major Latin"/>', '<a:latin typeface="Minor Latin"/>'),
+  );
+  const missingSettings = await indexStyles({
+    styles,
+    theme: noEaTheme,
+    settings: null,
+    detail: 'full',
+    body:
+      para(run('missingMapping', '<w:color w:val="FF0000" w:themeColor="text1"/>')) +
+      para(run('missingLang', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  const missingFmt = (n) => missingSettings.blocks[n].segments[0].format;
+  assert.deepEqual(missingFmt(0).effective, {});
+  assert.deepEqual(missingFmt(0).warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:settings-part-invalid',
+  ]);
+  assert.deepEqual(missingFmt(1).effective, {});
+  assert.deepEqual(missingFmt(1).warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:fonts.eastAsia:settings-part-invalid',
+  ]);
+});
+
+test('样式主题：字体 major/minor 分槽、themeFontLang 脚本映射与未知语言不猜测', async () => {
+  const theme = themeDoc(
+    fontScheme(
+      '<a:latin typeface="Major Latin"/><a:ea typeface="Major EA"/><a:cs typeface="Major CS"/>' +
+        fontEntry('Hans', '思源宋体') +
+        fontEntry('Hant', '思源宋體') +
+        fontEntry('Hang', '맑은 고딕'),
+      '<a:latin typeface="Minor Latin"/><a:ea typeface="Minor EA"/><a:cs typeface="Minor CS"/>' +
+        fontEntry('Hans', '等线'),
+    ),
+  );
+  const lang = (eastAsia) =>
+    settingsDoc(
+      (eastAsia === undefined ? '' : `<w:themeFontLang w:val="en-US" w:eastAsia="${eastAsia}"/>`) +
+        `<w:clrSchemeMapping w:t1="dark1"/>`,
+    );
+  const styles = stylesDoc(`
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>
+    <w:style w:type="paragraph" w:styleId="ThemeAscii">
+      <w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/></w:rPr>
+    </w:style>
+  `);
+  const { blocks } = await indexStyles({
+    styles,
+    theme,
+    settings: lang('zh-CN'),
+    detail: 'full',
+    body:
+      para(
+        run(
+          'major',
+          '<w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi" ' +
+            'w:eastAsiaTheme="majorEastAsia" w:cstheme="majorBidi"/>',
+        ),
+      ) +
+      para(run('minorHans', '<w:rFonts w:eastAsiaTheme="minorEastAsia"/>')) +
+      para(run('directOverride', '<w:rFonts w:ascii="Arial"/>'), 'ThemeAscii') +
+      para(run('crossLatinSlot', '<w:rFonts w:eastAsiaTheme="majorHAnsi"/>')) +
+      para(run('minorCs', '<w:rFonts w:cstheme="minorBidi"/>')) +
+      para(run('asciiLatin', '<w:rFonts w:asciiTheme="majorAscii"/>')) +
+      para(run('minorLatin', ''), 'ThemeAscii') +
+      para(run('badRole', '<w:rFonts w:asciiTheme="majorFoo"/>')) +
+      para(run('minorAscii', '<w:rFonts w:asciiTheme="minorAscii"/>')) +
+      para(run('crossSlots', '<w:rFonts w:asciiTheme="majorEastAsia" w:cstheme="majorHAnsi"/>')),
+  });
+  const fmt = (n) => blocks[n].segments[0].format;
+  const themeFont = (ref, family, extra = {}) => ({
+    kind: 'font',
+    ref,
+    family,
+    ...extra,
+  });
+  const latin = { kind: 'direct', theme: themeFont('majorHAnsi', 'major') };
+
+  assert.deepEqual(fmt(0).effective, {
+    fonts: {
+      ascii: 'Major Latin',
+      hAnsi: 'Major Latin',
+      eastAsia: '思源宋体',
+      cs: 'Major CS',
+    },
+  });
+  assert.deepEqual(fmt(0).sources.fonts, {
+    ascii: latin,
+    hAnsi: latin,
+    eastAsia: {
+      kind: 'direct',
+      theme: themeFont('majorEastAsia', 'major', { script: 'Hans' }),
+    },
+    cs: { kind: 'direct', theme: themeFont('majorBidi', 'major') },
+  });
+  assert.equal(fmt(0).resolution, 'complete');
+  assert.deepEqual(fmt(1).effective, { fonts: { eastAsia: '等线' } });
+  assert.deepEqual(fmt(1).sources.fonts.eastAsia, {
+    kind: 'direct',
+    theme: themeFont('minorEastAsia', 'minor', { script: 'Hans' }),
+  });
+  // 直接具体字体覆盖样式主题字体后恢复完整。
+  assert.deepEqual(fmt(2).effective, { fonts: { ascii: 'Arial' } });
+  assert.equal(fmt(2).resolution, 'complete');
+  assert.equal('warnings' in fmt(2), false);
+  // 任一合法 ST_Theme 都可以引用到任一目标槽：token 决定取哪种字体。
+  assert.deepEqual(fmt(3).effective, { fonts: { eastAsia: 'Major Latin' } });
+  assert.deepEqual(fmt(3).sources.fonts.eastAsia, {
+    kind: 'direct',
+    theme: themeFont('majorHAnsi', 'major'),
+  });
+  assert.equal(fmt(3).resolution, 'complete');
+  assert.deepEqual(fmt(4).effective, { fonts: { cs: 'Minor CS' } });
+  assert.deepEqual(fmt(4).sources.fonts.cs, {
+    kind: 'direct',
+    theme: themeFont('minorBidi', 'minor'),
+  });
+  assert.equal(fmt(4).resolution, 'complete');
+  // ST_Theme 的 majorAscii/minorAscii 映射到 latin 槽位。
+  assert.deepEqual(fmt(5).effective, { fonts: { ascii: 'Major Latin' } });
+  assert.deepEqual(fmt(5).sources.fonts.ascii, {
+    kind: 'direct',
+    theme: themeFont('majorAscii', 'major'),
+  });
+  assert.equal(fmt(5).resolution, 'complete');
+  assert.deepEqual(fmt(6).effective, { fonts: { ascii: 'Minor Latin' } });
+  assert.deepEqual(fmt(6).sources.fonts.ascii, {
+    kind: 'paragraphStyle',
+    styleId: 'ThemeAscii',
+    theme: themeFont('minorHAnsi', 'minor'),
+  });
+  assert.deepEqual(fmt(7).effective, {});
+  assert.deepEqual(fmt(7).warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:fonts.ascii:font-role-missing:majorFoo',
+  ]);
+  assert.deepEqual(fmt(8).effective, { fonts: { ascii: 'Minor Latin' } });
+  assert.deepEqual(fmt(8).sources.fonts.ascii, {
+    kind: 'direct',
+    theme: themeFont('minorAscii', 'minor'),
+  });
+  assert.equal(fmt(8).resolution, 'complete');
+  assert.deepEqual(fmt(9).effective, {
+    fonts: { ascii: '思源宋体', cs: 'Major Latin' },
+  });
+  assert.deepEqual(fmt(9).sources.fonts.ascii, {
+    kind: 'direct',
+    theme: themeFont('majorEastAsia', 'major', { script: 'Hans' }),
+  });
+  assert.deepEqual(fmt(9).sources.fonts.cs, {
+    kind: 'direct',
+    theme: themeFont('majorHAnsi', 'major'),
+  });
+  assert.equal(fmt(9).resolution, 'complete');
+
+  const hant = await indexStyles({
+    styles,
+    theme,
+    settings: lang('zh-TW'),
+    body: para(run('hant', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(hant.blocks[0].segments[0].format.effective, {
+    fonts: { eastAsia: '思源宋體' },
+  });
+  const hang = await indexStyles({
+    styles,
+    theme,
+    settings: lang('ko-KR'),
+    body: para(run('hang', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(hang.blocks[0].segments[0].format.effective, {
+    fonts: { eastAsia: '맑은 고딕' },
+  });
+  // 已知语言但无脚本项：退回显式 a:ea，不猜测脚本。
+  const langFallback = await indexStyles({
+    styles,
+    theme,
+    settings: lang('ja-JP'),
+    body: para(run('langFallback', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(langFallback.blocks[0].segments[0].format.effective, {
+    fonts: { eastAsia: 'Major EA' },
+  });
+  // 未知语言且 a:ea 为空：不猜测脚本，字段省略并给可定位诊断。
+  const bareTheme = themeDoc(
+    fontScheme(
+      '<a:latin typeface="Only Latin"/>' + fontEntry('Hans', '思源宋体'),
+      '<a:latin typeface="Minor Latin"/>',
+    ),
+  );
+  const unknownLang = await indexStyles({
+    styles,
+    theme: bareTheme,
+    settings: lang('xx-YY'),
+    body: para(run('unknown', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(unknownLang.blocks[0].segments[0].format.effective, {});
+  assert.deepEqual(unknownLang.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:fonts.eastAsia:font-script-unknown:xx-YY',
+  ]);
+  const noLang = await indexStyles({
+    styles,
+    theme: bareTheme,
+    body: para(run('noLang', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(noLang.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:fonts.eastAsia:font-lang-missing',
+  ]);
+  const missingScript = await indexStyles({
+    styles,
+    theme: bareTheme,
+    settings: lang('ja-JP'),
+    body: para(run('missingScript', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')),
+  });
+  assert.deepEqual(missingScript.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:fonts.eastAsia:font-script-missing:Jpan',
+  ]);
+});
+
+test('样式主题：严格属性命名空间、DrawingML 变换与损坏 settings 不猜测', async () => {
+  const styles = stylesDoc('<w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>');
+  const colorPara = (rPr) => para(run('色', rPr));
+  // 仅带命名空间的 x:val 不是合法的 DrawingML 值。
+  const namespaced = await indexStyles({
+    styles,
+    theme: themeDoc(
+      colorScheme('<a:accent1><a:srgbClr xmlns:x="urn:x-test" x:val="4472C4"/></a:accent1>'),
+    ),
+    body: colorPara('<w:color w:val="FF0000" w:themeColor="accent1"/>'),
+  });
+  assert.deepEqual(namespaced.blocks[0].segments[0].format.effective, {});
+  assert.deepEqual(namespaced.blocks[0].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:color-invalid:accent1',
+  ]);
+
+  // 颜色项内的 DrawingML 子变换（如 a:lumMod）未支持时不得按原色给出 complete。
+  const transformed = await indexStyles({
+    styles,
+    theme: themeDoc(
+      colorScheme(
+        '<a:accent1><a:srgbClr val="4472C4"/></a:accent1>' +
+          '<a:accent2><a:srgbClr val="4472C4"><a:lumMod val="60000"/></a:srgbClr></a:accent2>',
+      ),
+    ),
+    body:
+      colorPara('<w:color w:val="FF0000" w:themeColor="accent1"/>') +
+      colorPara('<w:color w:val="00FF00" w:themeColor="accent2"/>'),
+  });
+  assert.deepEqual(transformed.blocks[0].segments[0].format.effective, { color: '#4472C4' });
+  assert.equal(transformed.blocks[0].segments[0].format.resolution, 'complete');
+  assert.deepEqual(transformed.blocks[1].segments[0].format.effective, {});
+  assert.deepEqual(transformed.blocks[1].segments[0].format.warnings, [
+    'theme-not-resolved',
+    'theme-not-resolved:color:color-transform-unsupported:lumMod',
+  ]);
+
+  // settings 错误根或损坏：不套用默认映射、不按主题字体猜中文脚本；无需映射的角色仍可解析。
+  const theme = themeDoc(
+    colorScheme('<a:dk1><a:srgbClr val="111111"/></a:dk1>') +
+      fontScheme(
+        '<a:latin typeface="Major Latin"/>' + fontEntry('Hans', '思源宋体'),
+        '<a:latin typeface="Minor Latin"/>',
+      ),
+  );
+  const body =
+    colorPara('<w:color w:val="FF0000" w:themeColor="text1"/>') +
+    para(run('字', '<w:rFonts w:eastAsiaTheme="majorEastAsia"/>')) +
+    colorPara('<w:color w:val="FF0000" w:themeColor="dark1"/>');
+  for (const settings of [
+    `<w:notSettings xmlns:w="${W_NS}"><w:clrSchemeMapping w:t1="dark2"/>` +
+      '<w:themeFontLang w:val="en-US" w:eastAsia="zh-CN"/></w:notSettings>',
+    `<w:settings xmlns:w="${W_NS}"><w:clrSchemeMapping w:t1="dark2">`,
+  ]) {
+    const { blocks } = await indexStyles({ styles, theme, settings, body });
+    const mapping = blocks[0].segments[0].format;
+    assert.deepEqual(mapping.effective, {});
+    assert.deepEqual(mapping.warnings, [
+      'theme-not-resolved',
+      'theme-not-resolved:color:settings-part-invalid',
+    ]);
+    const script = blocks[1].segments[0].format;
+    assert.deepEqual(script.effective, {});
+    assert.deepEqual(script.warnings, [
+      'theme-not-resolved',
+      'theme-not-resolved:fonts.eastAsia:settings-part-invalid',
+    ]);
+    const direct = blocks[2].segments[0].format;
+    assert.deepEqual(direct.effective, { color: '#111111' });
+    assert.equal(direct.resolution, 'complete');
+  }
+});
+
+test('高级字符属性：spacingPt/scalePercent/caps/smallCaps/hidden 直接、toggle 继承与 compact 提示', async () => {
+  const styles = stylesDoc(`
+    <w:docDefaults><w:rPrDefault><w:rPr>
+      <w:spacing w:val="20"/><w:caps/><w:smallCaps w:val="1"/><w:w w:val="120"/>
+    </w:rPr></w:rPrDefault></w:docDefaults>
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+      <w:rPr><w:caps/><w:smallCaps/><w:vanish/><w:w w:val="150"/></w:rPr>
+    </w:style>
+  `);
+  const body =
+    para(run('继承', ''), 'Normal') +
+    para(
+      run(
+        '关闭',
+        '<w:caps w:val="0"/><w:smallCaps w:val="false"/><w:vanish w:val="0"/>' +
+          '<w:spacing w:val="-10"/><w:w w:val="600"/>',
+      ),
+      'Normal',
+    );
+  const { blocks } = await indexStyles({ styles, detail: 'full', body });
+  const fmt = (n) => blocks[n].segments[0].format;
+  assert.deepEqual(fmt(0).effective, {
+    spacingPt: 1,
+    scalePercent: 150,
+    caps: false,
+    smallCaps: false,
+    hidden: true,
+  });
+  assert.deepEqual(fmt(0).sources, {
+    spacingPt: { kind: 'documentDefaults' },
+    scalePercent: { kind: 'paragraphStyle', styleId: 'Normal' },
+    caps: { kind: 'paragraphStyle', styleId: 'Normal' },
+    smallCaps: { kind: 'paragraphStyle', styleId: 'Normal' },
+    hidden: { kind: 'paragraphStyle', styleId: 'Normal' },
+  });
+  assert.equal(fmt(0).resolution, 'complete');
+  assert.deepEqual(fmt(1).effective, {
+    spacingPt: -0.5,
+    scalePercent: 600,
+    caps: false,
+    smallCaps: false,
+    hidden: false,
+  });
+  assert.deepEqual(fmt(1).direct, {
+    spacingPt: -0.5,
+    scalePercent: 600,
+    caps: false,
+    smallCaps: false,
+    hidden: false,
+  });
+  assert.deepEqual(fmt(1).sources, {
+    spacingPt: { kind: 'direct' },
+    scalePercent: { kind: 'direct' },
+    caps: { kind: 'direct' },
+    smallCaps: { kind: 'direct' },
+    hidden: { kind: 'direct' },
+  });
+
+  const compact = compactBlocks(blocks, () => undefined);
+  assert.deepEqual(compact[0].styleHints, [
+    'caps:off',
+    'smallCaps:off',
+    'hidden',
+    'spacing:1pt',
+    'scale:150%',
+  ]);
+  assert.deepEqual(compact[1].styleHints, [
+    'caps:off',
+    'smallCaps:off',
+    'hidden:off',
+    'spacing:-0.5pt',
+    'scale:600%',
+    'explicitOff',
+  ]);
+
+  // direct 模式保留显式声明；非法数值/开关值不输出。
+  const direct = await indexStyles({
+    detail: 'direct',
+    body:
+      para(
+        run(
+          'direct',
+          '<w:spacing w:val="-10"/><w:w w:val="600"/><w:caps/><w:smallCaps w:val="0"/>' +
+            '<w:vanish w:val="true"/>',
+        ),
+      ) +
+      para(
+        run(
+          'invalid',
+          '<w:spacing w:val="23.5"/><w:w w:val="601"/><w:w w:val="0"/>' +
+            '<w:caps w:val="maybe"/><w:smallCaps w:val="0"/>',
+        ),
+      ),
+  });
+  assert.deepEqual(direct.blocks[0].segments[0].format, {
+    direct: {
+      spacingPt: -0.5,
+      scalePercent: 600,
+      caps: true,
+      smallCaps: false,
+      hidden: true,
+    },
+  });
+  assert.deepEqual(direct.blocks[1].segments[0].format, {
+    direct: { smallCaps: false },
+  });
+});
+
+test('高级字符属性：caps 与 smallCaps 互斥时保留 direct、省略 effective/来源并告警', async () => {
+  const styles = stylesDoc(`
+    <w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>
+    <w:style w:type="paragraph" w:styleId="Conflict">
+      <w:rPr><w:caps/><w:smallCaps/><w:color w:val="123456"/></w:rPr>
+    </w:style>
+    <w:style w:type="paragraph" w:styleId="SmallOnly">
+      <w:rPr><w:smallCaps/></w:rPr>
+    </w:style>
+  `);
+  const { blocks } = await indexStyles({
+    styles,
+    detail: 'full',
+    body:
+      para(run('directConflict', '<w:caps/><w:smallCaps/><w:color w:val="FF0000"/>')) +
+      para(run('inheritedConflict', ''), 'Conflict') +
+      para(run('mixedConflict', '<w:caps/>'), 'SmallOnly'),
+  });
+  const fmt = (n) => blocks[n].segments[0].format;
+
+  // 直接声明互斥：direct 原始两项保留，effective/来源均不输出两项。
+  assert.deepEqual(fmt(0).direct, {
+    caps: true,
+    smallCaps: true,
+    color: '#FF0000',
+  });
+  assert.deepEqual(fmt(0).effective, { color: '#FF0000' });
+  assert.deepEqual(fmt(0).sources, { color: { kind: 'direct' } });
+  assert.equal(fmt(0).resolution, 'partial');
+  assert.deepEqual(fmt(0).warnings, ['caps-smallcaps-conflict']);
+
+  // 继承冲突：direct 为空，同样省略 effective 两项及其来源。
+  assert.deepEqual(fmt(1).direct, {});
+  assert.deepEqual(fmt(1).effective, { color: '#123456' });
+  assert.deepEqual(fmt(1).sources, { color: { kind: 'paragraphStyle', styleId: 'Conflict' } });
+  assert.equal(fmt(1).resolution, 'partial');
+  assert.deepEqual(fmt(1).warnings, ['caps-smallcaps-conflict']);
+
+  // 直接声明与继承结果冲突：仅保留直接原始 caps，最终两项均不可确定。
+  assert.deepEqual(fmt(2).direct, { caps: true });
+  assert.deepEqual(fmt(2).effective, {});
+  assert.deepEqual(fmt(2).sources, {});
+  assert.equal(fmt(2).resolution, 'partial');
+  assert.deepEqual(fmt(2).warnings, ['caps-smallcaps-conflict']);
+
+  const compact = compactBlocks(blocks, () => undefined);
+  assert.deepEqual(compact[0].styleHints, ['color:#FF0000']);
+  assert.deepEqual(compact[1].styleHints, ['color:#123456']);
+  assert.equal(compact[2].styleHints, undefined);
 });

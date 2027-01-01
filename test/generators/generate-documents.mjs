@@ -31,6 +31,7 @@ import { buildDocx as packDocx } from '../fixtures/docx.mjs';
 import { cases } from './formula-cases.mjs';
 import { buildStyleInheritance } from './style-inheritance.mjs';
 import { buildTextStyles } from './text-styles.mjs';
+import { buildThemeStyles } from './theme-styles.mjs';
 import {
   DOCUMENTS_DIR,
   DOCUMENT_FIXTURES,
@@ -603,6 +604,15 @@ async function main(argv) {
           return { file, validateErrors: await validateFile(run, file, file) };
         },
       },
+      {
+        name: DOCUMENT_FIXTURES.themeStyles,
+        format: 'docx',
+        async build() {
+          const file = DOCUMENT_FIXTURES.themeStyles;
+          await writeFile(path.join(workDir, file), await buildThemeStyles());
+          return { file, validateErrors: await validateFile(run, file, file) };
+        },
+      },
     ];
     const needles = sensitiveNeedles([
       PROJECT_ROOT,
@@ -642,6 +652,9 @@ async function main(argv) {
         ),
         styleInheritanceGeneratorSha256: sha256(
           await readFile(new URL('./style-inheritance.mjs', import.meta.url)),
+        ),
+        themeStylesGeneratorSha256: sha256(
+          await readFile(new URL('./theme-styles.mjs', import.meta.url)),
         ),
         formulaCasesSha256: sha256(JSON.stringify(cases)),
         binary: 'OFFICECLI_BIN',

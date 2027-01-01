@@ -8,7 +8,7 @@
 
 1. 仅在有意更新基准时，从仓库根目录设置 `OFFICECLI_BIN` 指向已核验的 OfficeCLI，运行 `npm run fixtures:generate -- --force`。不加 `--force` 时拒绝覆盖。不要同时运行生成器或冒烟测试。
 2. 检查 `manifest.json` 中的生成器摘要、二进制版本与摘要、各文档大小、SHA-256 和校验结果。文档包含时间戳，即使输入相同，重新生成也不保证字节相同。
-3. 检查文档内容及元数据，复跑默认和真实集成测试，将八份文档和清单一并提交。若生成器提示恢复未完成，请先检查提示目录中的备份，勿提交暂存目录。
+3. 检查文档内容及元数据，复跑默认和真实集成测试，将九份文档和清单一并提交。若生成器提示恢复未完成，请先检查提示目录中的备份，勿提交暂存目录。
 
 ## 文字和对象样式
 
@@ -19,6 +19,10 @@
 ## 样式继承
 
 `style-inheritance.docx` 由[原生生成器](../../generators/style-inheritance.mjs)构造。INHERIT-01–08 覆盖 docDefaults、Normal→Mid→Leaf 多级段落样式与 CharBase→CharLeaf 多级字符样式、中文字体的 ascii/hAnsi/eastAsia/cs 分槽、直接格式覆盖、显式关闭、同段混合多个来源的 run，以及只应用文档默认值的段落。[离线测试](../../style-inheritance.test.mjs)核对清单、生成器摘要、effective/full 逐字段值与 compact styleHints；[真实读验收](../../integration/style-inheritance.mjs)在只读任务中核对相同期望。
+
+## 主题与高级字符样式
+
+`theme-styles.docx` 由[原生生成器](../../generators/theme-styles.mjs)构造，内含完整独立主题与 `themeFontLang`/`clrSchemeMapping`。THEME-01–15 覆盖标准地图色 `accent1`/`accent2` 的 tint/shade（含 Python `colorsys` 参考 `4472C4` tint `99`=`8FAADC`、shade `BF`=`2F5496`）、`sysClr@lastClr`、`text1`/`background1`/`hyperlink`/`followedHyperlink` 自定义映射、major/minor 四槽主题字体与 `zh-CN`→`Hans` 脚本字体、主题下划线与底纹前景/填充色，以及 `spacingPt`/`scalePercent`/`caps`/`smallCaps`/`hidden` 的样式继承、直接覆盖与显式关闭；各主题引用的 fallback 值均与主题结果不同。[离线测试](../../theme-styles.test.mjs)核对 XML、effective/full 主题来源和 compact styleHints；[真实读验收](../../integration/theme-styles.mjs)在只读任务中核对相同期望。
 
 ## 中文与有损公式专项
 
