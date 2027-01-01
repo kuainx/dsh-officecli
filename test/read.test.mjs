@@ -791,14 +791,252 @@ test('formatDetail direct：非 DOCX 明确拒绝，includeFormatting:false 仍�
   assert.equal(plain.outline.totalSlides, 0);
 });
 
+const STYLES_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles';
+
+async function buildStyledDocx() {
+  const styles =
+    `<w:styles xmlns:w="${W_NS}">` +
+    `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="BlueText"><w:basedOn w:val="Normal"/>` +
+    `<w:rPr><w:color w:val="0000FF"/></w:rPr></w:style>` +
+    `<w:style w:type="character" w:styleId="Strong"><w:rPr><w:b/></w:rPr></w:style>` +
+    `</w:styles>`;
+  const body =
+    `<w:p><w:pPr><w:pStyle w:val="BlueText"/></w:pPr>` +
+    `<w:r><w:t>继承</w:t></w:r>` +
+    `<w:hyperlink r:id="rId1"><w:r><w:rPr><w:rStyle w:val="Strong"/></w:rPr><w:t>链接</w:t></w:r></w:hyperlink>` +
+    `</w:p>` +
+    `<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="BlueText"/></w:pPr>` +
+    `<w:r><w:t>单元格</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`;
+  return await buildDocx({
+    body,
+    rels: [
+      { id: 'rId1', type: REL_TYPE.hyperlink, target: 'https://example.test/', mode: 'External' },
+      { id: 'rIdStyles', type: STYLES_TYPE, target: 'styles.xml' },
+    ],
+    parts: { 'word/styles.xml': styles },
+  });
+}
+
+test('formatDetail effective/full：read content/node/query 继承一致，false 优先，compact 拒绝详细模式', async () => {
+  const styled = await buildStyledDocx();
+  const env = await setupDocx(
+    {
+      onCommand: ({ verb, args }) => {
+        if (verb !== 'query' || args[0] !== 'styled-cell') return undefined;
+        return {
+          exitCode: 0,
+          data: {
+            matches: 1,
+            results: [
+              {
+                path: '/body/tbl[1]/tr[1]/tc[1]/p[1]',
+                type: 'paragraph',
+                text: '单元格',
+                children: [],
+              },
+            ],
+          },
+          warnings: [],
+          items: [],
+        };
+      },
+    },
+    styled,
+  );
+  try {
+    const effective = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      formatDetail: 'effective',
+    });
+    const paragraph = effective.blocks[0];
+    assert.deepEqual(paragraph.segments[0].format, {
+      effective: { color: '#0000FF' },
+      resolution: 'complete',
+    });
+    assert.deepEqual(paragraph.segments[1].segments[0].format, {
+      effective: { bold: true, color: '#0000FF' },
+      resolution: 'complete',
+    });
+    const cell = effective.blocks[1].children[0];
+    assert.deepEqual(cell.segments[0].format, {
+      effective: { color: '#0000FF' },
+      resolution: 'complete',
+    });
+
+    const full = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      formatDetail: 'full',
+    });
+    assert.deepEqual(full.blocks[0].segments[0].format, {
+      direct: {},
+      effective: { color: '#0000FF' },
+      resolution: 'complete',
+      sources: { color: { kind: 'paragraphStyle', styleId: 'BlueText' } },
+    });
+    assert.deepEqual(full.blocks[0].segments[1].segments[0].format, {
+      direct: {},
+      effective: { bold: true, color: '#0000FF' },
+      resolution: 'complete',
+      characterStyle: 'Strong',
+      sources: {
+        bold: { kind: 'characterStyle', styleId: 'Strong' },
+        color: { kind: 'paragraphStyle', styleId: 'BlueText' },
+      },
+    });
+    assert.deepEqual(full.blocks[1].children[0].segments[0].format, {
+      direct: {},
+      effective: { color: '#0000FF' },
+      resolution: 'complete',
+      sources: { color: { kind: 'paragraphStyle', styleId: 'BlueText' } },
+    });
+
+    const node = await read(env.task, {
+      task: 'read-1',
+      scope: 'node',
+      path: '/body/p[1]',
+      formatDetail: 'effective',
+    });
+    assert.deepEqual(node.blocks[0], paragraph);
+    const tableNode = await read(env.task, {
+      task: 'read-1',
+      scope: 'node',
+      path: '/body/tbl[1]',
+      formatDetail: 'full',
+    });
+    assert.deepEqual(tableNode.blocks[0], full.blocks[1]);
+    const query = await read(env.task, {
+      task: 'read-1',
+      scope: 'query',
+      selector: 'styled-cell',
+      formatDetail: 'full',
+    });
+    assert.deepEqual(query.results[0].segments, full.blocks[1].children[0].segments);
+
+    // includeFormatting:false 优先：即使显式 effective/full 也不输出 format 或旧格式字段。
+    for (const formatDetail of ['effective', 'full']) {
+      const plain = await read(env.task, {
+        task: 'read-1',
+        scope: 'content',
+        formatDetail,
+        includeFormatting: false,
+      });
+      for (const block of [plain.blocks[0], plain.blocks[1].children[0]]) {
+        for (const segment of block.segments) {
+          for (const key of ['format', 'bold', 'color', 'fill', 'highlight']) {
+            assert.equal(key in segment, false, `includeFormatting:false 不应输出 ${key}`);
+          }
+        }
+      }
+      const plainQuery = await read(env.task, {
+        task: 'read-1',
+        scope: 'query',
+        selector: 'styled-cell',
+        formatDetail,
+        includeFormatting: false,
+      });
+      assert.equal('format' in plainQuery.results[0].segments[0], false);
+    }
+
+    for (const formatDetail of ['direct', 'effective', 'full']) {
+      for (const scope of ['outline', 'equations']) {
+        await assert.rejects(
+          read(env.task, { task: 'read-1', scope, formatDetail }),
+          (e) => e.code === 'unsupported-scope' && /content/.test(e.message),
+        );
+      }
+      await assert.rejects(
+        read(env.task, {
+          task: 'read-1',
+          scope: 'content',
+          view: 'compact',
+          formatDetail,
+        }),
+        (e) =>
+          e.code === 'invalid-argument' &&
+          /compact/.test(e.message) &&
+          /formatDetail/.test(e.message) &&
+          new RegExp(formatDetail).test(e.message),
+      );
+      await assert.rejects(
+        read(env.task, {
+          task: 'read-1',
+          scope: 'content',
+          view: 'compact',
+          formatDetail,
+          includeFormatting: false,
+        }),
+        (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
+      );
+    }
+
+    // compact 默认启用继承提示；basic 显式指定仍可用，includeFormatting:false 跳过提示。
+    const compact = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      view: 'compact',
+      formatDetail: 'basic',
+    });
+    assert.deepEqual(compact.blocks[0].styleHints, [
+      'color:#0000FF',
+      'characterStyle:Strong',
+      'bold',
+    ]);
+    const plainCompact = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      view: 'compact',
+      includeFormatting: false,
+    });
+    for (const block of plainCompact.blocks) {
+      assert.equal('styleHints' in (block.type === 'table' ? block.children[0] : block), false);
+    }
+
+    const { task: deck } = makeNativeTask('pptx', {
+      'view:outline': () => ({
+        exitCode: 0,
+        data: { fileName: 'deck.pptx', totalSlides: 0, slides: [] },
+        warnings: [],
+        items: [],
+      }),
+    });
+    for (const formatDetail of ['effective', 'full']) {
+      await assert.rejects(
+        read(deck, { task: 'pptx-1', scope: 'outline', formatDetail }),
+        (e) =>
+          e.code === 'unsupported-format' &&
+          /DOCX/.test(e.message) &&
+          new RegExp(formatDetail).test(e.message),
+      );
+      const plain = await read(deck, {
+        task: 'pptx-1',
+        scope: 'outline',
+        formatDetail,
+        includeFormatting: false,
+      });
+      assert.equal(plain.format, 'pptx');
+      assert.equal(plain.outline.totalSlides, 0);
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('read 请求 schema/解析支持 formatDetail 并拒绝非法值', () => {
   const properties = REQUEST_SCHEMAS.read.properties;
-  assert.deepEqual(properties.formatDetail.enum, ['basic', 'direct']);
+  assert.deepEqual(properties.formatDetail.enum, ['basic', 'direct', 'effective', 'full']);
   assert.equal(parseRequest('read', { task: 't', formatDetail: 'direct' }).formatDetail, 'direct');
+  assert.equal(
+    parseRequest('read', { task: 't', formatDetail: 'effective' }).formatDetail,
+    'effective',
+  );
+  assert.equal(parseRequest('read', { task: 't', formatDetail: 'full' }).formatDetail, 'full');
   assert.equal(parseRequest('read', { task: 't', formatDetail: 'basic' }).formatDetail, 'basic');
   assert.equal(parseRequest('read', { task: 't' }).formatDetail, undefined);
   assert.throws(
-    () => parseRequest('read', { task: 't', formatDetail: 'full' }),
+    () => parseRequest('read', { task: 't', formatDetail: 'inherited' }),
     (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
   );
   assert.throws(

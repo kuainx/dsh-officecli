@@ -169,12 +169,12 @@ test('compact：28 组直接样式投影为去重 styleHints，公式仅占位�
       'shading:#FFFF00',
       'color:#0000FF',
     ]);
-    assert.equal(hints(23), undefined, '段落样式继承不推断');
-    assert.deepEqual(hints(24), ['characterStyle:StrongText']);
+    assert.deepEqual(hints(23), ['color:#0000FF'], '段落样式 BlueText 继承为有效颜色');
+    assert.deepEqual(hints(24), ['characterStyle:StrongText', 'bold'], '字符样式继承加粗');
     assert.deepEqual(hints(25), ['color:#FF0000']);
     assert.deepEqual(hints(26), ['bold:off', 'characterStyle:StrongText', 'explicitOff']);
     assert.deepEqual(hints(27), ['italic:off', 'characterStyle:ItalicText', 'explicitOff']);
-    assert.deepEqual(hints(28), ['color:#FF0000']);
+    assert.deepEqual(hints(28), ['color:#0000FF', 'color:#FF0000'], '继承蓝与直接红分别提示');
 
     const mixed = res.blocks[21];
     assert.equal(mixed.path, '/body/p[22]');
@@ -626,6 +626,146 @@ test('compact：styleHints 词表、explicitOff 与 mixedFont/mixedSize 仅提�
   }
 });
 
+test('compact：默认启用继承提示，继承关闭不误报开启，显式关闭保留 explicitOff', async () => {
+  const STYLES_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles';
+  const styles =
+    `<w:styles xmlns:w="${W_NS}">` +
+    `<w:docDefaults><w:rPrDefault><w:rPr><w:highlight w:val="green"/><w:strike/>` +
+    `</w:rPr></w:rPrDefault></w:docDefaults>` +
+    `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Under"><w:basedOn w:val="Normal"/>` +
+    `<w:rPr><w:u w:val="single"/></w:rPr></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="NoUnder"><w:basedOn w:val="Under"/>` +
+    `<w:rPr><w:u w:val="none"/></w:rPr></w:style>` +
+    `<w:style w:type="character" w:styleId="Bold"><w:rPr><w:b/></w:rPr></w:style>` +
+    `</w:styles>`;
+  const run = (text, props = '', rStyle) =>
+    `<w:r><w:rPr>${rStyle ? `<w:rStyle w:val="${rStyle}"/>` : ''}${props}</w:rPr><w:t>${text}</w:t></w:r>`;
+  const para = (inner, pStyle) =>
+    `<w:p>${pStyle ? `<w:pPr><w:pStyle w:val="${pStyle}"/></w:pPr>` : ''}${inner}</w:p>`;
+  const body =
+    para(run('甲', '', 'Bold'), 'NoUnder') +
+    para(run('乙'), 'NoUnder') +
+    para(run('丙', '<w:b w:val="0"/>'), 'Under') +
+    para(run('丁', '<w:b w:val="0"/><w:u w:val="none"/>'), 'Under') +
+    para(run('戊', '<w:b w:val="0"/>', 'Bold')) +
+    para(run('己'));
+  const bytes = await buildDocx({
+    body,
+    rels: [{ id: 'rIdStyles', type: STYLES_TYPE, target: 'styles.xml' }],
+    parts: { 'word/styles.xml': styles },
+  });
+  const env = await setupDocx({ bytes });
+  try {
+    const res = await read(env.task, {
+      task: 'compact-1',
+      scope: 'content',
+      view: 'compact',
+      limit: 100,
+    });
+    assertCompactShape(res.blocks);
+    const hints = (n) => res.blocks[n - 1].styleHints;
+    assert.deepEqual(hints(1), [
+      'characterStyle:Bold',
+      'bold',
+      'underline:off',
+      'strike',
+      'highlight:green',
+    ]);
+    assert.equal(hints(1).includes('underline:single'), false, '继承的 none 不得报为开启');
+    assert.equal(hints(1).includes('explicitOff'), false, '继承关闭不是直接显式关闭');
+    assert.deepEqual(hints(2), ['underline:off', 'strike', 'highlight:green']);
+    assert.equal(hints(2).includes('bold'), false, '未声明粗体不猜测');
+    assert.deepEqual(hints(3), [
+      'bold:off',
+      'explicitOff',
+      'underline:single',
+      'strike',
+      'highlight:green',
+    ]);
+    assert.deepEqual(hints(4), [
+      'bold:off',
+      'underline:off',
+      'explicitOff',
+      'strike',
+      'highlight:green',
+    ]);
+    assert.equal(hints(4).includes('bold'), false, '直接关闭不得被继承提示误报为开启');
+    assert.equal(hints(4).includes('underline:single'), false);
+    assert.deepEqual(hints(5), [
+      'bold:off',
+      'characterStyle:Bold',
+      'explicitOff',
+      'strike',
+      'highlight:green',
+    ]);
+    assert.equal(hints(5).includes('bold'), false, '字符样式 toggle 后直接关闭不报开启');
+    assert.deepEqual(hints(6), ['strike', 'highlight:green']);
+
+    const plain = await read(env.task, {
+      task: 'compact-1',
+      scope: 'content',
+      view: 'compact',
+      includeFormatting: false,
+    });
+    for (const block of plain.blocks) {
+      assert.equal('styleHints' in block, false, 'includeFormatting:false 跳过继承提示');
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('compact：主题色直接 fallback 不泄露，只展示 effective 可确定值', async () => {
+  const STYLES_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles';
+  const styles =
+    `<w:styles xmlns:w="${W_NS}">` +
+    `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"/>` +
+    `<w:style w:type="character" w:styleId="Strong"><w:rPr><w:b/>` +
+    `<w:color w:val="FF0000" w:themeColor="accent1"/></w:rPr></w:style>` +
+    `</w:styles>`;
+  const run = (text, props = '') => `<w:r><w:rPr>${props}</w:rPr><w:t>${text}</w:t></w:r>`;
+  const body =
+    `<w:p>${run('甲', '<w:color w:val="FF0000" w:themeColor="accent1"/><w:rFonts w:ascii="Arial" w:asciiTheme="minorHAnsi"/><w:u w:val="single" w:color="FF0000" w:themeColor="accent1"/><w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent2"/>')}${run('乙', '<w:color w:val="00FF00" w:themeColor="accent1"/><w:rFonts w:ascii="Times New Roman" w:asciiTheme="minorHAnsi"/><w:u w:val="single" w:color="00FF00" w:themeColor="accent1"/><w:shd w:val="clear" w:fill="00FFFF" w:themeFill="accent2"/>')}</w:p>` +
+    `<w:p>${run('丙', '<w:b w:val="0"/><w:u w:val="none" w:color="FF0000" w:themeColor="accent1"/><w:color w:val="auto" w:themeColor="none"/>')}</w:p>` +
+    `<w:p>${run('丁', '<w:rStyle w:val="Strong"/>')}</w:p>`;
+  const bytes = await buildDocx({
+    body,
+    rels: [{ id: 'rIdStyles', type: STYLES_TYPE, target: 'styles.xml' }],
+    parts: { 'word/styles.xml': styles },
+  });
+  const env = await setupDocx({ bytes });
+  try {
+    const res = await read(env.task, {
+      task: 'compact-1',
+      scope: 'content',
+      view: 'compact',
+      limit: 100,
+    });
+    assertCompactShape(res.blocks);
+    const hints = (n) => res.blocks[n - 1].styleHints;
+    // 主题颜色/字体/底纹填充未知：不输出直接 fallback，也不报 mixedFont 或混合色。
+    assert.deepEqual(hints(1), ['underline:single', 'shading:clear']);
+    assert.equal(
+      hints(1).some(
+        (hint) =>
+          hint.startsWith('color:') ||
+          hint.startsWith('underlineColor:') ||
+          hint === 'mixedFont' ||
+          hint.includes('FFFF00') ||
+          hint.includes('00FFFF'),
+      ),
+      false,
+    );
+    // 显式关闭仍提示 explicitOff；auto 颜色不提示。
+    assert.deepEqual(hints(2), ['bold:off', 'underline:off', 'explicitOff']);
+    // 字符样式始终保留，主题色不泄露。
+    assert.deepEqual(hints(3), ['characterStyle:Strong', 'bold']);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test('compact：公式状态边界不冒充无损，preview 截断且永不输出完整 OMML', () => {
   const unknown = compactEquationHint('/body/p[1]/oMath[1]', undefined);
   assert.equal(unknown.lossless, false);
@@ -685,7 +825,7 @@ test('compact：公式状态边界不冒充无损，preview 截断且永不输�
   });
 });
 
-test('compact 冲突：仅 DOCX content/node，拒绝 direct/includeOmml，schema 支持 view', async () => {
+test('compact 冲突：仅 DOCX content/node，拒绝 direct/effective/full/includeOmml，schema 支持 view', async () => {
   const properties = REQUEST_SCHEMAS.read.properties;
   assert.deepEqual(properties.view.enum, ['structured', 'compact']);
   assert.equal(parseRequest('read', { task: 't' }).view, undefined);
@@ -709,29 +849,32 @@ test('compact 冲突：仅 DOCX content/node，拒绝 direct/includeOmml，schem
           e.code === 'unsupported-scope' && /compact/.test(e.message) && /content/.test(e.message),
       );
     }
-    await assert.rejects(
-      read(env.task, {
-        task: 'compact-1',
-        scope: 'content',
-        view: 'compact',
-        formatDetail: 'direct',
-      }),
-      (e) =>
-        e.code === 'invalid-argument' &&
-        /compact/.test(e.message) &&
-        /formatDetail/.test(e.message),
-    );
-    await assert.rejects(
-      read(env.task, {
-        task: 'compact-1',
-        scope: 'content',
-        view: 'compact',
-        formatDetail: 'direct',
-        includeFormatting: false,
-      }),
-      (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
-      '冲突不因 includeFormatting:false 被绕过',
-    );
+    for (const mode of ['direct', 'effective', 'full']) {
+      await assert.rejects(
+        read(env.task, {
+          task: 'compact-1',
+          scope: 'content',
+          view: 'compact',
+          formatDetail: mode,
+        }),
+        (e) =>
+          e.code === 'invalid-argument' &&
+          /compact/.test(e.message) &&
+          /formatDetail/.test(e.message) &&
+          new RegExp(mode).test(e.message),
+      );
+      await assert.rejects(
+        read(env.task, {
+          task: 'compact-1',
+          scope: 'content',
+          view: 'compact',
+          formatDetail: mode,
+          includeFormatting: false,
+        }),
+        (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
+        `冲突不因 includeFormatting:false 被绕过（${mode}）`,
+      );
+    }
     await assert.rejects(
       read(env.task, {
         task: 'compact-1',

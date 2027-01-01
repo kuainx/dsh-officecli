@@ -145,6 +145,90 @@ async function checkRead(call, task, equation, edited) {
   assert.equal(direct(27).characterStyle, 'ItalicText');
   assert.equal(direct(27).direct.italic, false);
 
+  // 继承样式：effective 输出逐 run 有效值；full 额外给出直接格式、字符样式与逐字段来源。
+  const inherited = (
+    await call('officecli_read', {
+      task,
+      scope: 'content',
+      includeFormatting: true,
+      formatDetail: 'effective',
+      limit: 100,
+    })
+  ).data.blocks;
+  const effective = (p, r = 1) => inherited[p - 1].segments[r - 1].format;
+  assert.deepEqual(effective(23), { effective: { color: '#0000FF' }, resolution: 'complete' });
+  assert.deepEqual(effective(24), { effective: { bold: true }, resolution: 'complete' });
+  assert.deepEqual(effective(26), { effective: { bold: false }, resolution: 'complete' });
+  assert.deepEqual(effective(27), { effective: { italic: false }, resolution: 'complete' });
+  assert.deepEqual(effective(28, 1), {
+    effective: { color: '#0000FF' },
+    resolution: 'complete',
+  });
+  assert.deepEqual(effective(28, 2), {
+    effective: { color: '#FF0000' },
+    resolution: 'complete',
+  });
+  for (const fields of [effective(23), effective(24), effective(26), effective(27)]) {
+    assert.equal('direct' in fields, false);
+    assert.equal('sources' in fields, false);
+    assert.equal('warnings' in fields, false);
+  }
+
+  const full = (
+    await call('officecli_read', {
+      task,
+      scope: 'content',
+      includeFormatting: true,
+      formatDetail: 'full',
+      limit: 100,
+    })
+  ).data.blocks;
+  const fullFormat = (p, r = 1) => full[p - 1].segments[r - 1].format;
+  assert.deepEqual(fullFormat(23), {
+    direct: {},
+    effective: { color: '#0000FF' },
+    resolution: 'complete',
+    sources: { color: { kind: 'paragraphStyle', styleId: 'BlueText' } },
+  });
+  assert.deepEqual(fullFormat(24), {
+    direct: {},
+    effective: { bold: true },
+    resolution: 'complete',
+    characterStyle: 'StrongText',
+    sources: { bold: { kind: 'characterStyle', styleId: 'StrongText' } },
+  });
+  assert.deepEqual(fullFormat(26), {
+    direct: { bold: false },
+    effective: { bold: false },
+    resolution: 'complete',
+    characterStyle: 'StrongText',
+    sources: { bold: { kind: 'direct' } },
+  });
+  assert.deepEqual(fullFormat(28, 1), {
+    direct: {},
+    effective: { color: '#0000FF' },
+    resolution: 'complete',
+    sources: { color: { kind: 'paragraphStyle', styleId: 'BlueText' } },
+  });
+  assert.deepEqual(fullFormat(28, 2), {
+    direct: { color: '#FF0000' },
+    effective: { color: '#FF0000' },
+    resolution: 'complete',
+    sources: { color: { kind: 'direct' } },
+  });
+
+  // includeFormatting:false 绝对优先：显式 full 也不输出 format。
+  const unformatted = (
+    await call('officecli_read', {
+      task,
+      scope: 'content',
+      includeFormatting: false,
+      formatDetail: 'full',
+      limit: 1,
+    })
+  ).data.blocks;
+  for (const segment of unformatted[0].segments) assert.equal('format' in segment, false);
+
   // compact 代表断言：先广读定位，占位符不是原文；写回提示为 false 且不输出 OMML。
   const compact = (
     await call('officecli_read', {
@@ -172,6 +256,16 @@ async function checkRead(call, task, equation, edited) {
   assert.equal(compact.blocks[25].styleHints.includes('explicitOff'), true);
   assert.equal(compact.blocks[26].styleHints.includes('italic:off'), true, 'STYLE-27 显式关闭斜体');
   assert.equal(compact.blocks[26].styleHints.includes('explicitOff'), true);
+  assert.deepEqual(
+    compact.blocks[22].styleHints,
+    ['color:#0000FF'],
+    'STYLE-23 默认 compact 提示继承的段落样式蓝字',
+  );
+  assert.deepEqual(compact.blocks[23].styleHints, ['characterStyle:StrongText', 'bold']);
+  assert.equal(compact.blocks[25].styleHints.includes('bold'), false, 'STYLE-26 不得误报开启粗体');
+  assert.equal(compact.blocks[25].styleHints.includes('bold:off'), true);
+  assert.equal(compact.blocks[25].styleHints.includes('characterStyle:StrongText'), true);
+  assert.deepEqual(compact.blocks[27].styleHints, ['color:#0000FF', 'color:#FF0000']);
   assert.equal(
     compact.blocks[21].text.includes('[eq:/body/p[22]/oMath[1]]'),
     true,

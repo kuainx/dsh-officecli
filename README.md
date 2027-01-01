@@ -54,7 +54,7 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 ```
 
 - `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
-- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail:"direct"` 可额外返回文字内容的显式直接格式（见下文）；`view:"compact"` 提供 DOCX `content`/`node` 的紧凑概览，推荐先广读定位再用 `structured` + `direct` 局部精读（见下文）；
+- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail` 可选 `basic`/`direct`/`effective`/`full` 控制文字格式（见下文）；`view:"compact"` 提供 DOCX `content`/`node` 的紧凑概览，默认附带继承后的 `styleHints`，推荐先广读定位再用 `structured` + `effective`/`full`（或 `direct`）局部精读（见下文）；
 - `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
 - `officecli_checkpoint`：`create` 校验独占副本且不覆盖历史检查点。`restore` 前即使当前草稿损坏也先保护原始字节；这类副本标记为 `validated: false`，它和缺少标记的旧版检查点在恢复前都要通过结构校验；
 - `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
@@ -62,9 +62,9 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 - `officecli_list`、`officecli_exec`（受控 CLI 兜底）同样可用；
 - `officecli_replace` 是**额外的授权出口**，不在默认工作流内：需要 `confirm: true` 且宿主批准（独立 MCP 还需显式 `--allow-replace`），仅 Windows 回收站事务可用，非 Windows 或不支持回收站时返回 `recycle-unavailable`，绝不以永久删除兜底。
 
-### DOCX 文字直接格式（`formatDetail`）
+### DOCX 文字格式（`formatDetail`）
 
-`officecli_read` 的 `formatDetail` 可选 `basic`（默认）或 `direct`。默认 `basic` 与旧输出完全一致；`includeFormatting: false` 绝对优先，即使同时传入 `formatDetail: "direct"`，插件附加在普通文字 segment 上的格式字段（旧 `basic` 字段与 `format`）都不输出。`includeFormatting: false` 只控制这些普通文字 segment 字段，不清除原生 `query` 命中字段或段落属性（如 `style`/`align`/`headingLevel` 等）。`direct` 仅支持 DOCX 的 `content`/`node`/`query` 文字读取：其他格式显式请求 `direct` 返回 `unsupported-format`，DOCX 的 `outline`/`equations` 显式请求返回 `unsupported-scope`。
+`officecli_read` 的 `formatDetail` 可选 `basic`（默认）、`direct`、`effective` 或 `full`。默认 `basic` 与旧输出完全一致；`includeFormatting: false` 绝对优先，即使同时传入任意显式模式，插件附加在普通文字 segment 上的格式字段（旧 `basic` 字段与 `format`）都不输出。`includeFormatting: false` 只控制这些普通文字 segment 字段，不清除原生 `query` 命中字段或段落属性（如 `style`/`align`/`headingLevel` 等）。`direct`/`effective`/`full` 仅支持 DOCX 的 `content`/`node`/`query` 文字读取：其他格式显式请求返回 `unsupported-format`，DOCX 的 `outline`/`equations` 显式请求返回 `unsupported-scope`。
 
 `direct` 在原有顶层 `bold`/`italic`/`color`/`fill`/`highlight` 字段之外，为每个文字 segment 附加 `format`：
 
@@ -76,18 +76,26 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
   - `underline`：`{ style, color }`；`style` 仅取显式 `w:u/@w:val`（不补默认 `single`），`color` 归一为 `#RRGGBB` 或 `auto`；没有任何有效属性时省略 `underline`，仅有显式颜色时输出 `{ color }`；
   - `fonts`：`{ ascii, hAnsi, eastAsia, cs }`；`fontSizePt`/`fontSizeCsPt` 由 `w:sz`/`w:szCs` 半磅换算，仅接受正十进制安全整数（`0x20`、`23.5`、`0` 等忽略）；`verticalAlign` 为 `w:vertAlign` 原值（如 `subscript`/`superscript`/`baseline`）。
 
-直接格式只描述 run 上的直接声明，不计算段落样式、字符样式或文档默认值的继承结果；需要继承后的最终样式时请另行解析样式部件。
+`effective` 在保留旧 `basic` 字段的同时，为每个文字 segment 附加 `format: { effective, resolution, warnings? }`，按 DOCX 基础样式继承计算该 run 的有效格式：
 
-`query` 的段落增强依赖可唯一定位的段落路径；`w:sdt` 内外可能出现同名段落，因此 `direct` 的 `query` 仅可靠支持可唯一定位的段落，此时建议改用 `content` 按文档顺序读取。
+- 继承顺序：`docDefaults` → 段落样式（继承只认 `w:pStyle` 的 `w` 命名空间 `w:val`，否则默认段落样式）的 `basedOn` 链（基→派生）→ 字符样式（`w:rStyle` 指定，否则默认字符样式）的 `basedOn` 链（基→派生）→ run 直接格式；只继承显式声明的属性，不猜测 Word 隐式默认值。段落顶层 `style`/`headingLevel` 保持旧兼容（仍读取扩展命名空间属性），但不影响继承选择。`w:style` 省略 `w:type` 时按段落样式处理；同类型存在多个 `w:default="1"` 样式时后出现者生效；
+- 开关属性（`bold`/`italic`/`strike`/`boldCs`/`italicCs`）在样式链中为 toggle：显式 true 反转当前值，显式 false 不切换；`docDefaults` 与直接格式为明确赋值；无基线时样式的 true 从 false 反转。`doubleStrike`（`w:dstrike`）不是 toggle，所有来源的 true/false 都直接赋值；
+- 字体按 `ascii`/`hAnsi`/`eastAsia`/`cs` 分槽继承；显式 `auto`/`none`/`nil` 作为有效值保留并覆盖低优先级声明；`underline` 的 `none` 清除低优先级颜色，`shading` 的 `nil` 清除低优先级填充/前景色，其余子字段逐项合并。`w:themeColor="none"`/`w:themeFill="none"` 不是真实主题引用，不触发主题省略，对应 `w:val="auto"` 与同层 `w:color`/`w:fill` fallback 原样保留；
+- 下划线主题色（`w:u/@w:themeColor` 等真实主题引用且样式非 `none`）无法解析：擦除继承及同层 fallback 的下划线颜色与来源、省略该颜色并标 `theme-not-resolved`/`partial`；更高优先级的直接格式给出明确下划线颜色后可恢复完整；
+- `resolution` 为 `complete` 或 `partial`，有 `warnings` 时为 `partial`。样式部件缺失（`styles-part-missing`）、异常或根元素错误（`styles-part-invalid`）、被命中样式链中的重复 `styleId`（`style-duplicate:<id>`，保留首个定义；未命中的重复样式不产生警告）、缺失引用（`style-not-found:<id>`）、类型不匹配（`style-invalid:<id>`）、`basedOn` 循环（`style-cycle:<id>`）、超过 32 层（`style-chain-too-deep:<id>`）均有界降级，不抛出读取错误；主题字体/主题颜色/主题底纹不解析具体值并省略受影响字段（`theme-not-resolved`），带 `w:tblStyle` 的表格条件格式不计算（`table-conditional-not-resolved`）并标 `partial`；更高优先级来源明确覆盖对应字段后可恢复 `complete`；
+- `full` 在 `effective` 基础上额外输出 `direct`（同 `direct` 模式的显式直接属性）、`characterStyle`（有 `w:rStyle` 时）与 `sources`：按字段（开关、颜色、高亮、字号、下划线/底纹子字段与 `fonts` 各槽位）标注最终值来源 `{ kind:"documentDefaults" | "paragraphStyle" | "characterStyle" | "direct", styleId? }`；
+- 正文、超链接、表格、页眉页脚、脚注尾注共用同一解析；样式部件仅按主文档关系中精确匹配 `http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles` 定位，复用已读取 ZIP 与安全关系解析，不二次解压、不写死路径，也不被相似后缀关系误加载。
+
+`query` 的段落增强依赖可唯一定位的段落路径；`w:sdt` 内外可能出现同名段落，因此 `direct`/`effective`/`full` 的 `query` 仅可靠支持可唯一定位的段落，此时建议改用 `content` 按文档顺序读取。
 
 ### 紧凑读取（`view`）
 
-`officecli_read` 的 `view` 可选 `structured`（默认，与旧输出完全一致，不新增 `view` 字段）或 `compact`。推荐流程是**先广读、再局部精读**：先用 `view:"compact"` 以更小输出浏览全篇并定位段落/表格/公式路径，再对目标路径使用默认 `view:"structured"`（需要显式格式时加 `formatDetail:"direct"`）读取原文、完整 `segments`、`annotatedPreview` 与无损公式 LaTeX。`compact` 中的占位符与短预览只用于定位与识别，**不得当作原文或写回载荷**。
+`officecli_read` 的 `view` 可选 `structured`（默认，与旧输出完全一致，不新增 `view` 字段）或 `compact`。推荐流程是**先广读、再局部精读**：先用 `view:"compact"` 以更小输出浏览全篇并定位段落/表格/公式路径，再对目标路径使用默认 `view:"structured"`（需要格式时加 `formatDetail:"direct"`/`"effective"`/`"full"`）读取原文、完整 `segments`、`annotatedPreview` 与无损公式 LaTeX。`compact` 中的占位符与短预览只用于定位与识别，**不得当作原文或写回载荷**。
 
-- `compact` 仅支持 **DOCX 的 `content`/`node`**。其他格式返回 `unsupported-format`，DOCX 的 `outline`/`equations`/`query` 返回 `unsupported-scope`；与 `formatDetail:"direct"` 或 `includeOmml:true` 同时使用返回 `invalid-argument`（`compact` 需要样式提示时内部读取直接格式，`includeFormatting:false` 时改用 basic 并跳过直接格式解析；绝不输出完整 OMML）。`includeFormatting:false` 只关闭 `styleHints`，不影响 `text` 与 `objectHints`。
+- `compact` 仅支持 **DOCX 的 `content`/`node`**。其他格式返回 `unsupported-format`，DOCX 的 `outline`/`equations`/`query` 返回 `unsupported-scope`；与任一显式 `formatDetail`（`direct`/`effective`/`full`）或 `includeOmml:true` 同时使用返回 `invalid-argument`（`includeFormatting:false` 也不绕过冲突）。`compact` 默认启用继承提示：`includeFormatting:false` 时内部改用 `basic` 并跳过 `styleHints`；否则内部按 `full` 解析继承与直接格式并只投影为 `styleHints`，绝不输出完整 OMML 或完整格式载荷。
 - 返回仍保留分页/定位元数据：`content` 含 `scope/format/view/start/limit/totalBlocks/hasMore/blocks`，`node` 含 `scope/format/view/path/blocks`。段落块只输出 `{ path, text, ambiguousPath?, styleHints?, objectHints? }`，不再包含 `segments`、`annotatedPreview` 或 XML；表格块保留 `{ type:"table", path, rows, cols, ambiguousPath?, children }`，单元格内段落/嵌套表格继续带完整逻辑路径（如 `/body/tbl[1]/tr[1]/tc[1]/p[1]`）。全索引统计逻辑路径（正文与 parts 的同一块对象不重复计、公式按公式节点只计一次）；`w:sdt` 内外等重名路径的块按文档顺序保留并标 `ambiguousPath:true`。`content` 保序返回所有块；`node` 命中多个同名块或重复公式路径时分别返回 `ambiguous-path` / `ambiguous-equation`，拒绝静默取首个。
 - `text` 按原顺序合并文字与对象占位符：公式 `[eq:<path>]`、图片 `[image:<path>]`、批注范围 `[comment:start:<id>]` / `[comment:end:<id>]`；超链接显示文本只合并进 `text`（不在 hint 中重复），`objectHints` 标出超链接路径。占位符不是文档原文，编辑/写回前必须用 `structured` 读取对应路径。
-- `styleHints` 是从 `format.direct` 显式直接声明投影并去重的提示：`bold`/`italic`/`boldCs`/`italicCs`（含各自 `:off`）、`underline:<style>`、仅有下划线颜色时的 `underlineColor:<color>`（不宣称下划线已开启）、`strike`/`doubleStrike`、`highlight:<val>`、`shading:<fill|pattern>`、`superscript`、`subscript`、`color:#RRGGBB`（显式非 `auto` 且非黑色）、`characterStyle:<id>`；显式关闭给出 `bold:off`/`italic:off`/`boldCs:off`/`italicCs:off`/`underline:off`/`strike:off`/`doubleStrike:off`/`highlight:off`/`shading:off`（`highlight:none`、`shading` 的 `val="nil"` 视为关闭），并追加一个 `explicitOff` 标记。仅当同一字体槽位或同一字号槽位在不同 run 间出现两个及以上**显式**值时，才追加 `mixedFont`/`mixedSize`；字体字号统一、只有单侧声明或只是不同槽位（如 `ascii` 与 `eastAsia`）都不提示。不做继承推断，未声明的属性不提示；显式黑色文字不逐段提示。
+- `styleHints` 按 run 顺序累积并去重：先投影 `format.direct` 中与 `format.effective` 取值一致的显式声明（仅 `effective` 可确定的值；直接声明的显式关闭追加 `explicitOff`），再附加 `characterStyle:<id>`，最后投影 `format.effective` 的继承结果。因此主题色/主题字体/主题底纹等未能解析的直接 fallback 不会以直接格式名义泄露到提示中。词汇：`bold`/`italic`/`boldCs`/`italicCs`（含各自 `:off`）、`underline:<style>`、仅有下划线颜色时的 `underlineColor:<color>`（不宣称下划线已开启）、`strike`/`doubleStrike`、`highlight:<val>`、`shading:<fill|pattern>`、`superscript`、`subscript`、`color:#RRGGBB`（非 `auto` 且非黑色）、`characterStyle:<id>`；显式或继承的关闭给出 `bold:off`/`italic:off`/`boldCs:off`/`italicCs:off`/`underline:off`/`strike:off`/`doubleStrike:off`/`highlight:off`/`shading:off`（`highlight:none`、`shading` 的 `val="nil"` 视为关闭）。`explicitOff` 仅标记直接声明中的显式关闭，继承得到的关闭不会追加该标记，也不会被误报为开启。仅当同一字体槽位或同一字号槽位出现两个及以上不同值（直接或继承）时，才追加 `mixedFont`/`mixedSize`；字体字号统一、只有单侧声明或只是不同槽位（如 `ascii` 与 `eastAsia`）都不提示。未声明的属性不提示；黑色文字不逐段提示。
 - `objectHints` 去重后按首次出现顺序输出（`includeFormatting:false` 时仍保留）：
   - 公式：`{ type:"equation", path, mode, lossless, writeBack:false, ... }`。无损时 `lossless:true` 并给 `preview`（取 `latex`）；有损/缺少往返结果时 `lossless:false`、`approximate:true`，`preview` 取 `latexPreview`；缺少公式状态时 `lossless:false`、`unknown:true`，不冒充无损。重复逻辑路径的公式一律 `lossless:false`、`unknown:true`，不给可能串用的 `preview`；路径重复的块标 `ambiguousPath:true`。compact 不透传 `lossyReasons`/`previewNote` 等诊断。`preview` 按 Unicode code point 最多 80 个，超过时截为 79 个 code point 加 `…` 并标 `previewTruncated:true`，不会切坏数学字母。**compact 的 `preview` 一律 `writeBack:false`**：有损预览明确不可写回，无损也仅作识别，写公式请用 `structured` 读取完整 `latex`/`omml` 并走既有安全门。compact 响应不含完整 OMML。
   - 超链接：`{ type:"hyperlink", path, relId? }`（显示文本只在 `text`）；图片：`{ type:"image", path, alt?, widthCm?, heightCm? }`；批注：`{ type:"comment", action:"start"|"end"|"reference", id, path }`。

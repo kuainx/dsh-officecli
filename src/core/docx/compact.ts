@@ -3,13 +3,15 @@
  *
  * - 仅把索引与格式结果投影为 `path`/`text`/去重 `styleHints`/`objectHints`，
  *   不重复 `segments`、`annotatedPreview` 或 XML。
- * - 样式提示复用 `format.direct` 的显式直接声明，不做继承推断；`includeFormatting:false`
- *   只关闭 `styleHints`，对象提示保持不变。
+ * - 样式提示只投影 `format.effective` 可确定的值：直接声明须与 effective 一致（避免
+ *   主题 fallback 泄漏），继承结果（inherit 默认开启）叠加投影；字符样式始终保留。
+ *   显式关闭给出 `:off`，不误报为开启；`includeFormatting:false` 只关闭 `styleHints`，
+ *   对象提示保持不变。
  * - 公式只给紧凑占位符、路径、截断 preview、lossless 状态与写回禁示；从不输出 OMML。
  * - 全索引出现重复逻辑路径时，块标 `ambiguousPath:true`，重复公式路径只给 unknown 且不给 preview。
  * - 表格保留 table/rows/cols 结构，单元格仍通过完整逻辑路径定位。
  */
-import type { SegmentFormat } from './format.js';
+import type { DirectFormat, DirectShading, SegmentFormat } from './format.js';
 import type { Block, Segment } from './index.js';
 
 export const COMPACT_FORMULA_PREVIEW_MAX = 80;
@@ -126,9 +128,7 @@ function addStyleHint(acc: StyleAccumulator, hint: string): void {
   acc.hints.push(hint);
 }
 
-function compactShadingMark(
-  format: NonNullable<SegmentFormat['direct']['shading']>,
-): string | undefined {
+function compactShadingMark(format: DirectShading): string | undefined {
   const fill = format.fill;
   if (fill !== undefined && fill !== 'auto') return fill;
   if (format.pattern !== undefined) return format.pattern;
@@ -137,91 +137,154 @@ function compactShadingMark(
   return undefined;
 }
 
-function collectStyleHints(acc: StyleAccumulator, format: SegmentFormat): void {
-  const direct = format.direct;
+function collectFormatting(acc: StyleAccumulator, fields: DirectFormat): boolean {
   let explicitOff = false;
 
-  if (direct.bold === true) addStyleHint(acc, 'bold');
-  else if (direct.bold === false) {
+  if (fields.bold === true) addStyleHint(acc, 'bold');
+  else if (fields.bold === false) {
     addStyleHint(acc, 'bold:off');
     explicitOff = true;
   }
-  if (direct.boldCs === true) addStyleHint(acc, 'boldCs');
-  else if (direct.boldCs === false) {
+  if (fields.boldCs === true) addStyleHint(acc, 'boldCs');
+  else if (fields.boldCs === false) {
     addStyleHint(acc, 'boldCs:off');
     explicitOff = true;
   }
-  if (direct.italic === true) addStyleHint(acc, 'italic');
-  else if (direct.italic === false) {
+  if (fields.italic === true) addStyleHint(acc, 'italic');
+  else if (fields.italic === false) {
     addStyleHint(acc, 'italic:off');
     explicitOff = true;
   }
-  if (direct.italicCs === true) addStyleHint(acc, 'italicCs');
-  else if (direct.italicCs === false) {
+  if (fields.italicCs === true) addStyleHint(acc, 'italicCs');
+  else if (fields.italicCs === false) {
     addStyleHint(acc, 'italicCs:off');
     explicitOff = true;
   }
-  if (direct.underline !== undefined) {
-    const style = direct.underline.style;
+  if (fields.underline !== undefined) {
+    const style = fields.underline.style;
     if (style === 'none') {
       addStyleHint(acc, 'underline:off');
       explicitOff = true;
     } else if (style !== undefined && style !== '') {
       addStyleHint(acc, `underline:${style}`);
-    } else if (direct.underline.color !== undefined && direct.underline.color !== 'auto') {
+    } else if (fields.underline.color !== undefined && fields.underline.color !== 'auto') {
       // 只有颜色不是开启声明；作为颜色提示保留，不宣称下划线已启用。
-      addStyleHint(acc, `underlineColor:${direct.underline.color}`);
+      addStyleHint(acc, `underlineColor:${fields.underline.color}`);
     }
   }
-  if (direct.strike === true) addStyleHint(acc, 'strike');
-  else if (direct.strike === false) {
+  if (fields.strike === true) addStyleHint(acc, 'strike');
+  else if (fields.strike === false) {
     addStyleHint(acc, 'strike:off');
     explicitOff = true;
   }
-  if (direct.doubleStrike === true) addStyleHint(acc, 'doubleStrike');
-  else if (direct.doubleStrike === false) {
+  if (fields.doubleStrike === true) addStyleHint(acc, 'doubleStrike');
+  else if (fields.doubleStrike === false) {
     addStyleHint(acc, 'doubleStrike:off');
     explicitOff = true;
   }
-  if (direct.highlight !== undefined && direct.highlight !== '') {
-    if (direct.highlight.trim().toLowerCase() === 'none') {
+  if (fields.highlight !== undefined && fields.highlight !== '') {
+    if (fields.highlight.trim().toLowerCase() === 'none') {
       addStyleHint(acc, 'highlight:off');
       explicitOff = true;
     } else {
-      addStyleHint(acc, `highlight:${direct.highlight}`);
+      addStyleHint(acc, `highlight:${fields.highlight}`);
     }
   }
-  if (direct.shading !== undefined) {
-    if ((direct.shading.pattern ?? '').trim().toLowerCase() === 'nil') {
+  if (fields.shading !== undefined) {
+    if ((fields.shading.pattern ?? '').trim().toLowerCase() === 'nil') {
       addStyleHint(acc, 'shading:off');
       explicitOff = true;
     } else {
-      const mark = compactShadingMark(direct.shading);
+      const mark = compactShadingMark(fields.shading);
       if (mark !== undefined) addStyleHint(acc, `shading:${mark}`);
     }
   }
-  if (direct.verticalAlign === 'superscript') addStyleHint(acc, 'superscript');
-  else if (direct.verticalAlign === 'subscript') addStyleHint(acc, 'subscript');
+  if (fields.verticalAlign === 'superscript') addStyleHint(acc, 'superscript');
+  else if (fields.verticalAlign === 'subscript') addStyleHint(acc, 'subscript');
   if (
-    direct.color !== undefined &&
-    direct.color !== 'auto' &&
-    direct.color.toUpperCase() !== '#000000'
+    fields.color !== undefined &&
+    fields.color !== 'auto' &&
+    fields.color.toUpperCase() !== '#000000'
   ) {
-    addStyleHint(acc, `color:${direct.color}`);
+    addStyleHint(acc, `color:${fields.color}`);
   }
-  if (format.characterStyle !== undefined) {
-    addStyleHint(acc, `characterStyle:${format.characterStyle}`);
-  }
-  if (direct.fonts !== undefined) {
+  if (fields.fonts !== undefined) {
     for (const key of FONT_KEYS) {
-      const value = direct.fonts[key];
+      const value = fields.fonts[key];
       if (value !== undefined && value !== '') acc.fonts[key].add(value);
     }
   }
-  if (direct.fontSizePt !== undefined) acc.sizes.fontSizePt.add(direct.fontSizePt);
-  if (direct.fontSizeCsPt !== undefined) acc.sizes.fontSizeCsPt.add(direct.fontSizeCsPt);
+  if (fields.fontSizePt !== undefined) acc.sizes.fontSizePt.add(fields.fontSizePt);
+  if (fields.fontSizeCsPt !== undefined) acc.sizes.fontSizeCsPt.add(fields.fontSizeCsPt);
+  return explicitOff;
+}
+
+/** 只保留 effective 可确定且与直接声明一致的部分，避免主题直接 fallback 泄漏到提示。 */
+function determinableDirect(format: SegmentFormat): DirectFormat {
+  const direct = format.direct;
+  const effective = format.effective;
+  if (direct === undefined || effective === undefined) return {};
+  const out: DirectFormat = {};
+  if (direct.bold !== undefined && effective.bold === direct.bold) out.bold = direct.bold;
+  if (direct.italic !== undefined && effective.italic === direct.italic) out.italic = direct.italic;
+  if (direct.strike !== undefined && effective.strike === direct.strike) out.strike = direct.strike;
+  if (direct.doubleStrike !== undefined && effective.doubleStrike === direct.doubleStrike)
+    out.doubleStrike = direct.doubleStrike;
+  if (direct.boldCs !== undefined && effective.boldCs === direct.boldCs) out.boldCs = direct.boldCs;
+  if (direct.italicCs !== undefined && effective.italicCs === direct.italicCs)
+    out.italicCs = direct.italicCs;
+  if (direct.color !== undefined && effective.color === direct.color) out.color = direct.color;
+  if (direct.highlight !== undefined && effective.highlight === direct.highlight)
+    out.highlight = direct.highlight;
+  if (direct.verticalAlign !== undefined && effective.verticalAlign === direct.verticalAlign)
+    out.verticalAlign = direct.verticalAlign;
+  if (direct.fontSizePt !== undefined && effective.fontSizePt === direct.fontSizePt)
+    out.fontSizePt = direct.fontSizePt;
+  if (direct.fontSizeCsPt !== undefined && effective.fontSizeCsPt === direct.fontSizeCsPt)
+    out.fontSizeCsPt = direct.fontSizeCsPt;
+  if (direct.fonts !== undefined && effective.fonts !== undefined) {
+    const fonts: NonNullable<DirectFormat['fonts']> = {};
+    for (const key of FONT_KEYS) {
+      const value = direct.fonts[key];
+      if (value !== undefined && effective.fonts[key] === value) fonts[key] = value;
+    }
+    if (Object.keys(fonts).length > 0) out.fonts = fonts;
+  }
+  if (direct.underline !== undefined && effective.underline !== undefined) {
+    const underline: NonNullable<DirectFormat['underline']> = {};
+    if (
+      direct.underline.style !== undefined &&
+      effective.underline.style === direct.underline.style
+    )
+      underline.style = direct.underline.style;
+    if (
+      direct.underline.color !== undefined &&
+      effective.underline.color === direct.underline.color
+    )
+      underline.color = direct.underline.color;
+    if (Object.keys(underline).length > 0) out.underline = underline;
+  }
+  if (direct.shading !== undefined && effective.shading !== undefined) {
+    const shading: NonNullable<DirectFormat['shading']> = {};
+    for (const key of ['pattern', 'fill', 'color'] as const) {
+      const value = direct.shading[key];
+      if (value !== undefined && effective.shading[key] === value) shading[key] = value;
+    }
+    if (Object.keys(shading).length > 0) out.shading = shading;
+  }
+  return out;
+}
+
+function collectStyleHints(acc: StyleAccumulator, format: SegmentFormat): void {
+  let explicitOff = false;
+  if (format.direct !== undefined) explicitOff = collectFormatting(acc, determinableDirect(format));
+  if (format.characterStyle !== undefined) {
+    addStyleHint(acc, `characterStyle:${format.characterStyle}`);
+  }
   // 明确关闭是显式声明，不能与“未声明”混同；同时保留具体属性（如 bold:off）。
   if (explicitOff) addStyleHint(acc, 'explicitOff');
+  // 继承结果与直接声明共用同一提示词汇：继承到的开启会补上提示，继承/显式关闭给出 :off。
+  if (format.effective !== undefined) collectFormatting(acc, format.effective);
 }
 
 function finishStyleHints(acc: StyleAccumulator): string[] {

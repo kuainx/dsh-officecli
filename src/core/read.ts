@@ -198,10 +198,17 @@ function enhanceOptions(req: Req<'read'>): EnhanceOptions {
   return {
     includeFormatting,
     includeOmml: req.includeOmml === true,
-    // includeFormatting:false 绝对优先：即使显式 formatDetail:"direct" 也不输出插件附加的普通文字
+    // includeFormatting:false 绝对优先：即使显式 formatDetail 也不输出插件附加的普通文字
     // segment 格式字段（旧 basic 字段与 format）；不影响原生 query 命中字段或段落属性。
-    formatDetail: includeFormatting && req.formatDetail === 'direct' ? 'direct' : 'basic',
+    formatDetail:
+      includeFormatting && isDetailedFormat(req.formatDetail) ? req.formatDetail : 'basic',
   };
+}
+
+function isDetailedFormat(
+  value: FormatDetail | undefined,
+): value is 'direct' | 'effective' | 'full' {
+  return value === 'direct' || value === 'effective' || value === 'full';
 }
 
 function compactFormulaLookup(states: Map<string, FormulaState>): CompactFormulaLookup {
@@ -689,7 +696,7 @@ async function readDocx(
   return await readDocxQuery(t, selector, enhanceOptions(req), signal);
 }
 
-// compact 只读取 DOCX 的 content/node；需要 styleHints 时才解析 direct，否则用 basic。
+// compact 只读取 DOCX 的 content/node；需要 styleHints 时才解析继承与直接格式，否则用 basic。
 // 不把 segments/annotatedPreview/完整 OMML 带出；重复路径按全索引标记或拒绝 node 定位。
 async function readDocxCompact(
   t: Task,
@@ -698,7 +705,8 @@ async function readDocxCompact(
   signal?: AbortSignal,
 ): Promise<ReadResult> {
   const includeFormatting = req.includeFormatting !== false;
-  const formatDetail: FormatDetail = includeFormatting ? 'direct' : 'basic';
+  // compact 内部用 full 保留 characterStyle 引用并取得 effective；投影为 styleHints 后丢弃载荷。
+  const formatDetail: FormatDetail = includeFormatting ? 'full' : 'basic';
   if (scope === 'content') {
     const { start, limit } = parsePagination(req);
     const index = await indexDocx(t, undefined, { formatDetail });
@@ -836,10 +844,10 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
     throw fail('invalid-argument', `未知的阅读视图 view：${String(view)}`);
   }
   if (view === 'compact') {
-    if (req.formatDetail === 'direct') {
+    if (isDetailedFormat(req.formatDetail)) {
       throw fail(
         'invalid-argument',
-        'view:"compact" 与 formatDetail:"direct" 冲突：compact 会自动复用直接格式生成 styleHints；请省略 formatDetail，或改用 view:"structured" 配合 formatDetail:"direct"',
+        `view:"compact" 与 formatDetail:"${req.formatDetail}" 冲突：compact 会自动解析继承与直接格式生成 styleHints；请省略 formatDetail，或改用 view:"structured" 配合 formatDetail:"${req.formatDetail}"`,
       );
     }
     if (req.includeOmml === true) {
@@ -861,19 +869,20 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
       );
     }
   }
-  // 仅显式请求 direct 且未用 includeFormatting:false 关闭普通文字 segment 格式时才校验支持范围；
-  // includeFormatting:false 优先，保持与旧行为完全兼容。
-  if (req.formatDetail === 'direct' && req.includeFormatting !== false) {
+  // 仅显式请求 direct/effective/full 且未用 includeFormatting:false 关闭普通文字 segment 格式时
+  // 才校验支持范围；includeFormatting:false 优先，保持与旧行为完全兼容。
+  if (isDetailedFormat(req.formatDetail) && req.includeFormatting !== false) {
+    const mode = req.formatDetail;
     if (format !== 'docx') {
       throw fail(
         'unsupported-format',
-        `formatDetail:"direct" 仅支持 DOCX 文字读取；${format ? format.toUpperCase() : '未知格式'} 请省略 formatDetail、使用 "basic"，或设 includeFormatting:false`,
+        `formatDetail:"${mode}" 仅支持 DOCX 文字读取；${format ? format.toUpperCase() : '未知格式'} 请省略 formatDetail、使用 "basic"，或设 includeFormatting:false`,
       );
     }
     if (scope !== 'content' && scope !== 'node' && scope !== 'query') {
       throw fail(
         'unsupported-scope',
-        `formatDetail:"direct" 仅支持 DOCX 的 content、node 或 query 文本读取；scope:"${scope}" 不返回文字 segments`,
+        `formatDetail:"${mode}" 仅支持 DOCX 的 content、node 或 query 文本读取；scope:"${scope}" 不返回文字 segments`,
       );
     }
   }

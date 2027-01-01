@@ -14,6 +14,7 @@ import { fail } from '../errors.js';
 import { sha256File } from '../paths.js';
 import type { Task } from '../tasks.js';
 import { readRunFormat, type SegmentFormat } from './format.js';
+import { createStyleResolver, type StyleResolver } from './styles.js';
 import type { FormatDetail } from '../requests.js';
 import {
   A_NS,
@@ -60,8 +61,8 @@ export interface Segment {
   fill?: string;
   highlight?: string;
   /**
-   * 仅 formatDetail:"direct" 时由 runFormat 解析：单个 run 的直接字符格式与字符样式引用，
-   * 不做样式继承。默认 basic 模式不读取、不输出。
+   * formatDetail 非 basic 时由 runFormat 解析：direct 给显式直接格式与字符样式引用，
+   * effective 给继承后的有效格式，full 额外给出直接格式、字符样式与逐字段来源。
    */
   format?: SegmentFormat;
   path?: string;
@@ -677,20 +678,30 @@ function textOf(node: XmlNodeLike): string {
 
 function paragraphProps(p: XmlNodeLike): {
   style?: string;
+  paragraphStyle?: string;
   align?: string;
   headingLevel?: number;
   baseline?: number;
 } {
   const pPr = childEls(p).find((e) => nsOf(e) === W_NS && localOf(e) === 'pPr');
-  const out: { style?: string; align?: string; headingLevel?: number; baseline?: number } = {};
+  const out: {
+    style?: string;
+    paragraphStyle?: string;
+    align?: string;
+    headingLevel?: number;
+    baseline?: number;
+  } = {};
   if (pPr) {
     const jc = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'jc');
     if (jc) out.align = attr(jc, 'val') ?? anyAttr(jc, 'val');
     const pStyle = childEls(pPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'pStyle');
     if (pStyle) {
-      const val = attr(pStyle, 'val') ?? anyAttr(pStyle, 'val');
+      // 旧顶层 style/headingLevel 保持历史 anyAttr 兼容；新样式继承只认 W_NS 的 val。
+      const wVal = attr(pStyle, 'val');
+      const val = wVal ?? anyAttr(pStyle, 'val');
       if (val) {
         out.style = val;
+        if (wVal) out.paragraphStyle = wVal;
         const m = /^heading\s*([1-9])$|^标题\s*([1-9])$/i.exec(val);
         if (m) out.headingLevel = Number(m[1] ?? m[2]);
       }
@@ -729,14 +740,33 @@ function paragraphProps(p: XmlNodeLike): {
   return out;
 }
 
+function tableHasStyle(tbl: XmlNodeLike): boolean {
+  const tblPr = childEls(tbl).find((e) => nsOf(e) === W_NS && localOf(e) === 'tblPr');
+  if (!tblPr) return false;
+  const tblStyle = childEls(tblPr).find((e) => nsOf(e) === W_NS && localOf(e) === 'tblStyle');
+  if (!tblStyle) return false;
+  const value = attr(tblStyle, 'val');
+  return value !== undefined && value.trim() !== '';
+}
+
+interface RunFormatContext {
+  paragraphStyle?: string;
+  inStyledTable?: boolean;
+}
+
 function runFormat(
   r: XmlNodeLike,
-  directFormatting = false,
+  detail: FormatDetail,
+  resolver: StyleResolver | undefined,
+  context: RunFormatContext,
 ): Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight' | 'format'> {
   const rPr = childEls(r).find((e) => nsOf(e) === W_NS && localOf(e) === 'rPr');
   const fmt: Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight' | 'format'> = {};
+  const inherited = detail === 'effective' || detail === 'full';
   if (!rPr) {
-    if (directFormatting) fmt.format = readRunFormat(undefined);
+    if (detail === 'direct') fmt.format = readRunFormat(undefined);
+    else if (inherited && resolver)
+      fmt.format = resolver.resolveRun(undefined, { ...context, full: detail === 'full' });
     return fmt;
   }
   for (const e of childEls(rPr)) {
@@ -759,8 +789,10 @@ function runFormat(
       if (v) fmt.highlight = v;
     }
   }
-  // 默认 basic 模式完全不解析直接格式，避免扩大常规读取负担；仅显式 direct 时附加。
-  if (directFormatting) fmt.format = readRunFormat(rPr);
+  // 默认 basic 模式完全不解析格式，避免扩大常规读取负担；仅显式详细模式时附加。
+  if (detail === 'direct') fmt.format = readRunFormat(rPr);
+  else if (inherited && resolver)
+    fmt.format = resolver.resolveRun(rPr, { ...context, full: detail === 'full' });
   return fmt;
 }
 
@@ -835,13 +867,21 @@ class IndexBuilder {
   readonly docRoot: XmlNodeLike;
   readonly part: string;
   readonly partLabel: string;
-  private readonly directFormatting: boolean;
+  private readonly detail: FormatDetail;
+  private readonly resolver: StyleResolver | undefined;
 
-  constructor(docRoot: XmlNodeLike, part: string, partLabel: string, directFormatting = false) {
+  constructor(
+    docRoot: XmlNodeLike,
+    part: string,
+    partLabel: string,
+    detail: FormatDetail = 'basic',
+    resolver?: StyleResolver,
+  ) {
     this.docRoot = docRoot;
     this.part = part;
     this.partLabel = partLabel;
-    this.directFormatting = directFormatting;
+    this.detail = detail;
+    this.resolver = resolver;
   }
 
   private addEquation(
@@ -927,6 +967,7 @@ class IndexBuilder {
     _litBase: string,
     out: Block[],
     topBody: boolean,
+    inStyledTable = false,
   ): void {
     let pCount = 0;
     let tblCount = 0;
@@ -964,11 +1005,11 @@ class IndexBuilder {
         }
         pCount += 1;
         const logical = `${logicalBase}/p[${pCount}]`;
-        out.push(this.processParagraph(child, logical, litP));
+        out.push(this.processParagraph(child, logical, litP, inStyledTable));
       } else if (ns === W_NS && local === 'tbl') {
         tblCount += 1;
         const logical = `${logicalBase}/tbl[${tblCount}]`;
-        out.push(this.processTable(child, logical));
+        out.push(this.processTable(child, logical, inStyledTable));
       } else if (ns === M_NS && local === 'oMathPara') {
         // 容忍非标准文档：body/cell 直接出现 oMathPara。
         displayCount += 1;
@@ -996,14 +1037,16 @@ class IndexBuilder {
           literalPath(content, this.docRoot),
           out,
           topBody,
+          inStyledTable,
         );
       }
     }
   }
 
-  private processTable(tbl: XmlNodeLike, logicalPath: string): Block {
+  private processTable(tbl: XmlNodeLike, logicalPath: string, inStyledTable = false): Block {
     const children: Block[] = [];
     const rows = childEls(tbl).filter((c) => nsOf(c) === W_NS && localOf(c) === 'tr');
+    const styled = inStyledTable || tableHasStyle(tbl);
     let maxCols = 0;
     rows.forEach((tr, rIdx) => {
       const cells = childEls(tr).filter((c) => nsOf(c) === W_NS && localOf(c) === 'tc');
@@ -1011,7 +1054,14 @@ class IndexBuilder {
       cells.forEach((tc, cIdx) => {
         const cellLogical = `${logicalPath}/tr[${rIdx + 1}]/tc[${cIdx + 1}]`;
         const out: Block[] = [];
-        this.processBlockContainer(tc, cellLogical, literalPath(tc, this.docRoot), out, false);
+        this.processBlockContainer(
+          tc,
+          cellLogical,
+          literalPath(tc, this.docRoot),
+          out,
+          false,
+          styled,
+        );
         children.push(...out);
       });
     });
@@ -1026,7 +1076,12 @@ class IndexBuilder {
     };
   }
 
-  private processParagraph(p: XmlNodeLike, logicalPath: string, litP: string): Block {
+  private processParagraph(
+    p: XmlNodeLike,
+    logicalPath: string,
+    litP: string,
+    inStyledTable = false,
+  ): Block {
     const paraId = (attr(p, 'paraId', W14_NS) ?? anyAttr(p, 'paraId') ?? '').trim().toLowerCase();
     if (paraId) {
       const existing = this.paraIds[paraId];
@@ -1041,7 +1096,15 @@ class IndexBuilder {
       comment: new Map<string, number>(),
       drawing: new Map<string, number>(),
     };
-    this.processInlineChildren(p, logicalPath, litP, segments, props, counters, true);
+    this.processInlineChildren(
+      p,
+      logicalPath,
+      litP,
+      segments,
+      { ...props, inStyledTable },
+      counters,
+      true,
+    );
     // 批注标记在段落锚点出现；确保 run 内 commentReference 也体现。
     const annotated = this.annotate(segments);
     const block: Block = {
@@ -1083,7 +1146,13 @@ class IndexBuilder {
     logicalBase: string,
     litBase: string,
     segments: Segment[],
-    props: { align?: string; baseline?: number },
+    props: {
+      align?: string;
+      baseline?: number;
+      style?: string;
+      paragraphStyle?: string;
+      inStyledTable?: boolean;
+    },
     counters: {
       oMath: Map<string, number>;
       hyperlink: Map<string, number>;
@@ -1218,7 +1287,13 @@ class IndexBuilder {
     r: XmlNodeLike,
     logicalBase: string,
     segments: Segment[],
-    props: { align?: string; baseline?: number },
+    props: {
+      align?: string;
+      baseline?: number;
+      style?: string;
+      paragraphStyle?: string;
+      inStyledTable?: boolean;
+    },
     counters: {
       oMath: Map<string, number>;
       hyperlink: Map<string, number>;
@@ -1226,7 +1301,10 @@ class IndexBuilder {
       drawing: Map<string, number>;
     },
   ): void {
-    const fmt = runFormat(r, this.directFormatting);
+    const fmt = runFormat(r, this.detail, this.resolver, {
+      ...(props.paragraphStyle !== undefined ? { paragraphStyle: props.paragraphStyle } : {}),
+      ...(props.inStyledTable === true ? { inStyledTable: true } : {}),
+    });
     let buf = '';
     const flush = () => {
       if (buf.length > 0) {
@@ -1305,8 +1383,26 @@ function naturalCompare(a: string, b: string): number {
 }
 
 export interface IndexDocxOptions {
-  /** 默认 basic：只解析旧字段；direct：额外提取 run 的显式直接字符格式。 */
+  /** 默认 basic：只解析旧字段；direct/effective/full 附加对应粒度的文字格式。 */
   formatDetail?: FormatDetail;
+}
+
+/** 按主文档 /styles 关系在已读 ZIP 中取样式部件；缺失或异常时有界降级，绝不二次解压。 */
+function loadStyleResolver(
+  rels: Array<{ id: string; type: string; target: string }>,
+  optionalEntry: (name: string) => Buffer | undefined,
+): StyleResolver {
+  const rel = rels.find((r) => r.type === `${R_NS}/styles`);
+  if (!rel) return createStyleResolver(undefined, 'missing');
+  const bytes = optionalEntry(rel.target);
+  if (!bytes) return createStyleResolver(undefined, 'missing');
+  try {
+    const doc = parseXmlStrict(bytes, rel.target);
+    return createStyleResolver(doc.documentElement as XmlNodeLike, 'ok');
+  } catch {
+    // 异常样式部件不阻断正文读取：有界降级为 partial。
+    return createStyleResolver(undefined, 'invalid');
+  }
 }
 
 export async function indexDocx(
@@ -1339,11 +1435,8 @@ export async function indexDocx(
   const body = childEls(mainRoot).find((e) => nsOf(e) === W_NS && localOf(e) === 'body');
   if (!body) throw fail('invalid-docx', '主文档缺少 w:body');
 
-  const directFormatting = options?.formatDetail === 'direct';
-  const builder = new IndexBuilder(mainDoc, '/document', '/document', directFormatting);
-  const blocks = builder.processBodyContainer(body);
-
-  // 发现页眉页脚/脚注尾注；外部关系或越界目标直接拒绝。
+  const detail: FormatDetail = options?.formatDetail ?? 'basic';
+  // 发现页眉页脚/脚注尾注与样式部件；外部关系或越界目标直接拒绝。
   const mainRelsBytes = optionalEntry(relsPathFor(mainPart));
   const rels = mainRelsBytes
     ? parseRels(
@@ -1352,6 +1445,13 @@ export async function indexDocx(
         relsPathFor(mainPart),
       )
     : [];
+  const resolver =
+    detail === 'effective' || detail === 'full'
+      ? loadStyleResolver(rels, optionalEntry)
+      : undefined;
+  const builder = new IndexBuilder(mainDoc, '/document', '/document', detail, resolver);
+  const blocks = builder.processBodyContainer(body);
+
   const byKind = {
     header: [] as string[],
     footer: [] as string[],
@@ -1368,7 +1468,7 @@ export async function indexDocx(
   for (const [idx, target] of dedupe(byKind.header).entries()) {
     const label = `/header[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label, directFormatting);
+    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1378,7 +1478,7 @@ export async function indexDocx(
   for (const [idx, target] of dedupe(byKind.footer).entries()) {
     const label = `/footer[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label, directFormatting);
+    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1395,7 +1495,7 @@ export async function indexDocx(
     const mergedDocs: XmlNodeLike[] = [];
     for (const target of targets) {
       const doc = parseXmlStrict(getEntry(target), target);
-      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`, directFormatting);
+      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`, detail, resolver);
       const partBlocks = partBuilder.processFootnoteRoot(doc.documentElement as XmlNodeLike, kind);
       mergedBlocks = mergedBlocks.concat(partBlocks);
       mergedEqs = mergedEqs.concat(partBuilder.equations);

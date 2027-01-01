@@ -3,8 +3,11 @@ import type { BatchItem, Json } from './cli.js';
 import { fail } from './errors.js';
 
 export type ReadScope = 'outline' | 'content' | 'node' | 'equations' | 'query';
-/** DOCX 文本格式读取粒度：basic 保持旧字段；direct 额外输出显式直接字符格式。 */
-export type FormatDetail = 'basic' | 'direct';
+/**
+ * DOCX 文本格式读取粒度：basic 保持旧字段；direct 额外输出显式直接字符格式；
+ * effective 输出继承后的有效格式；full 在 effective 基础上再给出直接格式、字符样式与来源。
+ */
+export type FormatDetail = 'basic' | 'direct' | 'effective' | 'full';
 /** 读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node 的紧凑概览）。 */
 export type ReadView = 'structured' | 'compact';
 export type PreviewMode = 'pages' | 'grid' | 'range';
@@ -187,7 +190,7 @@ const sProps = (description: string): Record<string, unknown> => ({
 });
 
 const READ_SCOPES = ['outline', 'content', 'node', 'equations', 'query'] as const;
-const FORMAT_DETAILS = ['basic', 'direct'] as const;
+const FORMAT_DETAILS = ['basic', 'direct', 'effective', 'full'] as const;
 const READ_VIEWS = ['structured', 'compact'] as const;
 const PREVIEW_MODES = ['pages', 'grid', 'range'] as const;
 const PREVIEW_BACKENDS = ['auto', 'word-com', 'libreoffice', 'html'] as const;
@@ -299,7 +302,7 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
       scope: sEnum(READ_SCOPES, '读取范围，默认 outline'),
       view: sEnum(
         READ_VIEWS,
-        '读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node；每段只给 path、合并 text 与去重 styleHints/objectHints；公式仅占位/短 preview，不输出完整 OMML；与 formatDetail:"direct"、includeOmml:true 冲突；ambiguousPath:true 表示路径重复）。细节见 README。',
+        '读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node；每段只给 path、合并 text 与去重 styleHints/objectHints；默认投影直接与继承后的样式提示，includeFormatting:false 跳过；与 formatDetail:"direct"/"effective"/"full"、includeOmml:true 冲突；ambiguousPath:true 表示路径重复）。细节见 README。',
       ),
       path: sPath('scope:"node" 时的节点路径'),
       selector: sStr('scope:"query" 时的原生选择器'),
@@ -314,7 +317,7 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
       includeOmml: sBool('是否附带原始 OMML（默认 false）'),
       formatDetail: sEnum(
         FORMAT_DETAILS,
-        'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）或 direct（额外输出每个文字 segment 的显式直接字符格式与字符样式引用；query 仅可靠支持可唯一定位的段落）；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
+        'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）、direct（显式直接格式与字符样式引用）、effective（docDefaults/段落样式/字符样式/直接格式继承后的有效格式，附 resolution 与 warnings）、full（effective 之外再给出 direct、characterStyle 与逐字段 sources）；query 仅可靠支持可唯一定位的段落；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
       ),
     },
     required: ['task'],

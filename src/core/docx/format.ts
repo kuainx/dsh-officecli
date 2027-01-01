@@ -52,11 +52,58 @@ export interface DirectFormat {
   verticalAlign?: string;
 }
 
-/** 文字 segment 的 `format` 载荷；仅 formatDetail:"direct" 时输出。 */
+export type FormatResolution = 'complete' | 'partial';
+
+export type FormatSourceKind = 'documentDefaults' | 'paragraphStyle' | 'characterStyle' | 'direct';
+
+/** 单个字段/字体槽位最终取值的来源；styleId 仅在样式来源时给出。 */
+export interface FormatSource {
+  kind: FormatSourceKind;
+  styleId?: string;
+}
+
+/** full 模式下逐字段（含字体槽位、下划线与底纹子属性）标注来源。 */
+export interface FormatSources {
+  bold?: FormatSource;
+  italic?: FormatSource;
+  strike?: FormatSource;
+  doubleStrike?: FormatSource;
+  boldCs?: FormatSource;
+  italicCs?: FormatSource;
+  color?: FormatSource;
+  highlight?: FormatSource;
+  verticalAlign?: FormatSource;
+  fontSizePt?: FormatSource;
+  fontSizeCsPt?: FormatSource;
+  fonts?: {
+    ascii?: FormatSource;
+    hAnsi?: FormatSource;
+    eastAsia?: FormatSource;
+    cs?: FormatSource;
+  };
+  underline?: { style?: FormatSource; color?: FormatSource };
+  shading?: { pattern?: FormatSource; fill?: FormatSource; color?: FormatSource };
+}
+
+/**
+ * 文字 segment 的 `format` 载荷：
+ * - direct：`{ direct, characterStyle? }`；
+ * - effective：`{ effective, resolution, warnings? }`；
+ * - full：在 effective 基础上额外给出 `direct`、`characterStyle` 与逐字段 `sources`。
+ */
 export interface SegmentFormat {
-  /** `w:rStyle/@w:val` 字符样式引用；仅作为引用输出，不展开继承。 */
+  /** `w:rStyle/@w:val` 字符样式引用；direct/full 作为引用输出。 */
   characterStyle?: string;
-  direct: DirectFormat;
+  /** 仅该 run 的显式直接声明；direct/full 输出。 */
+  direct?: DirectFormat;
+  /** 继承后的有效字符格式；effective/full 输出。 */
+  effective?: DirectFormat;
+  /** effective 是否完整；无法计算的主题/表格条件/异常样式部件为 partial。 */
+  resolution?: FormatResolution;
+  /** partial 时的有界降级原因码；complete 时省略。 */
+  warnings?: string[];
+  /** full 模式逐字段来源；effective 模式省略。 */
+  sources?: FormatSources;
 }
 
 /** 只读取 W_NS 下的属性；扩展命名空间（如 x:val/x:color）不得影响 direct 结果。 */
