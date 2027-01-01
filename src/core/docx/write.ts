@@ -326,28 +326,28 @@ function ensureJc(paraPr: DomNode, doc: DomNode, align: string): void {
   paraPr.appendChild?.(jc);
 }
 
+function displayAlign(root: DomNode): string | undefined {
+  const props = directChild(root, M_NS, 'oMathParaPr');
+  const jc = props && directChild(props, M_NS, 'jc');
+  return jc && readFirstAttr(jc, 'val', M_NS);
+}
+
 function ensureDisplayRoot(
   parsed: ParsedOmml,
-  align: string,
-  preservedRoot?: DomNode,
+  align: string | undefined,
 ): { doc: DomNode; root: DomNode } {
   const doc = parsed.doc;
   let root = parsed.root;
   if (nsOf(root) === M_NS && localOf(root) === 'oMath') {
-    // 若已有保存的原 oMathPara（纯对齐编辑），直接以它作为外包。
-    if (preservedRoot) root = preservedRoot;
-    else {
-      const wrapper = doc.createElementNS?.(M_NS, 'm:oMathPara');
-      if (!wrapper) throw fail('invalid-omml', '无法构造 m:oMathPara');
-      const paraPr = doc.createElementNS?.(M_NS, 'm:oMathParaPr');
-      if (paraPr) wrapper.appendChild?.(paraPr);
-      wrapper.appendChild?.(root);
-      root = wrapper;
-    }
+    const wrapper = doc.createElementNS?.(M_NS, 'm:oMathPara');
+    if (!wrapper) throw fail('invalid-omml', '无法构造 m:oMathPara');
+    wrapper.appendChild?.(root);
+    root = wrapper;
   }
   if (nsOf(root) !== M_NS || localOf(root) !== 'oMathPara') {
     throw fail('invalid-omml', '块级公式根元素必须是 m:oMathPara');
   }
+  if (align === undefined) return { doc, root };
   const existingPr = childElements(root).find(
     (el) => nsOf(el) === M_NS && localOf(el) === 'oMathParaPr',
   );
@@ -389,7 +389,9 @@ function getOrCreateRPr(doc: DomNode, run: DomNode): DomNode {
   if (existing) return existing;
   const rPr = doc.createElementNS?.(W_NS, 'w:rPr');
   if (!rPr) throw fail('invalid-omml', '无法构造 w:rPr');
-  run.insertBefore?.(rPr, run.firstChild ?? null);
+  // CT_R：数学属性 m:rPr（如 \\text 的 m:nor）必须位于 Word 字体属性之前。
+  const content = childElements(run).find((el) => nsOf(el) !== M_NS || localOf(el) !== 'rPr');
+  run.insertBefore?.(rPr, content ?? null);
   return rPr;
 }
 
@@ -654,7 +656,7 @@ async function convertLatexBatch(
 function buildStyledGeneratedXml(
   generatedXml: string,
   targetMode: 'inline' | 'display',
-  align: string,
+  align: string | undefined,
   style: RunStyle,
 ): string {
   const parsed = parseOmmlStrict(generatedXml, '转换器生成的 OMML');
@@ -662,6 +664,15 @@ function buildStyledGeneratedXml(
   if (targetMode === 'inline') {
     target = extractInlineRoot(parsed);
   } else {
+    if (align === undefined) {
+      // 转换器默认对齐不是用户指定的对齐。
+      const props = directChild(parsed.root, M_NS, 'oMathParaPr');
+      const jc = props && directChild(props, M_NS, 'jc');
+      if (props && jc) {
+        props.removeChild?.(jc);
+        if (!childElements(props).length) parsed.root.removeChild?.(props);
+      }
+    }
     target = ensureDisplayRoot(parsed, align);
   }
   applyRunStyle(target.doc, target.root, style);
@@ -672,11 +683,19 @@ function buildAddOrSetXmlFromOmml(
   op: Record<string, unknown>,
   omml: string,
   targetMode: 'inline' | 'display',
-  align: string,
+  align: string | undefined,
   styleOverride: RunStyle,
   applyDefaultStyle: boolean,
+  original?: Location,
 ): string {
   const parsed = parseOmmlStrict(omml, 'omml');
+  if (
+    original?.mode === 'display' &&
+    targetMode === 'display' &&
+    localOf(parsed.root) === 'oMath'
+  ) {
+    align ??= displayAlign(parseOmmlStrict(original.omml ?? '', '原公式 OMML').root);
+  }
   const target =
     targetMode === 'inline' ? extractInlineRoot(parsed) : ensureDisplayRoot(parsed, align);
   if (applyDefaultStyle) {
@@ -695,7 +714,7 @@ function buildAddOrSetXmlFromOmml(
 function pureStyleXml(
   loc: Location,
   targetMode: 'inline' | 'display',
-  align: string,
+  align: string | undefined,
   explicitFont: string | undefined,
   explicitSize: number | undefined,
 ): string {
@@ -1302,10 +1321,9 @@ function buildAddItem(
 
 function buildSetXml(loc: Location, op: Record<string, unknown>, state: FormulaPlanState): string {
   const targetMode: 'inline' | 'display' = state.mode ?? loc.mode ?? 'inline';
-  const align =
-    typeof op.align === 'string'
-      ? op.align
-      : (loc.align ?? (targetMode === 'display' ? 'center' : 'center'));
+  // 已有显示公式未指定对齐时不要强加 m:jc；loc.align 是外层 Word 段落属性。
+  let align = typeof op.align === 'string' ? op.align : undefined;
+  if (targetMode === 'display' && loc.mode !== 'display') align ??= loc.align ?? 'center';
   const fontOpt = parseMathFont(op.mathFont, 'set_equation.mathFont');
   const sizeOpt = parseFontSize(op.fontSizePt, 'set_equation.fontSizePt');
   const latexInput = typeof op.latex === 'string' ? op.latex : undefined;
@@ -1313,6 +1331,7 @@ function buildSetXml(loc: Location, op: Record<string, unknown>, state: FormulaP
 
   if (latexInput !== undefined) {
     const originalParsed = parseOmmlStrict(loc.omml ?? '', '原公式 OMML');
+    align ??= displayAlign(originalParsed.root);
     const originalStyle = parseExistingStyle(originalParsed.root);
     const style: RunStyle = {
       font: fontOpt ?? originalStyle.font ?? DEFAULT_FONT,
@@ -1328,7 +1347,7 @@ function buildSetXml(loc: Location, op: Record<string, unknown>, state: FormulaP
     if (fontOpt !== undefined) styleOverride.font = fontOpt;
     if (sizeOpt !== undefined) styleOverride.size = sizeOpt;
     const hasStyle = styleOverride.font !== undefined || styleOverride.size !== undefined;
-    return buildAddOrSetXmlFromOmml(op, ommlInput, targetMode, align, styleOverride, hasStyle);
+    return buildAddOrSetXmlFromOmml(op, ommlInput, targetMode, align, styleOverride, hasStyle, loc);
   }
 
   // 纯样式 / mode / align 编辑：直接改原树。

@@ -1,16 +1,66 @@
 // T14：公式写入规划（formulaItems）——批量重建、字体字号回填、锚点/精确 XPath、双态门禁与校验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DOMParser } from '@xmldom/xmldom';
 import { indexDocx } from '../lib/src/core/docx/index.js';
 import { formulaItems } from '../lib/src/core/docx/write.js';
 import { sha256File } from '../lib/src/core/paths.js';
 import { setupEditorEnv, editorFixtureDocument } from './fixtures/editor.mjs';
-import { M_NS, W_NS } from './fixtures/docx.mjs';
+import { M_NS, W_NS, wrapBody } from './fixtures/docx.mjs';
 
 function setup(options = {}) {
   const fx = editorFixtureDocument();
   return setupEditorEnv({ documentXml: fx.documentXml, queryNodes: fx.queryNodes, options });
 }
+
+test('显示公式：缺省不强加居中，裸公式继承原对齐，完整包装和显式设置优先', async () => {
+  const formula = (v) => `<m:oMath xmlns:m="${M_NS}"><m:r><m:t>${v}</m:t></m:r></m:oMath>`;
+  const display = (v, align) =>
+    `<m:oMathPara xmlns:m="${M_NS}">${align ? `<m:oMathParaPr><m:jc m:val="${align}"/></m:oMathParaPr>` : ''}${formula(v)}</m:oMathPara>`;
+  const env = await setupEditorEnv({
+    documentXml: wrapBody(`<w:p>${display('a')}</w:p><w:p>${display('b', 'right')}</w:p>`),
+  });
+  try {
+    const index = await indexDocx(env.task);
+    const set = async (i, options) => {
+      const [item] = await formulaItems(env.task, index, [
+        { op: 'set_equation', path: `/body/oMathPara[${i}]`, ...options },
+      ]);
+      const doc = new DOMParser().parseFromString(item.xml, 'application/xml');
+      assert.equal(doc.getElementsByTagNameNS(M_NS, 't')[0].textContent, '新');
+      return doc.getElementsByTagNameNS(M_NS, 'jc')[0]?.getAttributeNS(M_NS, 'val');
+    };
+    assert.equal(await set(1, { omml: formula('新') }), undefined);
+    assert.equal(await set(2, { omml: formula('新') }), 'right');
+    assert.equal(await set(2, { omml: display('新', 'left') }), 'left');
+    assert.equal(await set(2, { omml: display('新', 'left'), align: 'center' }), 'center');
+    for (const i of [1, 2])
+      assert.equal(
+        await set(i, { latex: '新', allowLossyOverwrite: true }),
+        i === 1 ? undefined : 'right',
+      );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('原生 OMML 增改删规划不调用 LaTeX 提取或重建', async () => {
+  const env = await setup();
+  try {
+    const index = await indexDocx(env.task);
+    const omml = `<m:oMath xmlns:m="${M_NS}"><m:r><m:t>中文</m:t></m:r></m:oMath>`;
+    const items = await formulaItems(env.task, index, [
+      { op: 'set_equation', path: '/body/p[2]/oMath[1]', omml },
+      { op: 'remove_equation', path: '/body/p[3]/oMath[2]' },
+      { op: 'add_equation', parent: '/body', mode: 'display', omml },
+    ]);
+    assert.equal(items.length, 3);
+    assert.deepEqual(env.state.commandCalls, []);
+    assert.deepEqual(env.state.rebuildCalls, []);
+  } finally {
+    await env.cleanup();
+  }
+});
 
 test('LaTeX 批量生成、字体字号回填与精确部件 XPath', async () => {
   const env = await setup();
@@ -195,6 +245,31 @@ test('OMML 校验、锚点约束、有损门禁与纯样式编辑', async () => 
     const ampXml = String(ampItems[0].props.xml);
     assert.ok(ampXml.includes('A &amp; B'));
     assert.equal(ampXml.includes('&amp;amp;'), false);
+
+    const [chinese] = await build([
+      {
+        op: 'add_equation',
+        parent: '/body/p[1]',
+        mode: 'inline',
+        mathFont: 'Cambria Math',
+        fontSizePt: 12,
+        omml: `<m:oMath xmlns:m="${M_NS}"><m:r><m:rPr><m:nor/></m:rPr><m:t>总价</m:t></m:r></m:oMath>`,
+      },
+    ]);
+    const run = new DOMParser()
+      .parseFromString(chinese.props.xml, 'application/xml')
+      .getElementsByTagNameNS(M_NS, 'r')[0];
+    assert.deepEqual(
+      Array.from(run.childNodes)
+        .filter((n) => n.nodeType === 1)
+        .map((n) => [n.namespaceURI, n.localName]),
+      [
+        [M_NS, 'rPr'],
+        [W_NS, 'rPr'],
+        [M_NS, 't'],
+      ],
+    );
+    assert.equal(run.textContent, '总价');
 
     // 模式归一：display + oMath 自动包 oMathPara 并保留 align；inline + oMathPara 取内部 oMath。
     const displayItems = await build([
