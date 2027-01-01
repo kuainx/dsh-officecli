@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "generator": "test/generators/generate-documents.mjs",
+    "generatorSha256": "0ea21c343dc36da30cd6d6d9c6ec4243d383625e160ed3ae8942c3f8eec6e402",
+    "stylesGeneratorSha256": "b239918688bb8a2a8bc99ec593a0993e2e2b466dec5032542876fcdda4b85f34",
+    "formulaCasesSha256": "6d4ccf96fb7264e315ad111bf52f37eded13e428ef84e6e23ccc352a2c6462c7",
+    "binary": "OFFICECLI_BIN",
+    "version": "1.0.166",
+    "binarySha256": "bb070c12e3b232d478232f1e701b897ceb9ef4bef1a2a606a79fcf58de0a8dbf"
+  },
+  "documents": {
+    "smoke-formulas.docx": {
+      "format": "docx",
+      "bytes": 7791,
+      "sha256": "e8a2476bbd77d57907e27d1a3862313f0663dd76eb392b5eea17dd60087d8edb",
+      "validateErrors": 0
+    },
+    "smoke.pptx": {
+      "format": "pptx",
+      "bytes": 10977,
+      "sha256": "21ca285714287de9d70cb2116eba87fa559c59e311f7248db25dfcb1881726d0",
+      "validateErrors": 0
+    },
+    "smoke.xlsx": {
+      "format": "xlsx",
+      "bytes": 7175,
+      "sha256": "136280675ddd9130eb55e71fc39c741b93d93d33e765489cd1469484ab858a38",
+      "validateErrors": 0
+    },
+    "two-pages.docx": {
+      "format": "docx",
+      "bytes": 5344,
+      "sha256": "a3f40e5f954d1f4269e7d3aa06d33aae4a6321a912b8555cdf3ab4b286c14adb",
+      "validateErrors": 0
+    },
+    "formulas-chinese.docx": {
+      "format": "docx",
+      "bytes": 1679,
+      "sha256": "7e286b335563d42743a37dcc860d5ae439394e0766fa1ded9e52f19499b542e6",
+      "validateErrors": 0
+    },
+    "formulas-complex.docx": {
+      "format": "docx",
+      "bytes": 1804,
+      "sha256": "333d123e26924f80467241402216d55894c63e02adf6a599f4dab4b4d24ccb4a",
+      "validateErrors": 0
+    },
+    "text-styles.docx": {
+      "format": "docx",
+      "bytes": 2436,
+      "sha256": "5deeadebedda21cc16e1e56b0d2d1a4b17c2f55b16474b876cb23b7ea2e27578",
+      "validateErrors": 0
+    }
+  }
+}

@@ -64,6 +64,7 @@ export function partXml(inner, root = 'hdr', { w = 'w', m = 'm' } = {}) {
  * - `extraEntries` 追加原样条目（可制造重复条目），`omitEntries` 可省略默认条目。
  */
 export async function buildDocx({
+  mainContentType = false,
   body = '',
   documentXml,
   rels = [],
@@ -79,7 +80,11 @@ export async function buildDocx({
     '[Content_Types].xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
       `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-      `<Default Extension="xml" ContentType="application/xml"/></Types>`,
+      `<Default Extension="xml" ContentType="application/xml"/>` +
+      (mainContentType
+        ? '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        : '') +
+      '</Types>',
   ]);
   if (!omit.has('_rels/.rels')) {
     entries.push([
