@@ -5,6 +5,8 @@ import { fail } from './errors.js';
 export type ReadScope = 'outline' | 'content' | 'node' | 'equations' | 'query';
 /** DOCX 文本格式读取粒度：basic 保持旧字段；direct 额外输出显式直接字符格式。 */
 export type FormatDetail = 'basic' | 'direct';
+/** 读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node 的紧凑概览）。 */
+export type ReadView = 'structured' | 'compact';
 export type PreviewMode = 'pages' | 'grid' | 'range';
 export type PreviewBackendName = 'auto' | 'word-com' | 'libreoffice' | 'html';
 export type EquationTargetMode = 'inline' | 'display';
@@ -69,6 +71,7 @@ export interface ListReq {}
 export interface ReadReq {
   task: string;
   scope?: ReadScope;
+  view?: ReadView;
   path?: string;
   selector?: string;
   start?: number;
@@ -185,6 +188,7 @@ const sProps = (description: string): Record<string, unknown> => ({
 
 const READ_SCOPES = ['outline', 'content', 'node', 'equations', 'query'] as const;
 const FORMAT_DETAILS = ['basic', 'direct'] as const;
+const READ_VIEWS = ['structured', 'compact'] as const;
 const PREVIEW_MODES = ['pages', 'grid', 'range'] as const;
 const PREVIEW_BACKENDS = ['auto', 'word-com', 'libreoffice', 'html'] as const;
 const EQUATION_MODES = ['inline', 'display'] as const;
@@ -293,6 +297,10 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
     properties: {
       task: sTask,
       scope: sEnum(READ_SCOPES, '读取范围，默认 outline'),
+      view: sEnum(
+        READ_VIEWS,
+        '读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node；每段只给 path、合并 text 与去重 styleHints/objectHints；公式仅占位/短 preview，不输出完整 OMML；与 formatDetail:"direct"、includeOmml:true 冲突；ambiguousPath:true 表示路径重复）。细节见 README。',
+      ),
       path: sPath('scope:"node" 时的节点路径'),
       selector: sStr('scope:"query" 时的原生选择器'),
       start: sInt('分页起始序号（1 基，默认 1）'),
@@ -517,6 +525,7 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
   rejectUnknown(tool, obj, [
     'task',
     'scope',
+    'view',
     'path',
     'selector',
     'start',
@@ -528,6 +537,8 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
   const req: ReadReq = { task: parseTaskField(tool, obj) };
   const scope = optEnum(tool, obj, 'scope', READ_SCOPES);
   if (scope !== undefined) req.scope = scope;
+  const view = optEnum(tool, obj, 'view', READ_VIEWS);
+  if (view !== undefined) req.view = view;
   const pathVal = optString(tool, obj, 'path', { nonEmpty: true });
   if (pathVal !== undefined) req.path = pathVal;
   const selector = optString(tool, obj, 'selector', { nonEmpty: true });

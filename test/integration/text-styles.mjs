@@ -144,6 +144,44 @@ async function checkRead(call, task, equation, edited) {
   assert.equal(direct(26).direct.bold, false);
   assert.equal(direct(27).characterStyle, 'ItalicText');
   assert.equal(direct(27).direct.italic, false);
+
+  // compact 代表断言：先广读定位，占位符不是原文；写回提示为 false 且不输出 OMML。
+  const compact = (
+    await call('officecli_read', {
+      task,
+      scope: 'content',
+      view: 'compact',
+      limit: 100,
+    })
+  ).data;
+  assert.equal(compact.view, 'compact');
+  assert.equal(compact.blocks.length, 28);
+  assert.equal('segments' in compact.blocks[0], false);
+  assert.equal('annotatedPreview' in compact.blocks[0], false);
+  assert.equal(compact.blocks[0].text.startsWith('STYLE-01 '), true);
+  assert.equal(compact.blocks[1].styleHints.includes('color:#FF0000'), true);
+  const boldExplicitOff = direct(15).direct.bold === false;
+  assert.equal(compact.blocks[14].styleHints.includes('bold'), !edited, 'STYLE-15 加粗状态');
+  assert.equal(
+    compact.blocks[14].styleHints.includes('explicitOff'),
+    boldExplicitOff,
+    'STYLE-15 explicitOff 仅在 direct.bold===false 时出现（取消可能直接删除 w:b）',
+  );
+  if (boldExplicitOff) assert.equal(compact.blocks[14].styleHints.includes('bold:off'), true);
+  assert.equal(compact.blocks[25].styleHints.includes('bold:off'), true, 'STYLE-26 显式关闭粗体');
+  assert.equal(compact.blocks[25].styleHints.includes('explicitOff'), true);
+  assert.equal(compact.blocks[26].styleHints.includes('italic:off'), true, 'STYLE-27 显式关闭斜体');
+  assert.equal(compact.blocks[26].styleHints.includes('explicitOff'), true);
+  assert.equal(
+    compact.blocks[21].text.includes('[eq:/body/p[22]/oMath[1]]'),
+    true,
+    'compact 公式为紧凑占位符',
+  );
+  const compactEq = compact.blocks[21].objectHints.find((hint) => hint.type === 'equation');
+  assert.equal(compactEq.path, '/body/p[22]/oMath[1]');
+  assert.equal(typeof compactEq.lossless, 'boolean');
+  assert.equal(compactEq.writeBack, false);
+  assert.equal('omml' in compactEq, false, 'compact 不输出完整 OMML');
 }
 
 export async function verifyTextStyles(call, staged) {

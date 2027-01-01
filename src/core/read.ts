@@ -4,12 +4,14 @@
  * - DOCX 走「部件 XML 索引 + 往返双态公式判定」：outline 只做索引计数，不触发任何 CLI；
  *   content/node/equations/query 将 indexDocx 的块与 roundTrip/compareFormula 结果合并，
  *   保序输出 segments 与同源 annotatedPreview（无损给 latex，有损给 omml + latexPreview）。
+ * - view:"compact" 仅支持 DOCX content/node：投影为 path/text/去重 styleHints/objectHints
+ *   与表格结构，公式只保留占位符、路径、短预览与 lossless 状态，不输出完整 OMML。
  * - PPTX/XLSX 只提供 officecli 原生 outline/node/query；PPTX content 按幻灯片分页，
  *   XLSX content 明确拒绝并引导改用 node/query，不套用 DOCX 公式语义。
  */
 import { fail, throwIfAborted } from './errors.js';
 import type { Json } from './cli.js';
-import type { FormatDetail, ReadScope, Req } from './requests.js';
+import type { FormatDetail, ReadScope, ReadView, Req } from './requests.js';
 import type { Task } from './tasks.js';
 import {
   indexDocx,
@@ -23,6 +25,12 @@ import {
 } from './docx/index.js';
 import { OfficeCliFormulaConverter, roundTrip, type RoundTrip } from './docx/converter.js';
 import { compareFormula, type Verdict } from './docx/compare.js';
+import {
+  compactBlocks,
+  type CompactBlock,
+  type CompactEquationInfo,
+  type CompactFormulaLookup,
+} from './docx/compact.js';
 import { normalizeFormat } from './paths.js';
 
 const DEFAULT_START = 1;
@@ -98,12 +106,14 @@ export interface ReadBlock {
 export interface ReadResult {
   scope: ReadScope;
   format: string;
+  /** 仅 view:"compact" 时存在；默认 structured 输出不新增字段以保持兼容。 */
+  view?: ReadView;
   outline?: Json;
   start?: number;
   limit?: number;
   totalBlocks?: number;
   hasMore?: boolean;
-  blocks?: ReadBlock[];
+  blocks?: ReadBlock[] | CompactBlock[];
   path?: string;
   node?: Json;
   totalEquations?: number;
@@ -191,6 +201,19 @@ function enhanceOptions(req: Req<'read'>): EnhanceOptions {
     // includeFormatting:false 绝对优先：即使显式 formatDetail:"direct" 也不输出插件附加的普通文字
     // segment 格式字段（旧 basic 字段与 format）；不影响原生 query 命中字段或段落属性。
     formatDetail: includeFormatting && req.formatDetail === 'direct' ? 'direct' : 'basic',
+  };
+}
+
+function compactFormulaLookup(states: Map<string, FormulaState>): CompactFormulaLookup {
+  return (path: string): CompactEquationInfo | undefined => {
+    const state = states.get(path);
+    if (!state) return undefined;
+    return {
+      mode: state.mode,
+      lossless: state.lossless,
+      ...(state.latex !== undefined ? { latex: state.latex } : {}),
+      ...(state.latexPreview !== undefined ? { latexPreview: state.latexPreview } : {}),
+    };
   };
 }
 
@@ -459,6 +482,73 @@ function lookupBlocks(index: DocIndex, target: string): Block[] | undefined {
   return undefined;
 }
 
+/** 全索引逻辑路径计数：正文/parts 同对象不重计，公式只按 index.equations 计一次。 */
+function collectCompactAmbiguousPaths(index: DocIndex): Set<string> {
+  const counts = new Map<string, number>();
+  const add = (path: string): void => {
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+  };
+  const visit = (blocks: Block[]): void => {
+    for (const block of blocks) {
+      if (block.type !== 'equation') add(block.path);
+      if (block.children && block.children.length > 0) visit(block.children);
+    }
+  };
+  visit(index.blocks);
+  for (const [part, blocks] of Object.entries(index.parts)) {
+    // /document 与 index.blocks 是同一批块对象，重复访问会误报所有正文路径歧义。
+    if (part === '/document') continue;
+    visit(blocks);
+  }
+  for (const equation of index.equations) add(equation.path);
+  return new Set([...counts].filter(([, count]) => count > 1).map(([path]) => path));
+}
+
+function collectBlocksByPath(blocks: Block[], target: string, out: Block[]): void {
+  for (const block of blocks) {
+    if (block.path === target) out.push(block);
+    if (block.children && block.children.length > 0)
+      collectBlocksByPath(block.children, target, out);
+  }
+}
+
+/** compact node 定位：重复逻辑路径必须拒绝，不沿用找到即返回首项的旧行为。 */
+function lookupCompactNode(index: DocIndex, target: string): Block[] | undefined {
+  if (target === '/body' || target === '/document') return index.blocks;
+  const directPart = index.parts[target];
+  if (directPart) return directPart;
+  const equations = index.equations.filter((eq) => eq.path === target);
+  if (equations.length > 1) {
+    throw fail('ambiguous-equation', `逻辑路径对应多个公式节点，拒绝猜测：${target}`);
+  }
+  const matches: Block[] = [];
+  collectBlocksByPath(index.blocks, target, matches);
+  for (const [part, blocks] of Object.entries(index.parts)) {
+    if (part === '/document') continue;
+    collectBlocksByPath(blocks, target, matches);
+  }
+  if (matches.length > 1) {
+    throw fail(
+      'ambiguous-path',
+      `compact node 目标逻辑路径不唯一（${matches.length} 个节点），拒绝静默取首个：${target}`,
+    );
+  }
+  if (matches.length === 1) return matches;
+  const equation = equations[0];
+  if (equation) {
+    return [
+      {
+        type: 'equation',
+        path: equation.path,
+        part: equation.part,
+        xpath: equation.xpath,
+        equationId: equation.id,
+      },
+    ];
+  }
+  return undefined;
+}
+
 /* ------------------------------ DOCX 读取 ------------------------------ */
 
 // direct 只在能唯一定位到索引段落时增强 query 命中；w:sdt 内外可能产生同名段落，
@@ -527,6 +617,7 @@ async function readDocx(
   scope: ReadScope,
   signal?: AbortSignal,
 ): Promise<ReadResult> {
+  if (req.view === 'compact') return await readDocxCompact(t, req, scope, signal);
   if (scope === 'outline') {
     const index = await indexDocx(t);
     return { scope: 'outline', format: 'docx', ...docxOutlineSummary(index) };
@@ -596,6 +687,60 @@ async function readDocx(
   }
   const selector = requireSelector(req);
   return await readDocxQuery(t, selector, enhanceOptions(req), signal);
+}
+
+// compact 只读取 DOCX 的 content/node；需要 styleHints 时才解析 direct，否则用 basic。
+// 不把 segments/annotatedPreview/完整 OMML 带出；重复路径按全索引标记或拒绝 node 定位。
+async function readDocxCompact(
+  t: Task,
+  req: Req<'read'>,
+  scope: ReadScope,
+  signal?: AbortSignal,
+): Promise<ReadResult> {
+  const includeFormatting = req.includeFormatting !== false;
+  const formatDetail: FormatDetail = includeFormatting ? 'direct' : 'basic';
+  if (scope === 'content') {
+    const { start, limit } = parsePagination(req);
+    const index = await indexDocx(t, undefined, { formatDetail });
+    const ambiguousPaths = collectCompactAmbiguousPaths(index);
+    const states = await loadFormulaStates(t, index, signal);
+    throwIfAborted(signal);
+    const startIndex = start - 1;
+    const rawPage = index.blocks.slice(startIndex, startIndex + limit);
+    const blocks = compactBlocks(rawPage, compactFormulaLookup(states), {
+      includeFormatting,
+      ambiguousPaths,
+    });
+    const totalBlocks = index.blocks.length;
+    return {
+      scope: 'content',
+      format: 'docx',
+      view: 'compact',
+      start,
+      limit,
+      totalBlocks,
+      hasMore: startIndex + blocks.length < totalBlocks,
+      blocks,
+    };
+  }
+  if (scope === 'node') {
+    const target = requirePath(req);
+    const index = await indexDocx(t, undefined, { formatDetail });
+    const rawBlocks = lookupCompactNode(index, target);
+    if (!rawBlocks) throw fail('path-not-found', `未找到逻辑路径：${target}`);
+    const ambiguousPaths = collectCompactAmbiguousPaths(index);
+    const states = await loadFormulaStates(t, index, signal);
+    throwIfAborted(signal);
+    const blocks = compactBlocks(rawBlocks, compactFormulaLookup(states), {
+      includeFormatting,
+      ambiguousPaths,
+    });
+    return { scope: 'node', format: 'docx', view: 'compact', path: target, blocks };
+  }
+  throw fail(
+    'unsupported-scope',
+    `view:"compact" 仅支持 DOCX 的 content 或 node；scope:"${scope}" 请省略 view 或使用 view:"structured"`,
+  );
 }
 
 /* ------------------------------ PPTX / XLSX 原生读取 ------------------------------ */
@@ -683,8 +828,38 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
   throwIfAborted(signal);
   const format = normalizeFormat(t.source?.format);
   const scope = req.scope ?? 'outline';
+  const view = req.view ?? 'structured';
   if (!VALID_SCOPES.includes(scope)) {
     throw fail('invalid-argument', `未知的阅读范围 scope：${String(scope)}`);
+  }
+  if (view !== 'structured' && view !== 'compact') {
+    throw fail('invalid-argument', `未知的阅读视图 view：${String(view)}`);
+  }
+  if (view === 'compact') {
+    if (req.formatDetail === 'direct') {
+      throw fail(
+        'invalid-argument',
+        'view:"compact" 与 formatDetail:"direct" 冲突：compact 会自动复用直接格式生成 styleHints；请省略 formatDetail，或改用 view:"structured" 配合 formatDetail:"direct"',
+      );
+    }
+    if (req.includeOmml === true) {
+      throw fail(
+        'invalid-argument',
+        'view:"compact" 不输出完整 OMML，不能与 includeOmml:true 同时使用；请省略 includeOmml，或改用 view:"structured" 读取完整公式',
+      );
+    }
+    if (format !== 'docx') {
+      throw fail(
+        'unsupported-format',
+        `view:"compact" 仅支持 DOCX 的 content/node 读取；${format ? format.toUpperCase() : '未知格式'} 请省略 view 或使用 view:"structured"`,
+      );
+    }
+    if (scope !== 'content' && scope !== 'node') {
+      throw fail(
+        'unsupported-scope',
+        `view:"compact" 仅支持 DOCX 的 content 或 node；scope:"${scope}" 请省略 view 或使用 view:"structured"`,
+      );
+    }
   }
   // 仅显式请求 direct 且未用 includeFormatting:false 关闭普通文字 segment 格式时才校验支持范围；
   // includeFormatting:false 优先，保持与旧行为完全兼容。

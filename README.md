@@ -54,7 +54,7 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 ```
 
 - `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
-- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail:"direct"` 可额外返回文字内容的显式直接格式（见下文）；
+- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail:"direct"` 可额外返回文字内容的显式直接格式（见下文）；`view:"compact"` 提供 DOCX `content`/`node` 的紧凑概览，推荐先广读定位再用 `structured` + `direct` 局部精读（见下文）；
 - `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
 - `officecli_checkpoint`：`create` 校验独占副本且不覆盖历史检查点。`restore` 前即使当前草稿损坏也先保护原始字节；这类副本标记为 `validated: false`，它和缺少标记的旧版检查点在恢复前都要通过结构校验；
 - `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
@@ -79,6 +79,18 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 直接格式只描述 run 上的直接声明，不计算段落样式、字符样式或文档默认值的继承结果；需要继承后的最终样式时请另行解析样式部件。
 
 `query` 的段落增强依赖可唯一定位的段落路径；`w:sdt` 内外可能出现同名段落，因此 `direct` 的 `query` 仅可靠支持可唯一定位的段落，此时建议改用 `content` 按文档顺序读取。
+
+### 紧凑读取（`view`）
+
+`officecli_read` 的 `view` 可选 `structured`（默认，与旧输出完全一致，不新增 `view` 字段）或 `compact`。推荐流程是**先广读、再局部精读**：先用 `view:"compact"` 以更小输出浏览全篇并定位段落/表格/公式路径，再对目标路径使用默认 `view:"structured"`（需要显式格式时加 `formatDetail:"direct"`）读取原文、完整 `segments`、`annotatedPreview` 与无损公式 LaTeX。`compact` 中的占位符与短预览只用于定位与识别，**不得当作原文或写回载荷**。
+
+- `compact` 仅支持 **DOCX 的 `content`/`node`**。其他格式返回 `unsupported-format`，DOCX 的 `outline`/`equations`/`query` 返回 `unsupported-scope`；与 `formatDetail:"direct"` 或 `includeOmml:true` 同时使用返回 `invalid-argument`（`compact` 需要样式提示时内部读取直接格式，`includeFormatting:false` 时改用 basic 并跳过直接格式解析；绝不输出完整 OMML）。`includeFormatting:false` 只关闭 `styleHints`，不影响 `text` 与 `objectHints`。
+- 返回仍保留分页/定位元数据：`content` 含 `scope/format/view/start/limit/totalBlocks/hasMore/blocks`，`node` 含 `scope/format/view/path/blocks`。段落块只输出 `{ path, text, ambiguousPath?, styleHints?, objectHints? }`，不再包含 `segments`、`annotatedPreview` 或 XML；表格块保留 `{ type:"table", path, rows, cols, ambiguousPath?, children }`，单元格内段落/嵌套表格继续带完整逻辑路径（如 `/body/tbl[1]/tr[1]/tc[1]/p[1]`）。全索引统计逻辑路径（正文与 parts 的同一块对象不重复计、公式按公式节点只计一次）；`w:sdt` 内外等重名路径的块按文档顺序保留并标 `ambiguousPath:true`。`content` 保序返回所有块；`node` 命中多个同名块或重复公式路径时分别返回 `ambiguous-path` / `ambiguous-equation`，拒绝静默取首个。
+- `text` 按原顺序合并文字与对象占位符：公式 `[eq:<path>]`、图片 `[image:<path>]`、批注范围 `[comment:start:<id>]` / `[comment:end:<id>]`；超链接显示文本只合并进 `text`（不在 hint 中重复），`objectHints` 标出超链接路径。占位符不是文档原文，编辑/写回前必须用 `structured` 读取对应路径。
+- `styleHints` 是从 `format.direct` 显式直接声明投影并去重的提示：`bold`/`italic`/`boldCs`/`italicCs`（含各自 `:off`）、`underline:<style>`、仅有下划线颜色时的 `underlineColor:<color>`（不宣称下划线已开启）、`strike`/`doubleStrike`、`highlight:<val>`、`shading:<fill|pattern>`、`superscript`、`subscript`、`color:#RRGGBB`（显式非 `auto` 且非黑色）、`characterStyle:<id>`；显式关闭给出 `bold:off`/`italic:off`/`boldCs:off`/`italicCs:off`/`underline:off`/`strike:off`/`doubleStrike:off`/`highlight:off`/`shading:off`（`highlight:none`、`shading` 的 `val="nil"` 视为关闭），并追加一个 `explicitOff` 标记。仅当同一字体槽位或同一字号槽位在不同 run 间出现两个及以上**显式**值时，才追加 `mixedFont`/`mixedSize`；字体字号统一、只有单侧声明或只是不同槽位（如 `ascii` 与 `eastAsia`）都不提示。不做继承推断，未声明的属性不提示；显式黑色文字不逐段提示。
+- `objectHints` 去重后按首次出现顺序输出（`includeFormatting:false` 时仍保留）：
+  - 公式：`{ type:"equation", path, mode, lossless, writeBack:false, ... }`。无损时 `lossless:true` 并给 `preview`（取 `latex`）；有损/缺少往返结果时 `lossless:false`、`approximate:true`，`preview` 取 `latexPreview`；缺少公式状态时 `lossless:false`、`unknown:true`，不冒充无损。重复逻辑路径的公式一律 `lossless:false`、`unknown:true`，不给可能串用的 `preview`；路径重复的块标 `ambiguousPath:true`。compact 不透传 `lossyReasons`/`previewNote` 等诊断。`preview` 按 Unicode code point 最多 80 个，超过时截为 79 个 code point 加 `…` 并标 `previewTruncated:true`，不会切坏数学字母。**compact 的 `preview` 一律 `writeBack:false`**：有损预览明确不可写回，无损也仅作识别，写公式请用 `structured` 读取完整 `latex`/`omml` 并走既有安全门。compact 响应不含完整 OMML。
+  - 超链接：`{ type:"hyperlink", path, relId? }`（显示文本只在 `text`）；图片：`{ type:"image", path, alt?, widthCm?, heightCm? }`；批注：`{ type:"comment", action:"start"|"end"|"reference", id, path }`。
 
 ### 取消请求与交付结果
 

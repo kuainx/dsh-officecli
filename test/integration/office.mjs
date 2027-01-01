@@ -518,6 +518,63 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv, manifest) {
     );
     const markerCount = JSON.stringify(contentRes.data.blocks).match(/<<eq:/g)?.length ?? 0;
     check(markerCount >= 1, 'DOCX content 的 annotatedPreview 未包含公式标记');
+
+    // compact 代表断言：先广读定位；公式仅占位/路径/短预览/lossless，不含 OMML 或 segments。
+    const compactRes = await call('officecli_read', {
+      task: taskId,
+      scope: 'content',
+      view: 'compact',
+      limit: 100,
+    });
+    check(
+      compactRes.data.view === 'compact' &&
+        compactRes.data.totalBlocks === contentRes.data.totalBlocks,
+      'compact content 的分页元数据与 structured 不一致',
+    );
+    const compactText = JSON.stringify(compactRes.data.blocks);
+    check(
+      !compactText.includes('"segments"') &&
+        !compactText.includes('"annotatedPreview"') &&
+        !compactText.includes('"omml"') &&
+        !compactText.includes('"lossyReasons"') &&
+        !compactText.includes('"previewNote"') &&
+        !compactText.includes('<m:oMath'),
+      'compact content 重复了 segments/annotatedPreview、透传诊断或输出完整 OMML',
+    );
+    check(/\[eq:\/body\//.test(compactText), 'compact content 未包含公式占位符');
+    const compactEqHints = [];
+    const collectEqHints = (blocks) => {
+      for (const block of blocks) {
+        if (block.type === 'table') collectEqHints(block.children);
+        else
+          for (const hint of block.objectHints ?? [])
+            if (hint.type === 'equation') compactEqHints.push(hint);
+      }
+    };
+    collectEqHints(compactRes.data.blocks);
+    check(
+      compactEqHints.length >= 1 &&
+        compactEqHints.every(
+          (hint) =>
+            typeof hint.path === 'string' &&
+            typeof hint.lossless === 'boolean' &&
+            hint.writeBack === false &&
+            !('lossyReasons' in hint) &&
+            !('previewNote' in hint) &&
+            !('omml' in hint),
+        ),
+      'compact 公式提示缺少路径/lossless、透传诊断或未标记不可写回',
+    );
+    check(
+      compactEqHints.some((hint) => hint.lossless === true && typeof hint.preview === 'string'),
+      'compact 无损公式缺少短预览',
+    );
+    check(
+      compactEqHints.some(
+        (hint) => hint.lossless === false && hint.approximate === true && hint.writeBack === false,
+      ),
+      'compact 有损公式未明确标记近似且不可写回',
+    );
     const commentQuery = await call('officecli_read', {
       task: taskId,
       scope: 'query',
