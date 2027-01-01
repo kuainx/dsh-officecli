@@ -33,6 +33,7 @@ import { buildStyleInheritance } from './style-inheritance.mjs';
 import { buildTextStyles } from './text-styles.mjs';
 import { buildThemeStyles } from './theme-styles.mjs';
 import { buildParagraphStyles } from './paragraph-styles.mjs';
+import { buildChineseStyles } from './chinese-styles.mjs';
 import {
   DOCUMENTS_DIR,
   DOCUMENT_FIXTURES,
@@ -623,6 +624,15 @@ async function main(argv) {
           return { file, validateErrors: await validateFile(run, file, file) };
         },
       },
+      {
+        name: DOCUMENT_FIXTURES.chineseStyles,
+        format: 'docx',
+        async build() {
+          const file = DOCUMENT_FIXTURES.chineseStyles;
+          await writeFile(path.join(workDir, file), await buildChineseStyles());
+          return { file, validateErrors: await validateFile(run, file, file) };
+        },
+      },
     ];
     const needles = sensitiveNeedles([
       PROJECT_ROOT,
@@ -668,6 +678,9 @@ async function main(argv) {
         ),
         paragraphStylesGeneratorSha256: sha256(
           await readFile(new URL('./paragraph-styles.mjs', import.meta.url)),
+        ),
+        chineseStylesGeneratorSha256: sha256(
+          await readFile(new URL('./chinese-styles.mjs', import.meta.url)),
         ),
         formulaCasesSha256: sha256(JSON.stringify(cases)),
         binary: 'OFFICECLI_BIN',

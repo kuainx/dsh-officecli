@@ -29,6 +29,7 @@ import { verifyFormulas } from './formulas.mjs';
 import { verifyNativeOmml } from './native-omml.mjs';
 import { verifyStyleInheritance } from './style-inheritance.mjs';
 import { verifyStyleManagement } from './style-management.mjs';
+import { verifyChineseStyles } from './chinese-styles.mjs';
 import { verifyThemeStyles } from './theme-styles.mjs';
 import { checkParagraphStyles } from '../fixtures/paragraph-styles.mjs';
 import { verifyTextStyles } from './text-styles.mjs';
@@ -450,6 +451,7 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv, manifest) {
     );
     out('Word 段落样式：目录、段落来源、标题继承与正文覆盖通过');
     await verifyStyleManagement(call, paragraphInput);
+    await verifyChineseStyles(call, await stageValidatedFixture(DOCUMENT_FIXTURES.chineseStyles));
     const chinese = await verifyFormulas(
       call,
       await stageValidatedFixture(DOCUMENT_FIXTURES.chinese),
