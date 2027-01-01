@@ -29,6 +29,7 @@ const EXPECTED_TOOLS = [
   'officecli_list',
   'officecli_read',
   'officecli_edit',
+  'officecli_styles',
   'officecli_preview',
   'officecli_exec',
   'officecli_checkpoint',
@@ -578,7 +579,7 @@ test('每个 Agent 注册一次，取实时 cwd，最后一个会话使用者离
   const h = await setup();
   try {
     assert.deepEqual(h.agent.tools.registrations, EXPECTED_TOOLS);
-    assert.equal(h.agent.tools.definitions.size, 10);
+    assert.equal(h.agent.tools.definitions.size, 11);
 
     // 同一 Agent 重复收到 agent/created 不重复注册。
     await h.host.ctx.emit('agent/created', { agent: h.agent });
@@ -587,7 +588,7 @@ test('每个 Agent 注册一次，取实时 cwd，最后一个会话使用者离
     // 同一会话的第二个 Agent：各自注册工具，共享会话任务。
     const agent2 = await h.host.createAgent({ sessionId: 'sess-1', cwd: h.cwd });
     assert.deepEqual(agent2.tools.registrations, EXPECTED_TOOLS);
-    assert.equal(agent2.tools.definitions.size, 10);
+    assert.equal(agent2.tools.definitions.size, 11);
 
     // 实时 cwd：注册后切换会话工作目录，相对路径按新目录解析。
     const moved = path.join(h.root, 'moved');

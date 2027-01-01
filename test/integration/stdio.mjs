@@ -3,7 +3,7 @@
  * T23 独立 MCP 发布包冒烟（npm run smoke:stdio）：
  *
  * - 由环境变量 DSH_OFFICECLI_TEST_BIN 指定“已安装包”的 bin 入口；未指定或路径不存在时明确失败并列原因。
- * - 真实启动 `dsh-officecli mcp` 子进程，完成握手、tools/list（恰好 10 项）、打开固定的两页 DOCX
+ * - 真实启动 `dsh-officecli mcp` 子进程，完成握手、tools/list（恰好 11 项）、打开固定的两页 DOCX
  *   样本（按 manifest.json 核验并独占复制到工作目录）、预览两张 PNG、默认拒绝原件替换与关闭清理。
  * - 不依赖 DSH 宿主模块；stdout 只按 MCP JSON-RPC 协议解析，stderr 诊断独立收集。
  */
@@ -30,6 +30,7 @@ const EXPECTED_TOOLS = [
   'officecli_preview',
   'officecli_read',
   'officecli_replace',
+  'officecli_styles',
 ];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -299,7 +300,7 @@ async function run() {
     const names = tools.map((tool) => tool.name);
     if (names.length !== EXPECTED_TOOLS.length) {
       throw new Error(
-        `tools/list 应恰好列出 10 项工具，实际 ${names.length} 项：${names.join(', ')}`,
+        `tools/list 应恰好列出 ${EXPECTED_TOOLS.length} 项工具，实际 ${names.length} 项：${names.join(', ')}`,
       );
     }
     const sortedNames = [...names].sort();
@@ -332,6 +333,26 @@ async function run() {
     const taskId = opened.taskId;
     if (typeof taskId !== 'string' || taskId.length === 0)
       throw new Error('officecli_open 未返回 taskId');
+
+    const styles = await client.callTool('officecli_styles', {
+      task: taskId,
+      action: 'list',
+      limit: 1,
+    });
+    if (
+      styles.result?.isError ||
+      !Array.isArray(JSON.parse(styles.result.content[0].text).styles)
+    ) {
+      throw new Error('只读任务未能列出样式');
+    }
+    const denied = await client.callTool('officecli_styles', {
+      task: taskId,
+      action: 'create',
+      type: 'character',
+      id: 'ReadOnlyProbe',
+      name: '只读测试',
+    });
+    if (!denied.result?.isError) throw new Error('只读任务不应允许写入样式');
 
     const previewResp = await client.callTool(
       'officecli_preview',

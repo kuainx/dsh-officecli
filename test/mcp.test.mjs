@@ -160,6 +160,7 @@ test('stdio 完成握手并返回两张 PNG', async () => {
       'officecli_preview',
       'officecli_read',
       'officecli_replace',
+      'officecli_styles',
     ]);
     for (const tool of listed.result.tools) {
       assert.equal(tool.inputSchema.type, 'object');
@@ -219,7 +220,7 @@ test('stdio 完成握手并返回两张 PNG', async () => {
     const badMethod = await h.client.request('unknown/method', {});
     assert.ok(badMethod.error);
     const afterError = await h.client.request('tools/list', {});
-    assert.equal(afterError.result.tools.length, 10);
+    assert.equal(afterError.result.tools.length, 11);
 
     // 每个输出行都必须是合法 JSON-RPC 协议帧。
     for (const line of h.client.lines) {

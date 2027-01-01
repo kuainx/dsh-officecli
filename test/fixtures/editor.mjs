@@ -82,6 +82,7 @@ function partZipPath(part) {
   if (m) return `word/footer${m[1]}.xml`;
   if (part === '/footnotes') return 'word/footnotes.xml';
   if (part === '/endnotes') return 'word/endnotes.xml';
+  if (part === '/styles') return 'word/styles.xml';
   throw fail('invalid-argument', `假写入器不支持的部件：${part}`);
 }
 
@@ -129,6 +130,13 @@ function parseFragment(xml) {
 function cloneInto(targetDoc, node) {
   if (node.nodeType === 3) return targetDoc.createTextNode(node.nodeValue ?? '');
   if (node.nodeType === 4) return targetDoc.createCDATASection(node.nodeValue ?? '');
+  if (node.nodeType === 8) return targetDoc.createComment(node.nodeValue ?? '');
+  if (node.nodeType === 7) {
+    return targetDoc.createProcessingInstruction(
+      node.target ?? node.nodeName,
+      node.nodeValue ?? '',
+    );
+  }
   if (node.nodeType !== 1) return null;
   const el = targetDoc.createElementNS(node.namespaceURI ?? null, node.nodeName);
   const attrs = node.attributes;
@@ -185,6 +193,21 @@ function resolveLiteralXpath(doc, xpath) {
   return current;
 }
 
+/** 支持样式写入使用的 `/w:styles/w:style[@w:styleId='ID']` 谓词定位。 */
+function resolveStylePredicate(doc, xpath) {
+  const match = /^\/w:styles\/w:style\[@w:styleId='([^']+)'\]$/.exec(String(xpath ?? ''));
+  if (!match) return null;
+  const root = doc.documentElement;
+  if (!root || root.localName !== 'styles') return null;
+  for (let i = 0; i < root.childNodes.length; i += 1) {
+    const node = root.childNodes[i];
+    if (node.nodeType !== 1 || node.localName !== 'style') continue;
+    const id = node.getAttribute('w:styleId') ?? node.getAttributeNS(W_NS, 'styleId');
+    if (id === match[1]) return node;
+  }
+  return null;
+}
+
 /* ------------------------------ 逻辑路径解析（基于当前索引） ------------------------------ */
 
 function findBlockInTree(blocks, target) {
@@ -234,6 +257,7 @@ function findBlockByPath(index, logical) {
 }
 
 function partForLogical(logical) {
+  if (logical.startsWith('/styles')) return '/styles';
   const match = /^\/(header|footer)\[(\d+)\](?:\/|$)/.exec(logical);
   if (match) return `/${match[1]}[${match[2]}]`;
   const note = /^\/(footnotes|endnotes)(?:\/|$)/.exec(logical);
@@ -255,7 +279,7 @@ function makeParagraph(doc, text) {
 }
 
 function applyRawSetToDoc(doc, index, item) {
-  const target = resolveLiteralXpath(doc, item.xpath);
+  const target = resolveStylePredicate(doc, item.xpath) ?? resolveLiteralXpath(doc, item.xpath);
   if (item.action === 'remove') {
     if (!target.parentNode) throw fail('invalid-argument', '不能删除根节点');
     target.parentNode.removeChild(target);
@@ -277,6 +301,8 @@ function applyRawSetToDoc(doc, index, item) {
     const name = eq >= 0 ? attr.slice(0, eq) : attr;
     const value = eq >= 0 ? attr.slice(eq + 1) : '';
     target.setAttribute(name, value);
+  } else if (item.action === 'append') {
+    target.appendChild(fragment);
   } else {
     throw fail('invalid-argument', `假写入器不支持的 raw-set 动作：${item.action}`);
   }
@@ -341,6 +367,52 @@ function applyAddItem(doc, index, item) {
 }
 
 function applySetItem(doc, index, item) {
+  const styleMatch = /^\/styles\/([^/]+)$/.exec(String(item.path ?? ''));
+  if (styleMatch) {
+    const styleId = styleMatch[1];
+    const root = doc.documentElement;
+    let style = null;
+    for (let i = 0; i < root.childNodes.length; i += 1) {
+      const node = root.childNodes[i];
+      if (node.nodeType !== 1 || node.localName !== 'style') continue;
+      const id = node.getAttribute('w:styleId') ?? node.getAttributeNS(W_NS, 'styleId');
+      if (id === styleId) {
+        style = node;
+        break;
+      }
+    }
+    if (!style) throw fail('path-not-found', `样式不存在：${styleId}`);
+    const props = item.props ?? {};
+    const findChild = (parent, local) => {
+      for (let i = 0; i < parent.childNodes.length; i += 1) {
+        const node = parent.childNodes[i];
+        if (node.nodeType === 1 && node.localName === local) return node;
+      }
+      return null;
+    };
+    let rPr = findChild(style, 'rPr');
+    if (!rPr) {
+      rPr = doc.createElementNS(W_NS, 'w:rPr');
+      style.appendChild(rPr);
+    }
+    if (typeof props.color === 'string') {
+      let color = findChild(rPr, 'color');
+      if (!color) {
+        color = doc.createElementNS(W_NS, 'w:color');
+        rPr.appendChild(color);
+      }
+      color.setAttributeNS(W_NS, 'w:val', props.color.replace(/^#/, '').toUpperCase());
+    }
+    if (typeof props.bold === 'string') {
+      let bold = findChild(rPr, 'b');
+      if (!bold) {
+        bold = doc.createElementNS(W_NS, 'w:b');
+        rPr.appendChild(bold);
+      }
+      bold.setAttributeNS(W_NS, 'w:val', props.bold === 'false' ? '0' : '1');
+    }
+    return;
+  }
   const targetXpath = resolveLogical(index, item.path);
   const target = resolveLiteralXpath(doc, targetXpath);
   const props = item.props ?? {};
@@ -356,6 +428,21 @@ function applySetItem(doc, index, item) {
 }
 
 function applyRemoveItem(doc, index, item) {
+  const styleMatch = /^\/styles\/([^/]+)$/.exec(String(item.path ?? ''));
+  if (styleMatch) {
+    const styleId = styleMatch[1];
+    const root = doc.documentElement;
+    for (let i = 0; i < root.childNodes.length; i += 1) {
+      const node = root.childNodes[i];
+      if (node.nodeType !== 1 || node.localName !== 'style') continue;
+      const id = node.getAttribute('w:styleId') ?? node.getAttributeNS(W_NS, 'styleId');
+      if (id === styleId) {
+        root.removeChild(node);
+        return;
+      }
+    }
+    throw fail('path-not-found', `样式不存在：${styleId}`);
+  }
   const targetXpath = resolveLogical(index, item.path);
   const target = resolveLiteralXpath(doc, targetXpath);
   if (!target.parentNode) throw fail('invalid-argument', '不能删除根节点');

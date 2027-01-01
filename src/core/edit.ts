@@ -24,6 +24,7 @@ import type { Context, Task } from './tasks.js';
 import { indexDocx, type DocIndex, type Location } from './docx/index.js';
 import { compareFormula } from './docx/compare.js';
 import { assertRawSetAllowed, planWrite, type WriteCheck, type WritePlan } from './docx/write.js';
+import { enforceStyleGuard, snapshotStyleGuard } from './docx/style-edit.js';
 import { normalizeFormat } from './paths.js';
 
 function taskFormat(t: Task): string {
@@ -426,6 +427,7 @@ async function runDocxWrite(t: Task, ops: Operation[], signal?: AbortSignal): Pr
     t,
     {
       prepare: async () => {
+        const styleGuard = await snapshotStyleGuard(t.workFile);
         const before = await indexDocx(t);
         const plan = await planWrite(t, before, ops, signal);
         return async () => {
@@ -433,7 +435,10 @@ async function runDocxWrite(t: Task, ops: Operation[], signal?: AbortSignal): Pr
             return { exitCode: 0, data: { ok: true }, warnings: [], items: [] };
           }
           const res = await t.cli.runBatch(t.workFile, plan.items, signal);
-          if (res.exitCode === 0) await verifyDocxWrite(t, before, plan);
+          if (res.exitCode === 0) {
+            await verifyDocxWrite(t, before, plan);
+            enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '编辑');
+          }
           return res;
         };
       },
@@ -661,6 +666,7 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
     t,
     {
       prepare: async () => {
+        const styleGuard = await snapshotStyleGuard(t.workFile);
         if (intent.kind === 'raw') {
           const before = await indexDocx(t, {
             part: intent.part,
@@ -684,6 +690,7 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
             );
             if (res.exitCode === 0) {
               await verifyRawSetWrite(t, expected, { part: intent.part, xml: intent.xml });
+              enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '执行');
             }
             return res;
           };
@@ -691,7 +698,13 @@ export async function exec(ctx: Context, t: Task, req: Req<'exec'>): Promise<Cli
         if (intent.kind === 'cli-write') {
           const index = await indexDocx(t);
           guardDirectDocxWriteArgs(index, intent.verb, intent.args);
-          return () => t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
+          return async () => {
+            const res = await t.cli.runCommand(t.workFile, intent.verb, intent.args, ctx.signal);
+            if (res.exitCode === 0) {
+              enforceStyleGuard(styleGuard, await snapshotStyleGuard(t.workFile), '执行');
+            }
+            return res;
+          };
         }
         if (intent.kind === 'formula') {
           throw fail('unsupported-scope', '公式结构化操作请使用 officecli_edit');

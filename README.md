@@ -10,7 +10,7 @@
 
 - 在「设置 → 插件 → `dsh-officecli`」显示自绘配置卡片：管理私有 OfficeCLI 运行时（安装/检查/更新/回退；下载中按大小显示已下载/总大小、百分比与实时速度，可暂停、继续断点续传或取消安装，取消会清理临时文件且不触碰已装版本）、查看三级预览后端探测状态、设置清理模式/预览后端偏好/下载源；
 - 对话中可使用 `/officecli` 命令：`状态`、`检查更新`、`检测预览`、`安装 [版本]`、`更新 [版本]`、`回退 <版本>`；
-- 自动注册 10 项 `officecli_*` Agent 工具；视觉模型获得原生图片附件，纯文本模型收到中文诊断与元数据，不会假称已看图；
+- 自动注册 11 项 `officecli_*` Agent 工具；视觉模型获得原生图片附件，纯文本模型收到中文诊断与元数据，不会假称已看图；
 - `officecli_replace` 通过宿主审批弹窗做二次确认，拒绝或未批准时不改动原件。
 
 ### 2. 独立 stdio MCP 入口
@@ -55,6 +55,7 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 
 - `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
 - `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`/`styles`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail` 可选 `basic`/`direct`/`effective`/`full` 控制文字格式，`paragraphDetail` 独立控制段落 `w:pPr` 继承，`scope:"styles"` 读取结构化样式目录（见下文）；`view:"compact"` 提供 DOCX `content`/`node` 的紧凑概览，默认附带继承后的 `styleHints`，推荐先广读定位再用 `structured` + `effective`/`full`（或 `direct`）局部精读（见下文）；
+- `officecli_styles`：列出、精读和比较 Word 样式定义，查询引用，管理自定义段落和字符样式。修改定义前先查 `usage`；只想改一段时不要改全局定义；
 - `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
 - `officecli_checkpoint`：`create` 校验独占副本且不覆盖历史检查点。`restore` 前即使当前草稿损坏也先保护原始字节；这类副本标记为 `validated: false`，它和缺少标记的旧版检查点在恢复前都要通过结构校验；
 - `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
@@ -88,6 +89,36 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 - 正文、超链接、表格、页眉页脚、脚注尾注共用同一解析；样式/主题/设置部件仅按主文档关系中精确匹配标准关系类型定位，复用已读取 ZIP 与安全关系解析，不二次解压、不写死路径，也不被相似后缀关系误加载。
 
 `query` 的段落增强依赖可唯一定位的段落路径；`w:sdt` 内外可能出现同名段落，因此 `direct`/`effective`/`full` 的 `query` 仅可靠支持可唯一定位的段落，此时建议改用 `content` 按文档顺序读取。
+
+### Word 自定义样式管理（`officecli_styles`）
+
+**定义用 `officecli_styles`，套用用 `officecli_edit`，核对实际格式用 `officecli_read`。** 仅支持 DOCX。只读任务也能查询；写入必须打开 `edit` 任务并具有写权限。操作只改变草稿，建议大范围修改前创建检查点，交付前回读或预览。旧 `officecli_read(scope:"styles")` 仍可使用。
+
+| `action` | 用途与参数 |
+|---|---|
+| `list` | 默认轻量目录；按 `type`、`name`、`customOnly` 过滤，`start`、`limit` 分页。先从结果取真实 ID，显示名不是 ID。 |
+| `get` | `id` 定位样式；`detail` 可选 `direct`、`effective`、`full`。样式定义不等于段落最终呈现。 |
+| `usage` | 用 `id` 查直接引用、派生关系和位置。`complete:false` 表示覆盖不完整，不能据此判断无引用。直接格式可覆盖样式，所以引用次数不等于外观变化次数。 |
+| `compare` | `id` 与 `otherId` 比较，返回字段差异。 |
+| `create` | 指定新 `id`、`name`、`type`（`paragraph` 或 `character`），可指定 `basedOn`；段落样式可指定 `next`。 |
+| `update` | 通过 `id` 增量更新。未指定字段保留；不能通过更新更换 ID 或类型。 |
+| `copy` | 指定来源 `id`、目标 `newId` 和 `name`，复制定义。与 `create` 时将来源指定为父样式不同，副本不因复制而继承来源。 |
+| `remove` | 仅删除确认无引用的可写自定义样式；先移除引用，不提供强制删除。请用此操作而非通用 `edit` / `exec` 删除样式定义。 |
+| `batch` | `operations` 中放多个不带 `task` 的写操作；按顺序执行，整批成功或整批不生效。 |
+
+例：先确认当前文档有 `Normal`，再创建标题样式。`outlineLevel` 以 0 表示一级标题，9 表示正文；`sizePt` 和段前后间距以磅计。
+
+```json
+{
+  "task": "<任务ID>", "action": "create", "id": "ThesisTitle", "name": "论文一级标题",
+  "type": "paragraph", "basedOn": "Normal", "next": "Normal", "qFormat": true,
+  "run": { "fonts": { "eastAsia": "黑体" }, "sizePt": 16, "bold": true },
+  "paragraph": { "align": "center", "outlineLevel": 0, "keepNext": true,
+    "spacing": { "beforePt": 12, "afterPt": 6, "lineMultiple": 1.5 } }
+}
+```
+
+把它应用到某段时调用 `officecli_edit`，例如 `{"task":"<任务ID>","operations":[{"op":"set","path":"/body/p[2]","props":{"style":"ThesisTitle"}}]}`。再用 `officecli_read` 的 `paragraphDetail:"full"` 和 `formatDetail:"full"` 验证段落属性及文字属性的实际来源。
 
 ### DOCX 样式目录与段落格式（`scope:"styles"` / `paragraphDetail`）
 

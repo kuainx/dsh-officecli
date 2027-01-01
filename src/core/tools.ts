@@ -1,7 +1,7 @@
 /**
  * 共享 Agent 工具（设计稿 §8 / T19）：DSH 插件与独立 MCP 共用同一套契约与校验器。
  *
- * - 仅暴露 TEN 个文档工具；运维动作由 control.ts 单独提供，绝非 Agent 工具。
+ * - 仅暴露 ELEVEN 个文档工具；运维动作由 control.ts 单独提供，绝非 Agent 工具。
  * - 所有入参经 requests.parseRequest 严格校验（拒收额外字段、不做隐式转换）。
  * - 预览在任务队列内校验图片大小并读入内存字节，路径不离开核心、原始字节不进入 JSON 事件数据。
  */
@@ -31,6 +31,7 @@ import {
   type PreviewResult,
 } from './preview/render.js';
 import { readRuntimeSettings, type PreviewBackend } from './runtime.js';
+import { styles, stylesNeedsWrite } from './styles.js';
 
 export const MAX_TOOL_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_TOOL_TOTAL_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -67,8 +68,10 @@ export interface ToolDeps {
 const DESCRIPTIONS: Record<RequestKind, string> = {
   open: '打开 .docx/.xlsx/.pptx 文档并创建当前会话任务；read 使用临时副本，edit 在源文件同级创建受管工作目录。返回任务 ID、格式、模式、工作目录、源哈希与文档概览。',
   list: '列出当前会话已打开的任务、模式、工作目录、检查点数与草稿是否已变更。',
-  read: '读取任务文档（outline/content/node/equations/query/styles）。DOCX scope:"styles" 分页结构化样式目录：styleId 精确定位、styleType/styleName 过滤，返回 id/name/type/basedOn/next/link/isDefault/customStyle/qFormat/inUse(direct/default/indirect)/resolution/warnings 与按需段落/字符格式继承；不补内建、不暴露 XML，includeFormatting:false 省略 docDefaults 与样式格式定义。DOCX formatDetail 可选 basic/direct/effective/full：direct 给显式直接格式，effective 给 docDefaults/段落样式/字符样式/直接格式继承后的有效格式与 resolution/warnings（按主文档 theme/settings 解析主题颜色、明暗变换、主题字体及下划线/底纹，含字符间距、缩放、大小写、隐藏；未解析主题或显式空白引用/映射以 theme-not-resolved:<field>:<reason> 诊断且不把 fallback 当有效值，caps/smallCaps 冲突告警 caps-smallcaps-conflict），full 再附 direct、characterStyle 与逐字段 sources（主题值保留 theme 来源元数据）。paragraphDetail 独立可选 direct/effective/full，对 DOCX content/node/query 段落按 docDefaults→默认或显式段落样式 basedOn 链→直接 w:pPr 合并对齐、首行/悬挂与字符缩进、段前后/行距/自动间距、分页与孤行控制、大纲级别(9 为正文)、编号、边框底纹与制表位(合并并应用 clear)，effective/full 给 resolution/warnings，full 再给 direct 与逐字段 sources。标题识别按直接 outlineLvl(9 关闭)>继承 outlineLvl(9 关闭)>样式名/ID 链启发式，数字 ID 与自定义继承均正确，并同步 outline/content/node/query/compact 的 headingLevel。includeFormatting:false 绝对优先（省略格式且跳过详细模式校验）。先广读再精读：DOCX content/node 用 view:"compact" 取 path、text、headingLevel、styleHints/objectHints 与表格结构（默认含继承后的样式提示，includeFormatting:false 跳过），再按路径用 structured 精读原文与公式。compact 占位符（如 [eq:…]）不是原文，preview 仅短预览且不可写回，不输出 OMML；与 formatDetail:"direct"/"effective"/"full"、paragraphDetail、includeOmml:true 冲突；ambiguousPath:true 表示路径重复，歧义 node 拒绝。细节见 README。',
+  read: '读取任务文档。DOCX scope: outline/content/node/equations/query/styles；styles 返回分页样式目录（styleId/styleType/styleName 过滤，默认带格式，includeFormatting:false 省略格式与 docDefaults）；content/node 可先 view:"compact" 概览再按路径精读；formatDetail(direct/effective/full) 与 paragraphDetail(direct/effective/full) 控制继承解析、诊断与逐字段 sources；node 可含公式 LaTeX/原始 OMML；不暴露原始 XML。includeFormatting:false 优先；compact 不可与详细模式同用。冲突约束与细节见 README。',
   edit: '对编辑任务执行原子批处理：公式 add_equation/set_equation/remove_equation 与通用 DOM add/set/remove/move/swap；任一步失败整批回滚。',
+  styles:
+    'DOCX 样式管理（仅 .docx；只读任务可查询，写入需 edit 任务与写权限）。list 用 type/name/customOnly/start/limit 过滤分页并默认返回轻量目录；get 用 id/detail(direct/effective/full) 返回样式与 docDefaults；usage 用 id 返回直接引用、派生样式、间接引用及分页引用位置（间接引用不代表外观一定变化）；compare 用 id/otherId 返回字段差异；create/update/copy/remove/batch 仅写自定义且非内置/非默认的段落/字符样式，保留未指定内容与主题，返回 results[{action,id,changedFields,impact}]。',
   preview: '按页渲染预览，返回 PNG 图片及元数据（后端、保真度、总页数、降级信息）。',
   exec: '受控 CLI 兜底：只读任务仅放行只读动词，编辑任务额外放行写动词；硬拦截运维动词与外部路径标志。',
   checkpoint: '创建/列出/恢复编辑任务的检查点；创建绝不覆盖旧检查点，恢复前自动保护当前草稿。',
@@ -212,6 +215,14 @@ function makeRunners(tasks: Tasks, deps: ToolDeps): Record<RequestKind, Runner> 
       const req = parseRequest('edit', args);
       const result = await tasks.use(ctx, req.task, true, (task) =>
         edit(ctx, task, req.operations),
+      );
+      return { data: asJson(result) };
+    },
+
+    styles: async (ctx, args) => {
+      const req = parseRequest('styles', args);
+      const result = await tasks.use(ctx, req.task, stylesNeedsWrite(req), (task) =>
+        styles(task, req, ctx.signal),
       );
       return { data: asJson(result) };
     },

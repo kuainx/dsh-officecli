@@ -315,7 +315,7 @@ test('独立 mcp 入口完成握手、stdout 仅协议且 EOF 后退出', async 
     assert.equal(init.result.serverInfo.name, 'dsh-officecli');
     proc.client.notify('notifications/initialized');
     const listed = await proc.client.request('tools/list', {});
-    assert.equal(listed.result.tools.length, 10);
+    assert.equal(listed.result.tools.length, 11);
     proc.child.stdin.end();
     const code = await proc.closed;
     assert.equal(code, 0, proc.getStderr());

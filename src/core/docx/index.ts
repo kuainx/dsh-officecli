@@ -136,7 +136,7 @@ function validateZipName(name: string): void {
   }
 }
 
-async function readZipXmlEntries(
+export async function readZipXmlEntries(
   file: string,
 ): Promise<{ entries: Map<string, Buffer>; allNames: Set<string> }> {
   const buf = await readFile(file).catch(() => {
@@ -303,7 +303,7 @@ function assertSafeXmlText(text: string, label: string): void {
   }
 }
 
-function parseXmlStrict(bytes: Buffer, label: string): any {
+export function parseXmlStrict(bytes: Buffer, label: string): any {
   // 部分 OOXML 部件带 UTF-8 BOM；xmldom 要求 XML 声明位于文档绝对起点。
   const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
   assertSafeXmlText(text, label);
@@ -640,7 +640,7 @@ function resolveTarget(basePart: string, target: string): string {
   return t;
 }
 
-function parseRels(
+export function parseRels(
   doc: any,
   sourcePart: string,
   label: string,
@@ -672,7 +672,7 @@ function parseRels(
   return out;
 }
 
-function relsPathFor(part: string): string {
+export function relsPathFor(part: string): string {
   return path.posix.join(path.posix.dirname(part), '_rels', `${path.posix.basename(part)}.rels`);
 }
 
@@ -1490,7 +1490,7 @@ function loadStyleResolver(
 }
 
 /** 按主文档 /theme、/settings 关系在已读 ZIP 中解析主题与设置；异常有界降级。 */
-function loadThemeResolver(
+export function loadThemeResolver(
   rels: Array<{ id: string; type: string; target: string }>,
   optionalEntry: (name: string) => Buffer | undefined,
 ): ThemeResolver {

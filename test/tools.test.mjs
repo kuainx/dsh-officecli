@@ -1,4 +1,4 @@
-// T19：十个共享工具的入参校验与会话分发（DSH / MCP 两端共用）。
+// T19：十一个共享工具的入参校验与会话分发（DSH / MCP 两端共用）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -22,6 +22,7 @@ const EXPECTED_NAMES = [
   'officecli_preview',
   'officecli_read',
   'officecli_replace',
+  'officecli_styles',
 ];
 
 async function exists(p) {
@@ -149,12 +150,12 @@ async function cleanup(h) {
   await rm(h.root, { recursive: true, force: true });
 }
 
-test('两个入口只见这十个名字', async () => {
+test('两个入口只见这十一个名字', async () => {
   const h = await setup();
   try {
     const names = h.tools.map((tool) => tool.name);
     assert.deepEqual([...names].sort(), EXPECTED_NAMES);
-    assert.equal(new Set(names).size, 10);
+    assert.equal(new Set(names).size, 11);
     for (const tool of h.tools) {
       assert.equal(typeof tool.description, 'string');
       assert.ok(tool.description.length > 0);
@@ -671,6 +672,24 @@ test('收紧至只读后：普通 read 与纯读 exec 仍可用，写 exec/批�
       args: ['/slide[1]'],
     });
     assert.equal(pureExec.data.exitCode, 0);
+    const stylesList = await byName.officecli_styles.execute(readOnlyCtx, {
+      task: editDocTask,
+      action: 'list',
+      limit: 1,
+    });
+    assert.ok(Array.isArray(stylesList.data.styles), '只读收紧后 styles 查询仍可用');
+    await assert.rejects(
+      () =>
+        byName.officecli_styles.execute(readOnlyCtx, {
+          task: editDocTask,
+          action: 'create',
+          type: 'character',
+          id: 'ReadOnlyProbe',
+          name: '只读测试',
+        }),
+      (e) => e.code === 'permission-denied',
+      '只读收紧后 styles 写入必须拒绝',
+    );
 
     const commandsBefore = h.state.commands.length;
     const batchesBefore = h.state.batches.length;

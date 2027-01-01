@@ -295,3 +295,11 @@
 在 `style-inheritance.docx` 的隔离副本上，以现有 `officecli_edit` 通用批处理向 `/styles` 新建 `ProjectTitle`（基于 `Normal`），给第 1、2、4 段套用，再单独修改 `/styles/ProjectTitle`。第 1、2 段颜色从 `#238645` 变到 `#1188BB`，来源均为该段落样式；作为对照，第 3 段字符样式色 `#333333` 和第 4 段直接色 `#FF0000` 不变。自动验收在关闭时丢弃草稿并复核输入 SHA-256。修改定义可能影响多段，不能作为只改一段的替代操作。
 
 另外在临时副本直接探测原生命令：该版本不识别 `copy` 动词，`basedOn` 是继承而非独立复制。对第 4 段文字设置 `color=none` 后，虽然 Schema 校验为零错误，XML 仍有 `<w:color w:val="auto" w:themeColor="none"/>`，并未删除直接属性。未把这两种做法包装成“复制样式”或“清除直接格式”接口。
+
+## 自定义样式管理（OfficeCLI 1.0.166，Windows x64）
+
+`test/integration/style-management.mjs` 在 `paragraph-styles.docx` 的隔离草稿上验证九种操作，包括创建段落及字符样式、复制后增量修改原样式、按字段比较、应用到正文后查询引用、交付重开和恢复检查点。直接解析交付前的样式部件核对东亚字体、字号、行距与父样式。复制由插件处理，不依赖原生 `copy` 动词。
+
+**不能只依赖 Schema 校验判断删除是否安全。** 对独立副本直接执行原生 `remove /styles/Chapter`，定义从 1 条变为 0 条，正文中的 `pStyle` 引用仍有 2 处，原生 `validate` 报 0 个错误。插件回归分别尝试通用编辑、直接执行和批量执行删除，并核对拒绝后草稿 SHA-256 不变。
+
+工具成本按 `Buffer.byteLength(JSON.stringify(...))` 计 UTF-8 字节，不含宿主封装，不等同模型 Token。`createTools` 由原先 10 项 16,810 字节增加到 11 项；初版 28,472 字节，合并批量创建与更新的重复格式定义并更正旧入口说明后 25,177 字节。六样式样本原 `read(scope:styles)` 完整目录 4,842 字节、关闭格式时 1,374 字节；新 `styles(action:list)` 默认 1,341 字节。新工具主要节省默认响应长度，不会抵消每次都发送完整工具定义的成本。
