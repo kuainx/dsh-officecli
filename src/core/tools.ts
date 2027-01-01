@@ -67,7 +67,7 @@ export interface ToolDeps {
 const DESCRIPTIONS: Record<RequestKind, string> = {
   open: '打开 .docx/.xlsx/.pptx 文档并创建当前会话任务；read 使用临时副本，edit 在源文件同级创建受管工作目录。返回任务 ID、格式、模式、工作目录、源哈希与文档概览。',
   list: '列出当前会话已打开的任务、模式、工作目录、检查点数与草稿是否已变更。',
-  read: '读取任务文档：outline（默认）返回大纲与公式计数；content/node/equations/query 返回保序块与双态公式（无损给 latex，有损给 omml 与预览）。',
+  read: '读取任务文档：outline（默认）返回大纲与公式计数；content/node/equations/query 返回保序块与双态公式（无损给 latex，有损给 omml 与预览）。DOCX 可设 formatDetail:"direct" 在文字 segment 附加直接字符格式与字符样式引用（不计算继承；query 仅可靠支持可唯一定位的段落）；includeFormatting:false 优先且不输出插件附加的普通文字 segment 格式字段（不清除原生 query 字段与段落属性）。',
   edit: '对编辑任务执行原子批处理：公式 add_equation/set_equation/remove_equation 与通用 DOM add/set/remove/move/swap；任一步失败整批回滚。',
   preview: '按页渲染预览，返回 PNG 图片及元数据（后端、保真度、总页数、降级信息）。',
   exec: '受控 CLI 兜底：只读任务仅放行只读动词，编辑任务额外放行写动词；硬拦截运维动词与外部路径标志。',

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { indexDocx } from '../lib/src/core/docx/index.js';
 import { read, overview } from '../lib/src/core/read.js';
+import { parseRequest, REQUEST_SCHEMAS } from '../lib/src/core/requests.js';
 import { createFakeConversionCli } from './fixtures/conversion.mjs';
 import { buildDocx, partXml, REL_TYPE, W_NS, M_NS, R_NS } from './fixtures/docx.mjs';
 import { sha256Text } from './fixtures/task.mjs';
@@ -72,14 +73,14 @@ async function buildFixtureDocx() {
   });
 }
 
-async function setupDocx(cliOptions = {}) {
+async function setupDocx(cliOptions = {}, documentBytes) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-read-'));
   const workDir = path.join(root, 'work');
   const internal = path.join(root, 'internal');
   await mkdir(workDir);
   await mkdir(internal);
   const workFile = path.join(workDir, 'draft.docx');
-  const bytes = await buildFixtureDocx();
+  const bytes = documentBytes ?? (await buildFixtureDocx());
   await writeFile(workFile, bytes);
   const { cli, state } = createFakeConversionCli({
     queryNodes: BODY_EQS,
@@ -583,5 +584,225 @@ test('XLSX 的 content 引导 node/query，原生读取不套 DOCX 公式语义'
   await assert.rejects(
     read(task, { task: 'xlsx-1', scope: 'equations' }),
     (e) => e.code === 'unsupported-scope',
+  );
+});
+
+async function buildNestedDocx() {
+  const body =
+    '<w:p>' +
+    '<w:r><w:rPr><w:b/></w:rPr><w:t>外层</w:t></w:r>' +
+    '<w:hyperlink r:id="rId1"><w:r><w:rPr><w:i/><w:color w:val="00FF00"/></w:rPr><w:t>链接</w:t></w:r></w:hyperlink>' +
+    '<w:r><w:rPr><w:u w:val="double" w:color="FF0000"/></w:rPr><w:t>尾</w:t></w:r>' +
+    '</w:p>' +
+    '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="ABCDEF"/>' +
+    '<w:highlight w:val="yellow"/></w:rPr><w:t>单元格</w:t></w:r></w:p>' +
+    '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>内层</w:t></w:r></w:p>' +
+    '</w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>';
+  return await buildDocx({
+    body,
+    rels: [
+      {
+        id: 'rId1',
+        type: REL_TYPE.hyperlink,
+        target: 'https://example.test/',
+        mode: 'External',
+      },
+    ],
+  });
+}
+
+test('formatDetail direct：分页、node/query、嵌套表格与超链接一致，false 优先', async () => {
+  const nested = await buildNestedDocx();
+  const env = await setupDocx(
+    {
+      queryNodes: [],
+      onCommand: ({ verb, args }) => {
+        if (verb === 'query' && args[0] === 'nested-cell') {
+          return {
+            exitCode: 0,
+            data: {
+              matches: 1,
+              results: [
+                {
+                  path: '/body/tbl[1]/tr[1]/tc[1]/p[1]',
+                  type: 'paragraph',
+                  text: '单元格',
+                  children: [],
+                },
+              ],
+            },
+            warnings: [],
+            items: [],
+          };
+        }
+        return undefined;
+      },
+    },
+    nested,
+  );
+  try {
+    const basic = await read(env.task, { task: 'read-1', scope: 'content' });
+    assert.equal(basic.blocks.length, 2);
+    assert.equal(basic.totalBlocks, 2);
+    for (const block of [
+      basic.blocks[0],
+      basic.blocks[1].children[0],
+      basic.blocks[1].children[1].children[0],
+    ]) {
+      for (const seg of block.segments) assert.equal('format' in seg, false);
+    }
+
+    const direct = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      formatDetail: 'direct',
+    });
+    const paragraph = direct.blocks[0];
+    assert.deepEqual(
+      paragraph.segments.map((s) => s.type),
+      ['text', 'hyperlink', 'text'],
+    );
+    assert.deepEqual(paragraph.segments[0].format, { direct: { bold: true } });
+    assert.equal(paragraph.segments[0].bold, true, '旧 basic 字段保持不变');
+    const link = paragraph.segments[1];
+    assert.equal(link.type, 'hyperlink');
+    assert.deepEqual(link.segments[0].format, {
+      direct: { italic: true, color: '#00FF00' },
+    });
+    assert.equal(link.segments[0].color, '#00FF00');
+    assert.equal(link.segments[0].italic, true);
+    assert.deepEqual(paragraph.segments[2].format, {
+      direct: { underline: { style: 'double', color: '#FF0000' } },
+    });
+
+    const table = direct.blocks[1];
+    assert.equal(table.type, 'table');
+    const cell = table.children[0];
+    assert.equal(cell.path, '/body/tbl[1]/tr[1]/tc[1]/p[1]');
+    assert.deepEqual(cell.segments[0].format, {
+      direct: {
+        shading: { pattern: 'clear', fill: '#ABCDEF' },
+        highlight: 'yellow',
+      },
+    });
+    const nestedTable = table.children[1];
+    assert.equal(nestedTable.type, 'table');
+    const nestedCell = nestedTable.children[0];
+    assert.equal(nestedCell.path, '/body/tbl[1]/tr[1]/tc[1]/tbl[1]/tr[1]/tc[1]/p[1]');
+    assert.deepEqual(nestedCell.segments[0].format, { direct: { italic: true } });
+
+    // 先按页切出原始块再增强：第二页只返回表格块，直接格式仍完整。
+    const page = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      start: 2,
+      limit: 1,
+      formatDetail: 'direct',
+    });
+    assert.equal(page.totalBlocks, 2);
+    assert.equal(page.hasMore, false);
+    assert.equal(page.blocks.length, 1);
+    assert.deepEqual(page.blocks[0], table);
+
+    const node = await read(env.task, {
+      task: 'read-1',
+      scope: 'node',
+      path: '/body/tbl[1]',
+      formatDetail: 'direct',
+    });
+    assert.deepEqual(node.blocks[0], table);
+    const nodeParagraph = await read(env.task, {
+      task: 'read-1',
+      scope: 'node',
+      path: '/body/p[1]',
+      formatDetail: 'direct',
+    });
+    assert.deepEqual(nodeParagraph.blocks[0], paragraph);
+
+    const query = await read(env.task, {
+      task: 'read-1',
+      scope: 'query',
+      selector: 'nested-cell',
+      formatDetail: 'direct',
+    });
+    assert.deepEqual(query.results[0].segments, cell.segments);
+    assert.equal(query.results[0].annotatedPreview, cell.annotatedPreview);
+
+    // includeFormatting:false 绝对优先：即使显式 direct 也不输出任何格式字段。
+    const plain = await read(env.task, {
+      task: 'read-1',
+      scope: 'content',
+      includeFormatting: false,
+      formatDetail: 'direct',
+    });
+    for (const block of [
+      plain.blocks[0],
+      plain.blocks[1].children[0],
+      plain.blocks[1].children[1].children[0],
+    ]) {
+      for (const seg of block.segments) {
+        for (const key of ['bold', 'italic', 'color', 'fill', 'highlight', 'format']) {
+          assert.equal(key in seg, false, `includeFormatting:false 不应输出 ${key}`);
+        }
+      }
+    }
+    const plainQuery = await read(env.task, {
+      task: 'read-1',
+      scope: 'query',
+      selector: 'nested-cell',
+      includeFormatting: false,
+      formatDetail: 'direct',
+    });
+    assert.equal('format' in plainQuery.results[0].segments[0], false);
+
+    await assert.rejects(
+      read(env.task, { task: 'read-1', scope: 'outline', formatDetail: 'direct' }),
+      (e) => e.code === 'unsupported-scope' && /content/.test(e.message),
+    );
+    await assert.rejects(
+      read(env.task, { task: 'read-1', scope: 'equations', formatDetail: 'direct' }),
+      (e) => e.code === 'unsupported-scope',
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('formatDetail direct：非 DOCX 明确拒绝，includeFormatting:false 仍保持旧行为', async () => {
+  const { task } = makeNativeTask('pptx', {
+    'view:outline': () => ({
+      exitCode: 0,
+      data: { fileName: 'deck.pptx', totalSlides: 0, slides: [] },
+      warnings: [],
+      items: [],
+    }),
+  });
+  await assert.rejects(
+    read(task, { task: 'pptx-1', scope: 'outline', formatDetail: 'direct' }),
+    (e) => e.code === 'unsupported-format' && /direct/.test(e.message) && /DOCX/.test(e.message),
+  );
+  const plain = await read(task, {
+    task: 'pptx-1',
+    scope: 'outline',
+    formatDetail: 'direct',
+    includeFormatting: false,
+  });
+  assert.equal(plain.format, 'pptx');
+  assert.equal(plain.outline.totalSlides, 0);
+});
+
+test('read 请求 schema/解析支持 formatDetail 并拒绝非法值', () => {
+  const properties = REQUEST_SCHEMAS.read.properties;
+  assert.deepEqual(properties.formatDetail.enum, ['basic', 'direct']);
+  assert.equal(parseRequest('read', { task: 't', formatDetail: 'direct' }).formatDetail, 'direct');
+  assert.equal(parseRequest('read', { task: 't', formatDetail: 'basic' }).formatDetail, 'basic');
+  assert.equal(parseRequest('read', { task: 't' }).formatDetail, undefined);
+  assert.throws(
+    () => parseRequest('read', { task: 't', formatDetail: 'full' }),
+    (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
+  );
+  assert.throws(
+    () => parseRequest('read', { task: 't', formatDetail: 1 }),
+    (e) => e.code === 'invalid-argument' && /formatDetail/.test(e.message),
   );
 });

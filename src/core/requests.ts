@@ -3,6 +3,8 @@ import type { BatchItem, Json } from './cli.js';
 import { fail } from './errors.js';
 
 export type ReadScope = 'outline' | 'content' | 'node' | 'equations' | 'query';
+/** DOCX 文本格式读取粒度：basic 保持旧字段；direct 额外输出显式直接字符格式。 */
+export type FormatDetail = 'basic' | 'direct';
 export type PreviewMode = 'pages' | 'grid' | 'range';
 export type PreviewBackendName = 'auto' | 'word-com' | 'libreoffice' | 'html';
 export type EquationTargetMode = 'inline' | 'display';
@@ -73,6 +75,7 @@ export interface ReadReq {
   limit?: number;
   includeFormatting?: boolean;
   includeOmml?: boolean;
+  formatDetail?: FormatDetail;
 }
 
 export interface EditReq {
@@ -181,6 +184,7 @@ const sProps = (description: string): Record<string, unknown> => ({
 });
 
 const READ_SCOPES = ['outline', 'content', 'node', 'equations', 'query'] as const;
+const FORMAT_DETAILS = ['basic', 'direct'] as const;
 const PREVIEW_MODES = ['pages', 'grid', 'range'] as const;
 const PREVIEW_BACKENDS = ['auto', 'word-com', 'libreoffice', 'html'] as const;
 const EQUATION_MODES = ['inline', 'display'] as const;
@@ -300,6 +304,10 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
       },
       includeFormatting: sBool('是否保留文本格式（默认 true）'),
       includeOmml: sBool('是否附带原始 OMML（默认 false）'),
+      formatDetail: sEnum(
+        FORMAT_DETAILS,
+        'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）或 direct（额外输出每个文字 segment 的显式直接字符格式与字符样式引用；query 仅可靠支持可唯一定位的段落）；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
+      ),
     },
     required: ['task'],
     additionalProperties: false,
@@ -515,6 +523,7 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
     'limit',
     'includeFormatting',
     'includeOmml',
+    'formatDetail',
   ]);
   const req: ReadReq = { task: parseTaskField(tool, obj) };
   const scope = optEnum(tool, obj, 'scope', READ_SCOPES);
@@ -531,6 +540,8 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
   if (includeFormatting !== undefined) req.includeFormatting = includeFormatting;
   const includeOmml = optBoolean(tool, obj, 'includeOmml');
   if (includeOmml !== undefined) req.includeOmml = includeOmml;
+  const formatDetail = optEnum(tool, obj, 'formatDetail', FORMAT_DETAILS);
+  if (formatDetail !== undefined) req.formatDetail = formatDetail;
   return req;
 }
 

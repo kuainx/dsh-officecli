@@ -9,7 +9,7 @@
  */
 import { fail, throwIfAborted } from './errors.js';
 import type { Json } from './cli.js';
-import type { ReadScope, Req } from './requests.js';
+import type { FormatDetail, ReadScope, Req } from './requests.js';
 import type { Task } from './tasks.js';
 import {
   indexDocx,
@@ -138,6 +138,7 @@ interface FormulaState {
 interface EnhanceOptions {
   includeFormatting: boolean;
   includeOmml: boolean;
+  formatDetail: FormatDetail;
 }
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -183,9 +184,13 @@ function requireSelector(req: Req<'read'>): string {
 }
 
 function enhanceOptions(req: Req<'read'>): EnhanceOptions {
+  const includeFormatting = req.includeFormatting !== false;
   return {
-    includeFormatting: req.includeFormatting !== false,
+    includeFormatting,
     includeOmml: req.includeOmml === true,
+    // includeFormatting:false 绝对优先：即使显式 formatDetail:"direct" 也不输出插件附加的普通文字
+    // segment 格式字段（旧 basic 字段与 format）；不影响原生 query 命中字段或段落属性。
+    formatDetail: includeFormatting && req.formatDetail === 'direct' ? 'direct' : 'basic',
   };
 }
 
@@ -385,12 +390,14 @@ function enhanceSegment(
     return { ...seg, segments: inner } as ReadSegment;
   }
   if (seg.type === 'text' && !opts.includeFormatting) {
+    // 仅移除插件附加在普通文字 segment 上的格式字段；不清除原生 query 字段或段落属性。
     const copy: ReadSegment = { ...seg };
     delete copy.bold;
     delete copy.italic;
     delete copy.color;
     delete copy.fill;
     delete copy.highlight;
+    delete copy.format;
     return copy;
   }
   return { ...seg };
@@ -454,13 +461,15 @@ function lookupBlocks(index: DocIndex, target: string): Block[] | undefined {
 
 /* ------------------------------ DOCX 读取 ------------------------------ */
 
+// direct 只在能唯一定位到索引段落时增强 query 命中；w:sdt 内外可能产生同名段落，
+// 此时不应保证 query 的增强结果，建议按 content 顺序读取。
 async function readDocxQuery(
   t: Task,
   selector: string,
   options: EnhanceOptions,
   signal?: AbortSignal,
 ): Promise<ReadResult> {
-  const index = await indexDocx(t);
+  const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
   const states = await loadFormulaStates(t, index, signal);
   throwIfAborted(signal);
   const res = await t.cli.runCommand(t.workFile, 'query', [selector], signal);
@@ -524,11 +533,13 @@ async function readDocx(
   }
   if (scope === 'content') {
     const { start, limit } = parsePagination(req);
-    const index = await indexDocx(t);
+    const options = enhanceOptions(req);
+    const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
     const states = await loadFormulaStates(t, index, signal);
-    const all = enhanceBlocks(index.blocks, states, enhanceOptions(req));
     const startIndex = start - 1;
-    const blocks = all.slice(startIndex, startIndex + limit);
+    // 先按页切出原始块再增强，避免为整份文档的所有段落构造读取视图。
+    const rawPage = index.blocks.slice(startIndex, startIndex + limit);
+    const blocks = enhanceBlocks(rawPage, states, options);
     const totalBlocks = index.blocks.length;
     return {
       scope: 'content',
@@ -542,9 +553,9 @@ async function readDocx(
   }
   if (scope === 'node') {
     const target = requirePath(req);
-    const index = await indexDocx(t);
-    const rawBlocks = lookupBlocks(index, target);
     const options = enhanceOptions(req);
+    const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
+    const rawBlocks = lookupBlocks(index, target);
     if (rawBlocks) {
       const states = await loadFormulaStates(t, index, signal);
       const blocks = enhanceBlocks(rawBlocks, states, options);
@@ -674,6 +685,22 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
   const scope = req.scope ?? 'outline';
   if (!VALID_SCOPES.includes(scope)) {
     throw fail('invalid-argument', `未知的阅读范围 scope：${String(scope)}`);
+  }
+  // 仅显式请求 direct 且未用 includeFormatting:false 关闭普通文字 segment 格式时才校验支持范围；
+  // includeFormatting:false 优先，保持与旧行为完全兼容。
+  if (req.formatDetail === 'direct' && req.includeFormatting !== false) {
+    if (format !== 'docx') {
+      throw fail(
+        'unsupported-format',
+        `formatDetail:"direct" 仅支持 DOCX 文字读取；${format ? format.toUpperCase() : '未知格式'} 请省略 formatDetail、使用 "basic"，或设 includeFormatting:false`,
+      );
+    }
+    if (scope !== 'content' && scope !== 'node' && scope !== 'query') {
+      throw fail(
+        'unsupported-scope',
+        `formatDetail:"direct" 仅支持 DOCX 的 content、node 或 query 文本读取；scope:"${scope}" 不返回文字 segments`,
+      );
+    }
   }
   let result: ReadResult;
   if (format === 'docx') result = await readDocx(t, req, scope, signal);

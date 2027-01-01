@@ -64,6 +64,7 @@ async function checkRead(call, task, equation, edited) {
       scope: 'content',
       includeFormatting: true,
       includeOmml: true,
+      formatDetail: 'direct',
       limit: 100,
     })
   ).data;
@@ -94,6 +95,55 @@ async function checkRead(call, task, equation, edited) {
   );
   assert.equal(text(22).text, edited ? beforeMath : 'STYLE-22 中文 ABC123 公式：');
   assert.deepEqual(tree(math(text(22, 2).omml)), equation, '混排公式完整 OMML');
+
+  // 直接格式：只核对 run 上显式声明的 w:rPr，不推算继承后的最终渲染样式。
+  const direct = (p, r = 1) => blocks[p - 1].segments[r - 1].format;
+  assert.deepEqual(direct(1).direct, {}, 'STYLE-01 无显式直接格式');
+  assert.equal(direct(2).direct.color, '#FF0000');
+  assert.deepEqual(direct(4).direct.shading, { pattern: 'clear', fill: '#FFFF00' });
+  assert.equal(direct(4).direct.highlight, undefined);
+  assert.equal(direct(5).direct.highlight, 'green');
+  assert.equal(direct(5).direct.shading, undefined, '仅高亮不得伪造底纹');
+  assert.deepEqual(direct(8).direct.underline, { style: 'single' });
+  assert.deepEqual(direct(9).direct.underline, { style: 'double' });
+  assert.equal(direct(10).direct.strike, true);
+  assert.equal(direct(10, 2).direct.doubleStrike, true);
+  assert.deepEqual(direct(11).direct.fonts, {
+    ascii: 'Calibri',
+    hAnsi: 'Calibri',
+    eastAsia: '宋体',
+  });
+  assert.equal(direct(12).direct.fontSizePt, 10.5);
+  assert.equal(direct(12, 2).direct.fontSizePt, 12);
+  assert.equal(direct(12, 3).direct.fontSizePt, 16);
+  assert.equal(direct(13, 2).direct.verticalAlign, 'subscript');
+  assert.equal(direct(14, 2).direct.verticalAlign, 'superscript');
+  assert.equal(direct(15).direct.italic, true);
+  if (edited) assert.notEqual(direct(15).direct.bold, true, 'STYLE-15 取消加粗');
+  else assert.equal(direct(15).direct.bold, true);
+  if (edited) assert.notEqual(direct(18).direct.underline?.style, 'single', 'STYLE-18 取消下划线');
+  else assert.deepEqual(direct(18).direct.underline, { style: 'single' });
+  assert.equal(direct(17).direct.color, '#FF0000');
+  assert.equal(direct(17).direct.shading?.pattern, 'clear');
+  assert.equal(direct(17).direct.shading?.fill, edited ? '#00FFFF' : '#FFFF00');
+  assert.equal(direct(20).direct.highlight, edited ? 'yellow' : 'green');
+  assert.deepEqual(direct(20).direct.shading, { pattern: 'clear', fill: '#FFFF00' });
+  assert.equal(direct(21, 2).direct.bold, true);
+  assert.equal(direct(21, 2).direct.italic, true);
+  assert.equal(direct(21, 2).direct.color, edited ? '#0000FF' : '#FF0000');
+  assert.equal(direct(21, 2).direct.fontSizePt, 14);
+  assert.deepEqual(direct(21, 2).direct.fonts, {
+    ascii: 'Calibri',
+    hAnsi: 'Calibri',
+    eastAsia: '宋体',
+  });
+  assert.deepEqual(direct(21, 2).direct.shading, { pattern: 'clear', fill: '#FFFF00' });
+  assert.equal(direct(24).characterStyle, 'StrongText');
+  assert.equal(direct(24).direct.bold, undefined, '字符样式引用不展开为直接属性');
+  assert.equal(direct(26).characterStyle, 'StrongText');
+  assert.equal(direct(26).direct.bold, false);
+  assert.equal(direct(27).characterStyle, 'ItalicText');
+  assert.equal(direct(27).direct.italic, false);
 }
 
 export async function verifyTextStyles(call, staged) {

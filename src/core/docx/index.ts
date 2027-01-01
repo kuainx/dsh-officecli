@@ -13,13 +13,28 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { fail } from '../errors.js';
 import { sha256File } from '../paths.js';
 import type { Task } from '../tasks.js';
+import { readRunFormat, type SegmentFormat } from './format.js';
+import type { FormatDetail } from '../requests.js';
+import {
+  A_NS,
+  M_NS,
+  R_NS,
+  W_NS,
+  WP_NS,
+  anyAttr,
+  attr,
+  childEls,
+  childNodesList,
+  elName,
+  isEl,
+  isText,
+  localOf,
+  nsOf,
+  type XmlAttrLike,
+  type XmlNodeLike,
+} from './xml.js';
 
-export const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
-export const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
-export const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-export const WP_NS = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
-export const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
-export const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+export { A_NS, M_NS, PKG_REL_NS, R_NS, W_NS, WP_NS } from './xml.js';
 
 export type EquationMode = 'inline' | 'display';
 
@@ -44,6 +59,11 @@ export interface Segment {
   color?: string;
   fill?: string;
   highlight?: string;
+  /**
+   * 仅 formatDetail:"direct" 时由 runFormat 解析：单个 run 的直接字符格式与字符样式引用，
+   * 不做样式继承。默认 basic 模式不读取、不输出。
+   */
+  format?: SegmentFormat;
   path?: string;
   equationId?: string;
   relId?: string;
@@ -300,77 +320,6 @@ function parseXmlStrict(bytes: Buffer, label: string): any {
 
 /* ------------------------------ 节点与路径工具 ------------------------------ */
 
-interface XmlNodeLike {
-  nodeType: number;
-  localName?: string;
-  namespaceURI?: string;
-  prefix?: string;
-  nodeName?: string;
-  nodeValue?: string;
-  childNodes?: { length: number; [index: number]: XmlNodeLike };
-  attributes?: { length: number; [index: number]: XmlAttrLike };
-  parentNode?: XmlNodeLike | null;
-  documentElement?: XmlNodeLike;
-}
-
-interface XmlAttrLike {
-  localName?: string;
-  name?: string;
-  namespaceURI?: string;
-  prefix?: string;
-  value?: string;
-}
-
-const PREFIX_BY_NS: Record<string, string> = {
-  [W_NS]: 'w',
-  [M_NS]: 'm',
-  [R_NS]: 'r',
-  [WP_NS]: 'wp',
-  [A_NS]: 'a',
-  'http://schemas.openxmlformats.org/drawingml/2006/picture': 'pic',
-  'http://schemas.openxmlformats.org/package/2006/relationships': 'pr',
-  'http://schemas.openxmlformats.org/markup-compatibility/2006': 'mc',
-  'http://schemas.microsoft.com/office/word/2010/wordml': 'w14',
-  'http://schemas.openxmlformats.org/wordprocessingml/2006/officeDocument': 'wo',
-};
-
-function nsOf(node: XmlNodeLike): string {
-  return node.namespaceURI ?? '';
-}
-
-function localOf(node: XmlNodeLike): string {
-  return (
-    node.localName ??
-    String(node.nodeName ?? '')
-      .split(':')
-      .pop() ??
-    ''
-  );
-}
-
-function isEl(node: XmlNodeLike | null | undefined): boolean {
-  return Boolean(node) && node?.nodeType === 1;
-}
-
-function isText(node: XmlNodeLike | null | undefined): boolean {
-  return Boolean(node) && (node?.nodeType === 3 || node?.nodeType === 4);
-}
-
-function childEls(node: XmlNodeLike): XmlNodeLike[] {
-  const out: XmlNodeLike[] = [];
-  const list = node.childNodes;
-  if (list)
-    for (let i = 0; i < list.length; i += 1) if (isEl(list[i])) out.push(list[i] as XmlNodeLike);
-  return out;
-}
-
-function childNodesList(node: XmlNodeLike): XmlNodeLike[] {
-  const out: XmlNodeLike[] = [];
-  const list = node.childNodes;
-  if (list) for (let i = 0; i < list.length; i += 1) out.push(list[i] as XmlNodeLike);
-  return out;
-}
-
 /** raw-set 锚点定位结果：目标在父节点下的同名序号，以及插入节点在父节点下的同名序号。 */
 interface RawSetAnchorInfo {
   parentPath: string;
@@ -512,42 +461,6 @@ function rawSetAnchorInfo(
     ...(insertedQName !== undefined ? { insertedQName } : {}),
     ...(insertedOrdinal !== undefined ? { insertedOrdinal } : {}),
   };
-}
-
-function attr(node: XmlNodeLike, local: string, ns = W_NS): string | undefined {
-  const attrs = node.attributes;
-  if (!attrs) return undefined;
-  for (let i = 0; i < attrs.length; i += 1) {
-    const a = attrs[i] as XmlAttrLike;
-    const aLocal =
-      a.localName ??
-      String(a.name ?? '')
-        .split(':')
-        .pop();
-    if (aLocal === local && (a.namespaceURI === ns || (ns === '' && !a.namespaceURI)))
-      return a.value ?? '';
-  }
-  return undefined;
-}
-
-function anyAttr(node: XmlNodeLike, local: string): string | undefined {
-  const attrs = node.attributes;
-  if (!attrs) return undefined;
-  for (let i = 0; i < attrs.length; i += 1) {
-    const a = attrs[i] as XmlAttrLike;
-    const aLocal =
-      a.localName ??
-      String(a.name ?? '')
-        .split(':')
-        .pop();
-    if (aLocal === local) return a.value ?? '';
-  }
-  return undefined;
-}
-
-function elName(ns: string, fallbackPrefix: string | undefined, local: string): string {
-  const prefix = PREFIX_BY_NS[ns] ?? (fallbackPrefix || '');
-  return prefix ? `${prefix}:${local}` : local;
 }
 
 function literalPath(node: XmlNodeLike, root?: XmlNodeLike): string {
@@ -818,10 +731,14 @@ function paragraphProps(p: XmlNodeLike): {
 
 function runFormat(
   r: XmlNodeLike,
-): Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight'> {
+  directFormatting = false,
+): Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight' | 'format'> {
   const rPr = childEls(r).find((e) => nsOf(e) === W_NS && localOf(e) === 'rPr');
-  const fmt: Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight'> = {};
-  if (!rPr) return fmt;
+  const fmt: Pick<Segment, 'bold' | 'italic' | 'color' | 'fill' | 'highlight' | 'format'> = {};
+  if (!rPr) {
+    if (directFormatting) fmt.format = readRunFormat(undefined);
+    return fmt;
+  }
   for (const e of childEls(rPr)) {
     if (nsOf(e) !== W_NS) continue;
     const local = localOf(e);
@@ -842,6 +759,8 @@ function runFormat(
       if (v) fmt.highlight = v;
     }
   }
+  // 默认 basic 模式完全不解析直接格式，避免扩大常规读取负担；仅显式 direct 时附加。
+  if (directFormatting) fmt.format = readRunFormat(rPr);
   return fmt;
 }
 
@@ -916,11 +835,13 @@ class IndexBuilder {
   readonly docRoot: XmlNodeLike;
   readonly part: string;
   readonly partLabel: string;
+  private readonly directFormatting: boolean;
 
-  constructor(docRoot: XmlNodeLike, part: string, partLabel: string) {
+  constructor(docRoot: XmlNodeLike, part: string, partLabel: string, directFormatting = false) {
     this.docRoot = docRoot;
     this.part = part;
     this.partLabel = partLabel;
+    this.directFormatting = directFormatting;
   }
 
   private addEquation(
@@ -1305,7 +1226,7 @@ class IndexBuilder {
       drawing: Map<string, number>;
     },
   ): void {
-    const fmt = runFormat(r);
+    const fmt = runFormat(r, this.directFormatting);
     let buf = '';
     const flush = () => {
       if (buf.length > 0) {
@@ -1383,9 +1304,15 @@ function naturalCompare(a: string, b: string): number {
   return a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' });
 }
 
+export interface IndexDocxOptions {
+  /** 默认 basic：只解析旧字段；direct：额外提取 run 的显式直接字符格式。 */
+  formatDetail?: FormatDetail;
+}
+
 export async function indexDocx(
   t: Task,
   rawSet?: { part: string; xpath: string; action: string; xml?: string },
+  options?: IndexDocxOptions,
 ): Promise<DocIndex> {
   const zip = await readZipXmlEntries(t.workFile);
   const getEntry = (name: string): Buffer => {
@@ -1412,7 +1339,8 @@ export async function indexDocx(
   const body = childEls(mainRoot).find((e) => nsOf(e) === W_NS && localOf(e) === 'body');
   if (!body) throw fail('invalid-docx', '主文档缺少 w:body');
 
-  const builder = new IndexBuilder(mainDoc, '/document', '/document');
+  const directFormatting = options?.formatDetail === 'direct';
+  const builder = new IndexBuilder(mainDoc, '/document', '/document', directFormatting);
   const blocks = builder.processBodyContainer(body);
 
   // 发现页眉页脚/脚注尾注；外部关系或越界目标直接拒绝。
@@ -1440,7 +1368,7 @@ export async function indexDocx(
   for (const [idx, target] of dedupe(byKind.header).entries()) {
     const label = `/header[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label);
+    const partBuilder = new IndexBuilder(doc, label, label, directFormatting);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1450,7 +1378,7 @@ export async function indexDocx(
   for (const [idx, target] of dedupe(byKind.footer).entries()) {
     const label = `/footer[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label);
+    const partBuilder = new IndexBuilder(doc, label, label, directFormatting);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1467,7 +1395,7 @@ export async function indexDocx(
     const mergedDocs: XmlNodeLike[] = [];
     for (const target of targets) {
       const doc = parseXmlStrict(getEntry(target), target);
-      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`);
+      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`, directFormatting);
       const partBlocks = partBuilder.processFootnoteRoot(doc.documentElement as XmlNodeLike, kind);
       mergedBlocks = mergedBlocks.concat(partBlocks);
       mergedEqs = mergedEqs.concat(partBuilder.equations);

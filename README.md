@@ -54,13 +54,31 @@ officecli_open → officecli_read → officecli_edit → officecli_checkpoint
 ```
 
 - `officecli_open`：`read` 模式在临时目录使用私有副本；`edit` 模式强制在源文件同级创建 `dsh-...` 独占工作目录与 `draft/` 副本，源文件始终不被直接修改；
-- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；
+- `officecli_read`：`.docx` 支持 `outline`/`content`/`node`/`equations`/`query`，混排段落按原始顺序返回 `segments` 与 `annotatedPreview`；公式无损时给出 `latex`，有损时给出原始 `omml`、`latexPreview` 与 `lossyReasons`；`formatDetail:"direct"` 可额外返回文字内容的显式直接格式（见下文）；
 - `officecli_edit`：原子批处理公式 `add_equation`/`set_equation`/`remove_equation` 与通用 DOM 操作，失败自动回滚；对已判定有损的公式默认拒绝 LaTeX 覆盖（需显式 `allowLossyOverwrite: true`，或改用 `omml`）；
 - `officecli_checkpoint`：`create` 校验独占副本且不覆盖历史检查点。`restore` 前即使当前草稿损坏也先保护原始字节；这类副本标记为 `validated: false`，它和缺少标记的旧版检查点在恢复前都要通过结构校验；
 - `officecli_preview`：按页/联系表/范围出图并返回元数据；`officecli_deliver` 仅在源文件目录或其子目录独占另存新文件，绝不覆盖已有文件；
 - `officecli_close`：只读任务立即清理临时副本；编辑任务按 `cleanupMode`（`off`/`auto`/`on`）与三道安全闸门决定清理或保留工作目录；
 - `officecli_list`、`officecli_exec`（受控 CLI 兜底）同样可用；
 - `officecli_replace` 是**额外的授权出口**，不在默认工作流内：需要 `confirm: true` 且宿主批准（独立 MCP 还需显式 `--allow-replace`），仅 Windows 回收站事务可用，非 Windows 或不支持回收站时返回 `recycle-unavailable`，绝不以永久删除兜底。
+
+### DOCX 文字直接格式（`formatDetail`）
+
+`officecli_read` 的 `formatDetail` 可选 `basic`（默认）或 `direct`。默认 `basic` 与旧输出完全一致；`includeFormatting: false` 绝对优先，即使同时传入 `formatDetail: "direct"`，插件附加在普通文字 segment 上的格式字段（旧 `basic` 字段与 `format`）都不输出。`includeFormatting: false` 只控制这些普通文字 segment 字段，不清除原生 `query` 命中字段或段落属性（如 `style`/`align`/`headingLevel` 等）。`direct` 仅支持 DOCX 的 `content`/`node`/`query` 文字读取：其他格式显式请求 `direct` 返回 `unsupported-format`，DOCX 的 `outline`/`equations` 显式请求返回 `unsupported-scope`。
+
+`direct` 在原有顶层 `bold`/`italic`/`color`/`fill`/`highlight` 字段之外，为每个文字 segment 附加 `format`：
+
+- `format.characterStyle`：run 的 `w:rStyle` 字符样式引用（仅引用，不展开继承）；
+- `format.direct`：仅包含该 run 的 `w:rPr` 上显式声明的直接属性，未声明的键缺省；元素与属性只读取 `w` 命名空间（扩展命名空间属性如 `x:val`/`x:color` 忽略）：
+  - `bold`/`italic`/`strike`/`doubleStrike`/`boldCs`/`italicCs`：显式 true 或 false，`boldCs`/`italicCs` 与 `bold`/`italic` 分离；开关省略 `val` 时为 true，接受 `1`/`true`/`on` 与 `0`/`false`/`off`，其他非法值不输出；
+  - `color`：`#RRGGBB` 或 `auto`；
+  - `shading`：仅当存在 `w:shd` 时才给出 `{ pattern, fill, color }`（`pattern` 为 `w:val`，`fill`/`color` 归一为 `#RRGGBB` 或 `auto`，缺失属性省略），不会由 `highlight` 伪造底纹；`highlight` 单独保留；
+  - `underline`：`{ style, color }`；`style` 仅取显式 `w:u/@w:val`（不补默认 `single`），`color` 归一为 `#RRGGBB` 或 `auto`；没有任何有效属性时省略 `underline`，仅有显式颜色时输出 `{ color }`；
+  - `fonts`：`{ ascii, hAnsi, eastAsia, cs }`；`fontSizePt`/`fontSizeCsPt` 由 `w:sz`/`w:szCs` 半磅换算，仅接受正十进制安全整数（`0x20`、`23.5`、`0` 等忽略）；`verticalAlign` 为 `w:vertAlign` 原值（如 `subscript`/`superscript`/`baseline`）。
+
+直接格式只描述 run 上的直接声明，不计算段落样式、字符样式或文档默认值的继承结果；需要继承后的最终样式时请另行解析样式部件。
+
+`query` 的段落增强依赖可唯一定位的段落路径；`w:sdt` 内外可能出现同名段落，因此 `direct` 的 `query` 仅可靠支持可唯一定位的段落，此时建议改用 `content` 按文档顺序读取。
 
 ### 取消请求与交付结果
 
