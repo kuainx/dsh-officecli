@@ -14,9 +14,14 @@ import { fail } from '../errors.js';
 import { sha256File } from '../paths.js';
 import type { Task } from '../tasks.js';
 import { readRunFormat, type SegmentFormat } from './format.js';
-import { createStyleResolver, type StyleResolver } from './styles.js';
+import { createStyleResolver, type StyleCatalogResult, type StyleResolver } from './styles.js';
 import { createThemeResolver, type ThemePartState, type ThemeResolver } from './theme.js';
 import type { FormatDetail } from '../requests.js';
+import {
+  readDirectOutlineLevel,
+  type ParagraphDetail,
+  type ParagraphResolution,
+} from './paragraph.js';
 import {
   A_NS,
   M_NS,
@@ -87,6 +92,8 @@ export interface Block {
   style?: string;
   headingLevel?: number;
   align?: string;
+  /** 仅 paragraphDetail 显式请求时附加；basic/direct 旧快照不出现。 */
+  paragraphFormat?: ParagraphResolution;
   segments?: Segment[];
   annotatedPreview?: string;
   equationId?: string;
@@ -638,6 +645,13 @@ function parseRels(
   sourcePart: string,
   label: string,
 ): Array<{ id: string; type: string; target: string }> {
+  const criticalTypes = new Set([
+    `${R_NS}/officeDocument`,
+    `${R_NS}/header`,
+    `${R_NS}/footer`,
+    `${R_NS}/footnotes`,
+    `${R_NS}/endnotes`,
+  ]);
   const out: Array<{ id: string; type: string; target: string }> = [];
   for (const el of childEls(doc.documentElement)) {
     if (localOf(el) !== 'Relationship') continue;
@@ -647,7 +661,7 @@ function parseRels(
     const rawTarget = anyAttr(el, 'Target') ?? '';
     if (mode && mode.toLowerCase() === 'external') {
       // 只拒绝关键结构关系外部化；普通外部超链接等不解析也不阻断读取。
-      if (/\/(officeDocument|header|footer|footnotes|endnotes)$/i.test(type)) {
+      if (criticalTypes.has(type)) {
         throw fail('external-relationship', `关键关系 ${type} 不得指向外部目标：${label}`);
       }
       continue;
@@ -748,6 +762,54 @@ function tableHasStyle(tbl: XmlNodeLike): boolean {
   if (!tblStyle) return false;
   const value = attr(tblStyle, 'val');
   return value !== undefined && value.trim() !== '';
+}
+
+function wChild(parent: XmlNodeLike, local: string): XmlNodeLike | undefined {
+  return childEls(parent).find((e) => nsOf(e) === W_NS && localOf(e) === local);
+}
+
+/**
+ * paragraphFormat 惰性属性：indexDocx 不解析全篇段落，只有读取视图真正展开该块时才计算。
+ * getter 只闭包当前段落、其 pPr 与解析器，不捕获 IndexBuilder / walker。
+ */
+function defineLazyParagraphFormat(
+  block: Block,
+  pPr: XmlNodeLike | undefined,
+  context: { paragraphStyle?: string; detail: ParagraphDetail },
+  resolver: StyleResolver,
+): void {
+  let resolved = false;
+  let cached: ParagraphResolution | undefined;
+  Object.defineProperty(block, 'paragraphFormat', {
+    enumerable: true,
+    configurable: true,
+    get(): ParagraphResolution {
+      if (!resolved) {
+        cached = resolver.resolveParagraph(pPr, context);
+        resolved = true;
+      }
+      return cached as ParagraphResolution;
+    },
+  });
+}
+
+/**
+ * 标题识别顺序：直接 outlineLvl（9 关闭）→ 继承 outlineLvl（9 关闭）→ 样式名/ID 链。
+ * 无解析器（如仅取 paraId 的内部索引）保留旧结果。
+ */
+function resolveHeadingLevel(
+  pPr: XmlNodeLike | undefined,
+  paragraphStyle: string | undefined,
+  resolver: StyleResolver | undefined,
+  legacy: number | undefined,
+): number | undefined {
+  if (!resolver) return legacy;
+  const direct = readDirectOutlineLevel(pPr);
+  if (direct !== undefined) {
+    // 显式 9 是正文：即使样式名/继承带标题级别也必须关闭。
+    return direct >= 0 && direct <= 8 ? direct + 1 : undefined;
+  }
+  return resolver.headingLevel(paragraphStyle);
 }
 
 interface RunFormatContext {
@@ -870,6 +932,7 @@ class IndexBuilder {
   readonly partLabel: string;
   private readonly detail: FormatDetail;
   private readonly resolver: StyleResolver | undefined;
+  private readonly paragraphDetail: ParagraphDetail | undefined;
 
   constructor(
     docRoot: XmlNodeLike,
@@ -877,12 +940,14 @@ class IndexBuilder {
     partLabel: string,
     detail: FormatDetail = 'basic',
     resolver?: StyleResolver,
+    paragraphDetail?: ParagraphDetail,
   ) {
     this.docRoot = docRoot;
     this.part = part;
     this.partLabel = partLabel;
     this.detail = detail;
     this.resolver = resolver;
+    this.paragraphDetail = paragraphDetail;
   }
 
   private addEquation(
@@ -1090,6 +1155,7 @@ class IndexBuilder {
       else this.paraIds[paraId] = logicalPath;
     }
     const props = paragraphProps(p);
+    const pPr = wChild(p, 'pPr');
     const segments: Segment[] = [];
     const counters = {
       oMath: new Map<string, number>(),
@@ -1118,7 +1184,20 @@ class IndexBuilder {
     };
     if (props.style) block.style = props.style;
     if (props.align) block.align = props.align;
-    if (props.headingLevel) block.headingLevel = props.headingLevel;
+    const headingLevel = resolveHeadingLevel(
+      pPr,
+      props.paragraphStyle,
+      this.resolver,
+      props.headingLevel,
+    );
+    if (headingLevel) block.headingLevel = headingLevel;
+    if (this.paragraphDetail !== undefined && this.resolver) {
+      const context: { paragraphStyle?: string; detail: ParagraphDetail } = {
+        detail: this.paragraphDetail,
+      };
+      if (props.paragraphStyle !== undefined) context.paragraphStyle = props.paragraphStyle;
+      defineLazyParagraphFormat(block, pPr, context, this.resolver);
+    }
     return block;
   }
 
@@ -1386,6 +1465,8 @@ function naturalCompare(a: string, b: string): number {
 export interface IndexDocxOptions {
   /** 默认 basic：只解析旧字段；direct/effective/full 附加对应粒度的文字格式。 */
   formatDetail?: FormatDetail;
+  /** 独立 opt-in：段落 w:pPr 继承；不影响 run formatDetail 与旧索引字段。 */
+  paragraphDetail?: ParagraphDetail;
 }
 
 /** 按主文档 /styles 关系在已读 ZIP 中取样式部件；缺失或异常时有界降级，绝不二次解压。 */
@@ -1393,17 +1474,18 @@ function loadStyleResolver(
   rels: Array<{ id: string; type: string; target: string }>,
   optionalEntry: (name: string) => Buffer | undefined,
   theme?: ThemeResolver,
+  extraWarnings: string[] = [],
 ): StyleResolver {
   const rel = rels.find((r) => r.type === `${R_NS}/styles`);
-  if (!rel) return createStyleResolver(undefined, 'missing', theme);
+  if (!rel) return createStyleResolver(undefined, 'missing', theme, extraWarnings);
   const bytes = optionalEntry(rel.target);
-  if (!bytes) return createStyleResolver(undefined, 'missing', theme);
+  if (!bytes) return createStyleResolver(undefined, 'missing', theme, extraWarnings);
   try {
     const doc = parseXmlStrict(bytes, rel.target);
-    return createStyleResolver(doc.documentElement as XmlNodeLike, 'ok', theme);
+    return createStyleResolver(doc.documentElement as XmlNodeLike, 'ok', theme, extraWarnings);
   } catch {
     // 异常样式部件不阻断正文读取：有界降级为 partial。
-    return createStyleResolver(undefined, 'invalid', theme);
+    return createStyleResolver(undefined, 'invalid', theme, extraWarnings);
   }
 }
 
@@ -1447,7 +1529,7 @@ export async function indexDocx(
   if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
   const rootRelsDoc = parseXmlStrict(rootRelsBytes, '_rels/.rels');
   const rootRels = parseRels(rootRelsDoc, '', '_rels/.rels');
-  const officeRel = rootRels.find((r) => r.type.endsWith('/officeDocument'));
+  const officeRel = rootRels.find((r) => r.type === `${R_NS}/officeDocument`);
   if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
   const mainPart = officeRel.target;
 
@@ -1461,6 +1543,7 @@ export async function indexDocx(
   if (!body) throw fail('invalid-docx', '主文档缺少 w:body');
 
   const detail: FormatDetail = options?.formatDetail ?? 'basic';
+  const paragraphDetail = options?.paragraphDetail;
   // 发现页眉页脚/脚注尾注与样式部件；外部关系或越界目标直接拒绝。
   const mainRelsBytes = optionalEntry(relsPathFor(mainPart));
   const rels = mainRelsBytes
@@ -1471,10 +1554,21 @@ export async function indexDocx(
       )
     : [];
   const themed = detail === 'effective' || detail === 'full';
-  const resolver = themed
-    ? loadStyleResolver(rels, optionalEntry, loadThemeResolver(rels, optionalEntry))
-    : undefined;
-  const builder = new IndexBuilder(mainDoc, '/document', '/document', detail, resolver);
+  // 标题识别在 basic 下也需要样式（不读取主题）；主题只为 effective/full 载荷按需加载。
+  const paragraphThemed = paragraphDetail === 'effective' || paragraphDetail === 'full';
+  const resolver = loadStyleResolver(
+    rels,
+    optionalEntry,
+    themed || paragraphThemed ? loadThemeResolver(rels, optionalEntry) : undefined,
+  );
+  const builder = new IndexBuilder(
+    mainDoc,
+    '/document',
+    '/document',
+    detail,
+    resolver,
+    paragraphDetail,
+  );
   const blocks = builder.processBodyContainer(body);
 
   const byKind = {
@@ -1484,16 +1578,16 @@ export async function indexDocx(
     endnotes: [] as string[],
   };
   for (const rel of rels) {
-    if (rel.type.endsWith('/header')) byKind.header.push(rel.target);
-    else if (rel.type.endsWith('/footer')) byKind.footer.push(rel.target);
-    else if (rel.type.endsWith('/footnotes')) byKind.footnotes.push(rel.target);
-    else if (rel.type.endsWith('/endnotes')) byKind.endnotes.push(rel.target);
+    if (rel.type === `${R_NS}/header`) byKind.header.push(rel.target);
+    else if (rel.type === `${R_NS}/footer`) byKind.footer.push(rel.target);
+    else if (rel.type === `${R_NS}/footnotes`) byKind.footnotes.push(rel.target);
+    else if (rel.type === `${R_NS}/endnotes`) byKind.endnotes.push(rel.target);
   }
   const dedupe = (arr: string[]): string[] => [...new Set(arr)].sort(naturalCompare);
   for (const [idx, target] of dedupe(byKind.header).entries()) {
     const label = `/header[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver);
+    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver, paragraphDetail);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1503,7 +1597,7 @@ export async function indexDocx(
   for (const [idx, target] of dedupe(byKind.footer).entries()) {
     const label = `/footer[${idx + 1}]`;
     const doc = parseXmlStrict(getEntry(target), target);
-    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver);
+    const partBuilder = new IndexBuilder(doc, label, label, detail, resolver, paragraphDetail);
     const partBlocks: Block[] = [];
     partBuilder.processPartRoot(doc.documentElement as XmlNodeLike, label, partBlocks);
     builder.partsOut[label] = partBlocks;
@@ -1520,7 +1614,14 @@ export async function indexDocx(
     const mergedDocs: XmlNodeLike[] = [];
     for (const target of targets) {
       const doc = parseXmlStrict(getEntry(target), target);
-      const partBuilder = new IndexBuilder(doc, `/${kind}`, `/${kind}`, detail, resolver);
+      const partBuilder = new IndexBuilder(
+        doc,
+        `/${kind}`,
+        `/${kind}`,
+        detail,
+        resolver,
+        paragraphDetail,
+      );
       const partBlocks = partBuilder.processFootnoteRoot(doc.documentElement as XmlNodeLike, kind);
       mergedBlocks = mergedBlocks.concat(partBlocks);
       mergedEqs = mergedEqs.concat(partBuilder.equations);
@@ -1550,6 +1651,112 @@ export async function indexDocx(
   };
 }
 
+export interface DocxStyleCatalogOptions {
+  styleId?: string;
+  styleType?: string;
+  styleName?: string;
+  includeFormatting: boolean;
+  start: number;
+  limit: number;
+}
+
+/** 收集内容部件中 W_NS 的段落/字符/表格样式引用；只认 val，不猜测样式是否存在。 */
+export function collectStyleReferenceIds(root: XmlNodeLike): Set<string> {
+  const out = new Set<string>();
+  const stack: XmlNodeLike[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop() as XmlNodeLike;
+    if (nsOf(node) === W_NS) {
+      const local = localOf(node);
+      if (local === 'pStyle' || local === 'rStyle' || local === 'tblStyle') {
+        const value = attr(node, 'val');
+        if (value !== undefined && value.trim() !== '') out.add(value);
+      }
+    }
+    for (const child of childEls(node)) stack.push(child);
+  }
+  return out;
+}
+
+/**
+ * 读取样式目录：样式定义来自主文档 styles 关系，inUse.direct 扫描正文、页眉页脚、
+ * 脚注尾注与批注；缺失/异常样式部件沿用 StyleResolver 的有界降级。内容部件损坏时
+ * 跳过该部件的引用扫描，不阻断样式目录读取。
+ */
+export async function readDocxStyles(
+  t: Task,
+  options: DocxStyleCatalogOptions,
+): Promise<StyleCatalogResult> {
+  const zip = await readZipXmlEntries(t.workFile);
+  const optionalEntry = (name: string): Buffer | undefined => zip.entries.get(name.toLowerCase());
+  const getEntry = (name: string): Buffer => {
+    const b = optionalEntry(name);
+    if (!b) throw fail('missing-part', `DOCX 缺少部件：${name}`);
+    return b;
+  };
+  const rootRelsBytes = optionalEntry('_rels/.rels');
+  if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
+  const rootRels = parseRels(parseXmlStrict(rootRelsBytes, '_rels/.rels'), '', '_rels/.rels');
+  const officeRel = rootRels.find((r) => r.type === `${R_NS}/officeDocument`);
+  if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
+  const mainPart = officeRel.target;
+  const mainDoc = parseXmlStrict(getEntry(mainPart), mainPart);
+  const mainRoot = mainDoc.documentElement as XmlNodeLike;
+  if (!(nsOf(mainRoot) === W_NS && localOf(mainRoot) === 'document')) {
+    throw fail('invalid-docx', '主文档根元素不是 w:document');
+  }
+  const referenced = collectStyleReferenceIds(mainRoot);
+  const contentWarnings: string[] = [];
+  const mainRelsBytes = optionalEntry(relsPathFor(mainPart));
+  const rels = mainRelsBytes
+    ? parseRels(
+        parseXmlStrict(mainRelsBytes, relsPathFor(mainPart)),
+        mainPart,
+        relsPathFor(mainPart),
+      )
+    : [];
+  const contentRelTypes = new Set([
+    `${R_NS}/header`,
+    `${R_NS}/footer`,
+    `${R_NS}/footnotes`,
+    `${R_NS}/endnotes`,
+    `${R_NS}/comments`,
+  ]);
+  const seenContentTargets = new Set<string>();
+  for (const rel of rels) {
+    if (!contentRelTypes.has(rel.type)) continue;
+    const targetKey = rel.target.toLowerCase();
+    // 同一部件被多个关系重复引用时只解析一次；失败也计入去重，避免重复告警/重复解析。
+    if (seenContentTargets.has(targetKey)) continue;
+    seenContentTargets.add(targetKey);
+    const bytes = optionalEntry(rel.target);
+    if (!bytes) {
+      contentWarnings.push(`content-part-missing:${targetKey}`);
+      continue;
+    }
+    try {
+      const doc = parseXmlStrict(bytes, rel.target);
+      for (const id of collectStyleReferenceIds(doc.documentElement as XmlNodeLike)) {
+        referenced.add(id);
+      }
+    } catch {
+      // 内容部件异常不影响样式定义与目录；该部件的引用无法计入，但目录须标记 partial。
+      contentWarnings.push(`content-part-invalid:${targetKey}`);
+    }
+  }
+  const theme = options.includeFormatting ? loadThemeResolver(rels, optionalEntry) : undefined;
+  const resolver = loadStyleResolver(rels, optionalEntry, theme, contentWarnings);
+  return resolver.listStyles({
+    referenced,
+    ...(options.styleId !== undefined ? { styleId: options.styleId } : {}),
+    ...(options.styleType !== undefined ? { styleType: options.styleType } : {}),
+    ...(options.styleName !== undefined ? { styleName: options.styleName } : {}),
+    includeFormatting: options.includeFormatting,
+    start: options.start,
+    limit: options.limit,
+  });
+}
+
 /**
  * 读取主文档段落的 w14:paraId → T10 逻辑路径映射。
  *
@@ -1561,7 +1768,7 @@ export async function readDocxParaIds(file: string): Promise<Record<string, stri
   const rootRelsBytes = zip.entries.get('_rels/.rels');
   if (!rootRelsBytes) throw fail('invalid-docx', 'DOCX 缺少 _rels/.rels');
   const rootRels = parseRels(parseXmlStrict(rootRelsBytes, '_rels/.rels'), '', '_rels/.rels');
-  const officeRel = rootRels.find((r) => r.type.endsWith('/officeDocument'));
+  const officeRel = rootRels.find((r) => r.type === `${R_NS}/officeDocument`);
   if (!officeRel) throw fail('invalid-docx', 'DOCX 缺少 officeDocument 关系');
   const mainPart = officeRel.target;
   const mainBytes = zip.entries.get(mainPart.toLowerCase());

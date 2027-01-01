@@ -29,6 +29,7 @@ import { verifyFormulas } from './formulas.mjs';
 import { verifyNativeOmml } from './native-omml.mjs';
 import { verifyStyleInheritance } from './style-inheritance.mjs';
 import { verifyThemeStyles } from './theme-styles.mjs';
+import { checkParagraphStyles } from '../fixtures/paragraph-styles.mjs';
 import { verifyTextStyles } from './text-styles.mjs';
 import { verifyFormatStyles } from './format-styles.mjs';
 
@@ -413,6 +414,40 @@ async function runVersion(versionRoot, binPath, label, env, cliEnv, manifest) {
     await verifyTextStyles(call, await stageValidatedFixture(DOCUMENT_FIXTURES.styles));
     await verifyStyleInheritance(call, await stageValidatedFixture(DOCUMENT_FIXTURES.inheritance));
     await verifyThemeStyles(call, await stageValidatedFixture(DOCUMENT_FIXTURES.themeStyles));
+    const paragraphInput = await stageValidatedFixture(DOCUMENT_FIXTURES.paragraphStyles);
+    const { taskId: task } = (
+      await call('officecli_open', { path: paragraphInput.path, mode: 'read' })
+    ).data;
+    try {
+      await checkParagraphStyles(
+        async (args) => (await call('officecli_read', { task, ...args })).data,
+      );
+      const { results } = (
+        await call('officecli_read', {
+          task,
+          scope: 'query',
+          selector: 'paragraph',
+          paragraphDetail: 'effective',
+        })
+      ).data;
+      check(results.length === 7, '段落样式样本应查询到七个段落');
+      for (const [i, level] of [0, undefined, 1, 9, 0, 2, undefined].entries()) {
+        const hit = results.find((item) => item.path === `/body/p[${i + 1}]`);
+        check(
+          hit?.paragraphFormat?.effective?.outlineLevel === level &&
+            hit?.paragraphFormat &&
+            hit.headingLevel === (level === undefined || level === 9 ? undefined : level + 1),
+          `第 ${i + 1} 段的查询标题或大纲级别与段落定义不一致`,
+        );
+      }
+    } finally {
+      await call('officecli_close', { task });
+    }
+    check(
+      (await sha256File(paragraphInput.path)) === paragraphInput.sha256,
+      '段落样式输入哈希变化',
+    );
+    out('Word 段落样式：目录、段落来源、标题继承与正文覆盖通过');
     const chinese = await verifyFormulas(
       call,
       await stageValidatedFixture(DOCUMENT_FIXTURES.chinese),

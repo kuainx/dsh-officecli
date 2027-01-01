@@ -63,7 +63,13 @@ export interface DirectFormat {
 
 export type FormatResolution = 'complete' | 'partial';
 
-export type FormatSourceKind = 'documentDefaults' | 'paragraphStyle' | 'characterStyle' | 'direct';
+export type FormatSourceKind =
+  | 'documentDefaults'
+  | 'paragraphStyle'
+  | 'characterStyle'
+  | 'tableStyle'
+  | 'numberingStyle'
+  | 'direct';
 
 /** 单个字段/字体槽位最终取值的来源；styleId 仅在样式来源时给出。 */
 export interface FormatSource {
@@ -128,7 +134,7 @@ function valueAttr(node: XmlNodeLike, name: string): string | undefined {
 }
 
 /** 归一化 OOXML 颜色为 `#RRGGBB` 或 `auto`；无法识别时返回 undefined。 */
-function normalizeColor(value: string | undefined): string | undefined {
+export function normalizeColor(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const raw = value.trim();
   if (raw === '') return undefined;

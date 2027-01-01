@@ -2,12 +2,14 @@
 import type { BatchItem, Json } from './cli.js';
 import { fail } from './errors.js';
 
-export type ReadScope = 'outline' | 'content' | 'node' | 'equations' | 'query';
+export type ReadScope = 'outline' | 'content' | 'node' | 'equations' | 'query' | 'styles';
 /**
  * DOCX 文本格式读取粒度：basic 保持旧字段；direct 额外输出显式直接字符格式；
  * effective 输出继承后的有效格式；full 在 effective 基础上再给出直接格式、字符样式与来源。
  */
 export type FormatDetail = 'basic' | 'direct' | 'effective' | 'full';
+/** 段落 w:pPr 继承读取粒度；独立于 run 的 formatDetail。 */
+export type ParagraphDetail = 'direct' | 'effective' | 'full';
 /** 读取视图：structured（默认，兼容旧输出）或 compact（仅 DOCX content/node 的紧凑概览）。 */
 export type ReadView = 'structured' | 'compact';
 export type PreviewMode = 'pages' | 'grid' | 'range';
@@ -82,6 +84,13 @@ export interface ReadReq {
   includeFormatting?: boolean;
   includeOmml?: boolean;
   formatDetail?: FormatDetail;
+  paragraphDetail?: ParagraphDetail;
+  /** scope:"styles"：样式 ID 精确定位/过滤。 */
+  styleId?: string;
+  /** scope:"styles"：样式类型过滤。 */
+  styleType?: string;
+  /** scope:"styles"：样式显示名大小写不敏感子串过滤。 */
+  styleName?: string;
 }
 
 export interface EditReq {
@@ -189,8 +198,10 @@ const sProps = (description: string): Record<string, unknown> => ({
   additionalProperties: true,
 });
 
-const READ_SCOPES = ['outline', 'content', 'node', 'equations', 'query'] as const;
+const READ_SCOPES = ['outline', 'content', 'node', 'equations', 'query', 'styles'] as const;
 const FORMAT_DETAILS = ['basic', 'direct', 'effective', 'full'] as const;
+const PARAGRAPH_DETAILS = ['direct', 'effective', 'full'] as const;
+const STYLE_TYPES = ['paragraph', 'character', 'table', 'numbering'] as const;
 const READ_VIEWS = ['structured', 'compact'] as const;
 const PREVIEW_MODES = ['pages', 'grid', 'range'] as const;
 const PREVIEW_BACKENDS = ['auto', 'word-com', 'libreoffice', 'html'] as const;
@@ -319,6 +330,16 @@ export const REQUEST_SCHEMAS: Readonly<Record<RequestKind, InputSchema>> = {
         FORMAT_DETAILS,
         'DOCX 文本格式读取粒度：basic（默认，兼容旧输出）、direct（显式直接格式与字符样式引用）、effective（docDefaults/段落样式/字符样式/直接格式继承后的有效格式，按主文档 theme/settings 解析主题颜色、明暗变换、主题字体及底纹/下划线，附 resolution 与 warnings）、full（effective 之外再给出 direct、characterStyle 与逐字段 sources，主题值来源保留 theme 元数据）；均含字符间距/缩放/大小写/隐藏等高级字段。未解析主题（含显式空白引用/映射、settings 关系缺目标部件）以 theme-not-resolved:<field>:<reason> 诊断且不将 fallback 当有效值；caps 与 smallCaps 互斥冲突告警 caps-smallcaps-conflict；query 仅可靠支持可唯一定位的段落；includeFormatting:false 优先，不输出插件附加的普通文字 segment 格式字段，但保留原生 query 字段与段落属性',
       ),
+      paragraphDetail: sEnum(
+        PARAGRAPH_DETAILS,
+        'DOCX 段落 w:pPr 继承粒度（独立 opt-in，仅 content/node/query 段落）：direct 给显式直接项；effective 给 docDefaults/默认或显式段落样式 basedOn 链/直接项合并后的有效段落格式与 resolution/warnings；full 再附 direct 与逐字段 sources。首行/悬挂、left/start、right/end 跨层互斥，制表位按位置合并并应用 clear。includeFormatting:false 优先省略 paragraphFormat；与 view:"compact" 冲突；非 DOCX 或 outline/equations/styles 不支持（includeFormatting:false 时不校验）。styleId/styleType/styleName 仅用于 scope:"styles"。',
+      ),
+      styleId: sStr('scope:"styles" 时按样式 ID 精确定位/过滤（未命中返回空列表，不报错）'),
+      styleType: sEnum(
+        STYLE_TYPES,
+        'scope:"styles" 时按样式类型过滤：paragraph/character/table/numbering',
+      ),
+      styleName: sStr('scope:"styles" 时按显示名大小写不敏感子串过滤'),
     },
     required: ['task'],
     additionalProperties: false,
@@ -536,6 +557,10 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
     'includeFormatting',
     'includeOmml',
     'formatDetail',
+    'paragraphDetail',
+    'styleId',
+    'styleType',
+    'styleName',
   ]);
   const req: ReadReq = { task: parseTaskField(tool, obj) };
   const scope = optEnum(tool, obj, 'scope', READ_SCOPES);
@@ -556,6 +581,14 @@ function parseReadReq(tool: string, input: unknown): ReadReq {
   if (includeOmml !== undefined) req.includeOmml = includeOmml;
   const formatDetail = optEnum(tool, obj, 'formatDetail', FORMAT_DETAILS);
   if (formatDetail !== undefined) req.formatDetail = formatDetail;
+  const paragraphDetail = optEnum(tool, obj, 'paragraphDetail', PARAGRAPH_DETAILS);
+  if (paragraphDetail !== undefined) req.paragraphDetail = paragraphDetail;
+  const styleId = optString(tool, obj, 'styleId', { nonEmpty: true });
+  if (styleId !== undefined) req.styleId = styleId;
+  const styleType = optEnum(tool, obj, 'styleType', STYLE_TYPES);
+  if (styleType !== undefined) req.styleType = styleType;
+  const styleName = optString(tool, obj, 'styleName', { nonEmpty: true });
+  if (styleName !== undefined) req.styleName = styleName;
   return req;
 }
 

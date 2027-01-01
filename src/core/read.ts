@@ -11,11 +11,12 @@
  */
 import { fail, throwIfAborted } from './errors.js';
 import type { Json } from './cli.js';
-import type { FormatDetail, ReadScope, ReadView, Req } from './requests.js';
+import type { FormatDetail, ParagraphDetail, ReadScope, ReadView, Req } from './requests.js';
 import type { Task } from './tasks.js';
 import {
   indexDocx,
   normalizeParaIdPath,
+  readDocxStyles,
   readDocxParaIds,
   type Block,
   type DocIndex,
@@ -23,6 +24,9 @@ import {
   type Location,
   type Segment,
 } from './docx/index.js';
+import type { DirectFormat, FormatResolution } from './docx/format.js';
+import type { StyleCatalogEntry } from './docx/styles.js';
+import type { ParagraphFormat, ParagraphResolution } from './docx/paragraph.js';
 import { OfficeCliFormulaConverter, roundTrip, type RoundTrip } from './docx/converter.js';
 import { compareFormula, type Verdict } from './docx/compare.js';
 import {
@@ -36,7 +40,14 @@ import { normalizeFormat } from './paths.js';
 const DEFAULT_START = 1;
 const DEFAULT_LIMIT = 30;
 const MAX_LIMIT = 100;
-const VALID_SCOPES: readonly ReadScope[] = ['outline', 'content', 'node', 'equations', 'query'];
+const VALID_SCOPES: readonly ReadScope[] = [
+  'outline',
+  'content',
+  'node',
+  'equations',
+  'query',
+  'styles',
+];
 const LOSSY_PREVIEW_NOTE = '有损 LaTeX 预览，仅供参考；结构或样式以 omml 为准';
 
 export interface OutlineHeading {
@@ -84,6 +95,7 @@ export interface ReadBlock {
   xpath?: string;
   style?: string;
   headingLevel?: number;
+  paragraphFormat?: ParagraphResolution;
   align?: string;
   segments?: ReadSegment[];
   annotatedPreview?: string;
@@ -126,6 +138,11 @@ export interface ReadResult {
   blockEquationCount?: number;
   inlineEquationCount?: number;
   headings?: OutlineHeading[];
+  totalStyles?: number;
+  styles?: StyleCatalogEntry[];
+  docDefaults?: { paragraph?: ParagraphFormat; run?: DirectFormat };
+  resolution?: FormatResolution;
+  warnings?: string[];
 }
 
 export type Overview =
@@ -149,6 +166,7 @@ interface EnhanceOptions {
   includeFormatting: boolean;
   includeOmml: boolean;
   formatDetail: FormatDetail;
+  paragraphDetail?: ParagraphDetail;
 }
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -195,6 +213,8 @@ function requireSelector(req: Req<'read'>): string {
 
 function enhanceOptions(req: Req<'read'>): EnhanceOptions {
   const includeFormatting = req.includeFormatting !== false;
+  const paragraphDetail =
+    includeFormatting && isParagraphDetail(req.paragraphDetail) ? req.paragraphDetail : undefined;
   return {
     includeFormatting,
     includeOmml: req.includeOmml === true,
@@ -202,12 +222,17 @@ function enhanceOptions(req: Req<'read'>): EnhanceOptions {
     // segment 格式字段（旧 basic 字段与 format）；不影响原生 query 命中字段或段落属性。
     formatDetail:
       includeFormatting && isDetailedFormat(req.formatDetail) ? req.formatDetail : 'basic',
+    ...(paragraphDetail !== undefined ? { paragraphDetail } : {}),
   };
 }
 
 function isDetailedFormat(
   value: FormatDetail | undefined,
 ): value is 'direct' | 'effective' | 'full' {
+  return value === 'direct' || value === 'effective' || value === 'full';
+}
+
+function isParagraphDetail(value: ParagraphDetail | undefined): value is ParagraphDetail {
   return value === 'direct' || value === 'effective' || value === 'full';
 }
 
@@ -464,40 +489,33 @@ function enhanceBlocks(
   return blocks.map((block) => enhanceBlock(block, states, opts));
 }
 
-function findBlockInTree(blocks: Block[], target: string): Block | undefined {
-  for (const block of blocks) {
-    if (block.path === target) return block;
-    if (block.children && block.children.length > 0) {
-      const hit = findBlockInTree(block.children, target);
-      if (hit) return hit;
-    }
-  }
-  return undefined;
+interface BlockLookup {
+  blocks?: Block[];
+  first?: Block;
+  ambiguous: boolean;
 }
 
-function lookupBlocks(index: DocIndex, target: string): Block[] | undefined {
-  if (target === '/body' || target === '/document') return index.blocks;
+function lookupBlocks(index: DocIndex, target: string): BlockLookup {
+  if (target === '/body' || target === '/document')
+    return { blocks: index.blocks, ambiguous: false };
   const directPart = index.parts[target];
-  if (directPart) return directPart;
-  const inBody = findBlockInTree(index.blocks, target);
-  if (inBody) return [inBody];
+  if (directPart) return { blocks: directPart, ambiguous: false };
+  // 唯一路径索引：w:sdt 等容器内的段落可能复用同一 /body/p[N] 路径，不能取首项增强。
+  const matches: Block[] = [];
+  collectBlocksByPath(index.blocks, target, matches);
   for (const [key, blocks] of Object.entries(index.parts)) {
     if (key === '/document') continue;
-    const hit = findBlockInTree(blocks, target);
-    if (hit) return [hit];
+    collectBlocksByPath(blocks, target, matches);
   }
-  return undefined;
+  if (matches.length > 1) return { first: matches[0], ambiguous: true };
+  if (matches.length === 1) return { blocks: matches, ambiguous: false };
+  return { ambiguous: false };
 }
 
-/** 全索引逻辑路径计数：正文/parts 同对象不重计，公式只按 index.equations 计一次。 */
-function collectCompactAmbiguousPaths(index: DocIndex): Set<string> {
-  const counts = new Map<string, number>();
-  const add = (path: string): void => {
-    counts.set(path, (counts.get(path) ?? 0) + 1);
-  };
+function visitDocumentBlocks(index: DocIndex, accept: (block: Block) => void): void {
   const visit = (blocks: Block[]): void => {
     for (const block of blocks) {
-      if (block.type !== 'equation') add(block.path);
+      accept(block);
       if (block.children && block.children.length > 0) visit(block.children);
     }
   };
@@ -507,6 +525,17 @@ function collectCompactAmbiguousPaths(index: DocIndex): Set<string> {
     if (part === '/document') continue;
     visit(blocks);
   }
+}
+
+/** 全索引逻辑路径计数：正文/parts 同对象不重计，公式只按 index.equations 计一次。 */
+function collectCompactAmbiguousPaths(index: DocIndex): Set<string> {
+  const counts = new Map<string, number>();
+  const add = (path: string): void => {
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+  };
+  visitDocumentBlocks(index, (block) => {
+    if (block.type !== 'equation') add(block.path);
+  });
   for (const equation of index.equations) add(equation.path);
   return new Set([...counts].filter(([, count]) => count > 1).map(([path]) => path));
 }
@@ -566,7 +595,10 @@ async function readDocxQuery(
   options: EnhanceOptions,
   signal?: AbortSignal,
 ): Promise<ReadResult> {
-  const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
+  const index = await indexDocx(t, undefined, {
+    formatDetail: options.formatDetail,
+    ...(options.paragraphDetail !== undefined ? { paragraphDetail: options.paragraphDetail } : {}),
+  });
   const states = await loadFormulaStates(t, index, signal);
   throwIfAborted(signal);
   const res = await t.cli.runCommand(t.workFile, 'query', [selector], signal);
@@ -580,19 +612,35 @@ async function readDocxQuery(
     ? await readDocxParaIds(t.workFile).catch(() => ({}) as Record<string, string>)
     : {};
   const results: Array<Record<string, unknown>> = [];
+  // 批量查询只扫描一次；重复段落路径以 null 标记，不猜测命中的是哪一段。
+  const paragraphs = new Map<string, Block | null>();
+  if (hits.some((hit) => hit.type === 'paragraph')) {
+    visitDocumentBlocks(index, (block) => {
+      if (block.type === 'paragraph') {
+        paragraphs.set(block.path, paragraphs.has(block.path) ? null : block);
+      }
+    });
+  }
   for (const hit of hits) {
     const rawPath = typeof hit.path === 'string' ? hit.path : '';
     const normalizedPath = normalizeParaIdPath(rawPath, paraIds);
     const type = typeof hit.type === 'string' ? hit.type : '';
     if (type === 'paragraph') {
-      const located = lookupBlocks(index, normalizedPath);
-      const rawBlock = located?.length === 1 ? located[0] : undefined;
+      const rawBlock = paragraphs.get(normalizedPath);
       const out: Record<string, unknown> = { ...hit, path: normalizedPath };
       if (rawBlock) {
         const enhanced = enhanceBlock(rawBlock, states, options);
         out.segments = enhanced.segments;
         out.annotatedPreview = enhanced.annotatedPreview;
         out.equations = (enhanced.segments ?? []).filter((seg) => seg.type === 'equation');
+        // 唯一定位的段落以索引结果覆盖/清除原生标题级别；段落格式仅在显式请求时附带。
+        if (rawBlock.headingLevel !== undefined) out.headingLevel = rawBlock.headingLevel;
+        else delete out.headingLevel;
+        if (rawBlock.paragraphFormat !== undefined) {
+          out.paragraphFormat = rawBlock.paragraphFormat;
+        } else {
+          delete out.paragraphFormat;
+        }
       }
       results.push(out);
       continue;
@@ -625,6 +673,29 @@ async function readDocx(
   signal?: AbortSignal,
 ): Promise<ReadResult> {
   if (req.view === 'compact') return await readDocxCompact(t, req, scope, signal);
+  if (scope === 'styles') {
+    const { start, limit } = parsePagination(req);
+    const catalog = await readDocxStyles(t, {
+      ...(req.styleId !== undefined ? { styleId: req.styleId } : {}),
+      ...(req.styleType !== undefined ? { styleType: req.styleType } : {}),
+      ...(req.styleName !== undefined ? { styleName: req.styleName } : {}),
+      includeFormatting: req.includeFormatting !== false,
+      start,
+      limit,
+    });
+    return {
+      scope: 'styles',
+      format: 'docx',
+      start,
+      limit,
+      totalStyles: catalog.totalStyles,
+      hasMore: start - 1 + catalog.styles.length < catalog.totalStyles,
+      resolution: catalog.resolution,
+      ...(catalog.warnings !== undefined ? { warnings: catalog.warnings } : {}),
+      ...(catalog.docDefaults !== undefined ? { docDefaults: catalog.docDefaults } : {}),
+      styles: catalog.styles,
+    };
+  }
   if (scope === 'outline') {
     const index = await indexDocx(t);
     return { scope: 'outline', format: 'docx', ...docxOutlineSummary(index) };
@@ -632,7 +703,12 @@ async function readDocx(
   if (scope === 'content') {
     const { start, limit } = parsePagination(req);
     const options = enhanceOptions(req);
-    const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
+    const index = await indexDocx(t, undefined, {
+      formatDetail: options.formatDetail,
+      ...(options.paragraphDetail !== undefined
+        ? { paragraphDetail: options.paragraphDetail }
+        : {}),
+    });
     const states = await loadFormulaStates(t, index, signal);
     const startIndex = start - 1;
     // 先按页切出原始块再增强，避免为整份文档的所有段落构造读取视图。
@@ -652,8 +728,20 @@ async function readDocx(
   if (scope === 'node') {
     const target = requirePath(req);
     const options = enhanceOptions(req);
-    const index = await indexDocx(t, undefined, { formatDetail: options.formatDetail });
-    const rawBlocks = lookupBlocks(index, target);
+    const index = await indexDocx(t, undefined, {
+      formatDetail: options.formatDetail,
+      ...(options.paragraphDetail !== undefined
+        ? { paragraphDetail: options.paragraphDetail }
+        : {}),
+    });
+    const lookup = lookupBlocks(index, target);
+    if (lookup.ambiguous && options.paragraphDetail !== undefined) {
+      throw fail(
+        'ambiguous-path',
+        `逻辑路径对应多个节点，无法唯一定位段落格式，拒绝猜测：${target}`,
+      );
+    }
+    const rawBlocks = lookup.blocks ?? (lookup.first ? [lookup.first] : undefined);
     if (rawBlocks) {
       const states = await loadFormulaStates(t, index, signal);
       const blocks = enhanceBlocks(rawBlocks, states, options);
@@ -776,6 +864,12 @@ async function readNative(
   format: string,
   signal?: AbortSignal,
 ): Promise<ReadResult> {
+  if (scope === 'styles') {
+    throw fail(
+      'unsupported-scope',
+      `仅 DOCX 支持 scope:"styles"，${format.toUpperCase()} 请使用 outline、content、node 或 query`,
+    );
+  }
   if (scope === 'outline') {
     return { scope: 'outline', format, outline: await nativeOutline(t, signal) };
   }
@@ -850,6 +944,12 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
         `view:"compact" 与 formatDetail:"${req.formatDetail}" 冲突：compact 会自动解析继承与直接格式生成 styleHints；请省略 formatDetail，或改用 view:"structured" 配合 formatDetail:"${req.formatDetail}"`,
       );
     }
+    if (req.paragraphDetail !== undefined) {
+      throw fail(
+        'invalid-argument',
+        `view:"compact" 与 paragraphDetail:"${req.paragraphDetail}" 冲突：compact 只输出样式提示，不返回段落格式对象；请省略 paragraphDetail，或改用 view:"structured"`,
+      );
+    }
     if (req.includeOmml === true) {
       throw fail(
         'invalid-argument',
@@ -883,6 +983,22 @@ export async function read(t: Task, req: Req<'read'>, signal?: AbortSignal): Pro
       throw fail(
         'unsupported-scope',
         `formatDetail:"${mode}" 仅支持 DOCX 的 content、node 或 query 文本读取；scope:"${scope}" 不返回文字 segments`,
+      );
+    }
+  }
+  // 段落 w:pPr 继承独立于 run formatDetail；同样以 includeFormatting:false 为最高优先。
+  if (isParagraphDetail(req.paragraphDetail) && req.includeFormatting !== false) {
+    const mode = req.paragraphDetail;
+    if (format !== 'docx') {
+      throw fail(
+        'unsupported-format',
+        `paragraphDetail:"${mode}" 仅支持 DOCX 段落读取；${format ? format.toUpperCase() : '未知格式'} 请省略 paragraphDetail、改用基本读取，或设 includeFormatting:false`,
+      );
+    }
+    if (scope !== 'content' && scope !== 'node' && scope !== 'query') {
+      throw fail(
+        'unsupported-scope',
+        `paragraphDetail:"${mode}" 仅支持 DOCX 的 content、node 或 query 文本读取；scope:"${scope}" 不返回段落格式`,
       );
     }
   }

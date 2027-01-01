@@ -19,10 +19,20 @@ import {
   type DirectFormat,
   type FormatResolution,
   type FormatSource,
+  type FormatSourceKind,
   type FormatSources,
   type SegmentFormat,
 } from './format.js';
 import { createThemeResolver, type ThemeResolver, type ThemeUse } from './theme.js';
+import {
+  ParagraphFormatMerger,
+  readDirectParagraphFormat,
+  readDirectOutlineLevel,
+  type ParagraphDetail,
+  type ParagraphFormat,
+  type ParagraphResolution,
+  type ParagraphSources,
+} from './paragraph.js';
 
 export const MAX_STYLE_DEPTH = 32;
 
@@ -37,15 +47,106 @@ export interface RunFormatContext {
   full?: boolean;
 }
 
+export interface ParagraphResolveContext {
+  /** 段落显式 pStyle；未指定时使用默认段落样式。 */
+  paragraphStyle?: string;
+  detail?: ParagraphDetail;
+}
+
+export interface StyleInUse {
+  /** 正文/页眉页脚/脚注尾注/批注中通过 pStyle/rStyle/tblStyle 直接引用。 */
+  direct: boolean;
+  /** 该 type 实际生效的默认样式定义（不是出现次数）。 */
+  default: boolean;
+  /** 非 direct/default，但被已使用样式经 basedOn/link 闭包引用。 */
+  indirect: boolean;
+}
+
+export interface StyleCatalogEntry {
+  id: string;
+  name?: string;
+  type: string;
+  basedOn?: string;
+  next?: string;
+  link?: string;
+  isDefault: boolean;
+  customStyle: boolean;
+  qFormat: boolean;
+  inUse: StyleInUse;
+  resolution: FormatResolution;
+  warnings?: string[];
+  /** 仅 type 不是 character 且 basedOn 链中存在 pPr 时输出；不含 docDefaults。 */
+  paragraph?: StyleParagraphFormat;
+  /** basedOn 链中存在 rPr 时输出；不含 docDefaults。 */
+  run?: StyleRunFormat;
+}
+
+export interface StyleParagraphFormat {
+  direct?: ParagraphFormat;
+  effective: ParagraphFormat;
+  sources: ParagraphSources;
+}
+
+export interface StyleRunFormat {
+  direct?: DirectFormat;
+  effective: DirectFormat;
+  sources: FormatSources;
+}
+
+export interface StyleFormatResult {
+  paragraph?: StyleParagraphFormat;
+  run?: StyleRunFormat;
+  resolution: FormatResolution;
+  warnings?: string[];
+}
+
+export interface StyleCatalogOptions {
+  /** 内容中直接引用到的样式 ID（pStyle/rStyle/tblStyle）。 */
+  referenced: Iterable<string>;
+  styleId?: string;
+  styleType?: string;
+  styleName?: string;
+  /** false 时省略 docDefaults 与每个样式的 paragraph/run 格式定义。 */
+  includeFormatting: boolean;
+  start: number;
+  limit: number;
+}
+
+export interface StyleCatalogResult {
+  styles: StyleCatalogEntry[];
+  totalStyles: number;
+  docDefaults?: { paragraph?: ParagraphFormat; run?: DirectFormat };
+  resolution: FormatResolution;
+  warnings?: string[];
+}
+
 export interface StyleResolver {
   resolveRun(rPr: XmlNodeLike | undefined, context?: RunFormatContext): SegmentFormat;
+  /** 段落继承标题级别（不含直接 outlineLvl；直接级别与“显式正文”由调用方先行判断）。 */
+  headingLevel(paragraphStyle?: string): number | undefined;
+  /** 段落 w:pPr 继承：docDefaults → 默认/显式段落样式 basedOn 链 → 直接项。 */
+  resolveParagraph(
+    pPr: XmlNodeLike | undefined,
+    context?: ParagraphResolveContext,
+  ): ParagraphResolution;
+  /** 目录用：仅按样式自身 basedOn 链合并，不含 docDefaults。 */
+  resolveStyleFormats(styleId: string): StyleFormatResult | undefined;
+  /** 样式目录：过滤、分页并计算直接/默认/间接使用状态。 */
+  listStyles(options: StyleCatalogOptions): StyleCatalogResult;
 }
 
 interface StyleDef {
   id: string;
   type: string;
   basedOn?: string;
+  next?: string;
+  link?: string;
+  name?: string;
+  pPr?: XmlNodeLike;
   rPr?: XmlNodeLike;
+  isDefault: boolean;
+  customStyle: boolean;
+  qFormat: boolean;
 }
 
 interface ChainResult {
@@ -86,6 +187,12 @@ function isTrueAttr(value: string | undefined): boolean {
   if (value === undefined) return false;
   const normalized = value.trim().toLowerCase();
   return normalized === '1' || normalized === 'true' || normalized === 'on';
+}
+
+function isOnElement(node: XmlNodeLike): boolean {
+  const value = attr(node, 'val');
+  if (value === undefined) return true;
+  return isTrueAttr(value);
 }
 
 function nonEmptyAttr(node: XmlNodeLike, name: string): string | undefined {
@@ -141,6 +248,27 @@ function withTheme(source: FormatSource, theme: ThemeUse): FormatSource {
   return { ...source, theme };
 }
 
+/** 目录中 4 类样式对应的来源 kind；toggle 语义对全部样式来源生效。 */
+function styleKindForType(type: string): FormatSourceKind {
+  if (type === 'character') return 'characterStyle';
+  if (type === 'table') return 'tableStyle';
+  if (type === 'numbering') return 'numberingStyle';
+  return 'paragraphStyle';
+}
+
+function hasKeys(value: object): boolean {
+  return Object.keys(value).length > 0;
+}
+
+const HEADING_PATTERN = /^heading\s*([1-9])$|^标题\s*([1-9])$/i;
+
+function headingFromLabel(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const match = HEADING_PATTERN.exec(value.trim());
+  if (!match) return undefined;
+  return Number(match[1] ?? match[2]);
+}
+
 function childByLocal(node: XmlNodeLike, local: string): XmlNodeLike | undefined {
   return childEls(node).find((e) => nsOf(e) === W_NS && localOf(e) === local);
 }
@@ -181,7 +309,7 @@ class FormatMerger {
   applyRPr(rPr: XmlNodeLike | undefined, source: FormatSource, precomputed?: DirectFormat): void {
     if (!rPr) return;
     const fields = precomputed ?? readRunFormat(rPr).direct ?? {};
-    const styleSource = source.kind === 'paragraphStyle' || source.kind === 'characterStyle';
+    const styleSource = source.kind !== 'direct' && source.kind !== 'documentDefaults';
     for (const key of TOGGLE_KEYS) {
       const value = fields[key];
       if (value === undefined) continue;
@@ -455,15 +583,20 @@ class DocxStyleResolver implements StyleResolver {
   private readonly styles = new Map<string, StyleDef>();
   private readonly defaults = new Map<string, string>();
   private readonly chainCache = new Map<string, ChainResult>();
+  private readonly headingLevelCache = new Map<string | undefined, number | undefined>();
   private readonly duplicateIds = new Set<string>();
+  private docDefaultsPPr: XmlNodeLike | undefined;
   private docDefaultsRPr: XmlNodeLike | undefined;
+  private docDefaultsSeen = false;
   private readonly theme: ThemeResolver;
 
   constructor(
     root: XmlNodeLike | undefined,
     state: StylesPartState,
     theme: ThemeResolver = createThemeResolver(undefined, 'missing'),
+    extraWarnings: string[] = [],
   ) {
+    for (const warning of extraWarnings) this.baseWarnings.push(warning);
     this.theme = theme;
     if (state === 'missing') {
       this.baseWarnings.push('styles-part-missing');
@@ -481,7 +614,10 @@ class DocxStyleResolver implements StyleResolver {
       if (nsOf(child) !== W_NS) continue;
       const local = localOf(child);
       if (local === 'docDefaults') {
-        if (this.docDefaultsRPr !== undefined) continue;
+        if (this.docDefaultsSeen) continue;
+        this.docDefaultsSeen = true;
+        const pPrDefault = childByLocal(child, 'pPrDefault');
+        if (pPrDefault) this.docDefaultsPPr = childByLocal(pPrDefault, 'pPr');
         const rPrDefault = childByLocal(child, 'rPrDefault');
         if (rPrDefault) this.docDefaultsRPr = childByLocal(rPrDefault, 'rPr');
         continue;
@@ -495,14 +631,28 @@ class DocxStyleResolver implements StyleResolver {
       }
       // OOXML 省略 w:type 时默认为段落样式。
       const type = nonEmptyAttr(child, 'type') ?? 'paragraph';
-      const def: StyleDef = { id, type };
-      const basedOn = childByLocal(child, 'basedOn');
-      if (basedOn) {
-        const basedOnId = nonEmptyAttr(basedOn, 'val');
-        if (basedOnId !== undefined) def.basedOn = basedOnId;
-      }
+      const def: StyleDef = { id, type, isDefault: false, customStyle: false, qFormat: false };
+      const ref = (localName: string): string | undefined => {
+        const node = childByLocal(child, localName);
+        return node ? nonEmptyAttr(node, 'val') : undefined;
+      };
+      const basedOn = ref('basedOn');
+      if (basedOn !== undefined) def.basedOn = basedOn;
+      const next = ref('next');
+      if (next !== undefined) def.next = next;
+      const link = ref('link');
+      if (link !== undefined) def.link = link;
+      const nameNode = childByLocal(child, 'name');
+      const name = nameNode ? nonEmptyAttr(nameNode, 'val') : undefined;
+      if (name !== undefined) def.name = name;
+      const pPr = childByLocal(child, 'pPr');
+      if (pPr) def.pPr = pPr;
       const rPr = childByLocal(child, 'rPr');
       if (rPr) def.rPr = rPr;
+      def.isDefault = isTrueAttr(attr(child, 'default'));
+      def.customStyle = isTrueAttr(attr(child, 'customStyle'));
+      const qFormatNode = childByLocal(child, 'qFormat');
+      def.qFormat = qFormatNode !== undefined ? isOnElement(qFormatNode) : false;
       this.styles.set(id, def);
       // 同类型多个 default 时后出现的生效。
       if (isTrueAttr(attr(child, 'default'))) this.defaults.set(type, id);
@@ -590,12 +740,221 @@ class DocxStyleResolver implements StyleResolver {
     }
     return format;
   }
+
+  /**
+   * 段落标题级别的继承部分：docDefaults pPr → 默认/显式段落样式 basedOn 链的
+   * effective outlineLvl；若链上均未声明 outlineLvl，再按“派生→基样式”逐层用
+   * w:name、styleId 匹配 heading N/标题 N 启发式。9 表示显式正文并关闭标题。
+   */
+  headingLevel(paragraphStyle?: string): number | undefined {
+    if (this.headingLevelCache.has(paragraphStyle)) {
+      return this.headingLevelCache.get(paragraphStyle);
+    }
+    const level = this.computeHeadingLevel(paragraphStyle);
+    this.headingLevelCache.set(paragraphStyle, level);
+    return level;
+  }
+
+  private computeHeadingLevel(paragraphStyle?: string): number | undefined {
+    let inherited: number | undefined;
+    const applyOutline = (pPr: XmlNodeLike | undefined): void => {
+      if (!pPr) return;
+      const value = readDirectOutlineLevel(pPr);
+      if (value !== undefined) inherited = value;
+    };
+    applyOutline(this.docDefaultsPPr);
+    const target = paragraphStyle ?? this.defaults.get('paragraph');
+    let chain: StyleDef[] = [];
+    if (target !== undefined) {
+      const result = this.resolveChain('paragraph', target);
+      chain = result.chain;
+      for (const def of chain) applyOutline(def.pPr);
+    }
+    if (inherited !== undefined) {
+      return inherited >= 0 && inherited <= 8 ? inherited + 1 : undefined;
+    }
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const def = chain[i] as StyleDef;
+      const byName = headingFromLabel(def.name);
+      if (byName !== undefined) return byName;
+      const byId = headingFromLabel(def.id);
+      if (byId !== undefined) return byId;
+    }
+    // 样式部件缺失/样式未定义时保留旧的 pStyle 值启发式（如内联文档只有 pStyle="Heading1"）。
+    return headingFromLabel(paragraphStyle);
+  }
+
+  resolveParagraph(
+    pPr: XmlNodeLike | undefined,
+    context: ParagraphResolveContext = {},
+  ): ParagraphResolution {
+    const detail: ParagraphDetail = context.detail ?? 'effective';
+    const direct = readDirectParagraphFormat(pPr);
+    if (detail === 'direct') return { direct };
+    const warnings = new Set(this.baseWarnings);
+    const chain = this.resolveChainInto('paragraph', context.paragraphStyle, warnings);
+    const merger = new ParagraphFormatMerger(warnings, this.theme);
+    merger.apply(this.docDefaultsPPr, { kind: 'documentDefaults' });
+    for (const def of chain) {
+      if (def.pPr) merger.apply(def.pPr, { kind: 'paragraphStyle', styleId: def.id });
+    }
+    merger.apply(pPr, { kind: 'direct' });
+    const { effective, sources } = merger.finish();
+    const result: ParagraphResolution = {
+      effective,
+      resolution: warnings.size > 0 ? 'partial' : 'complete',
+    };
+    if (warnings.size > 0) result.warnings = [...warnings];
+    if (detail === 'full') {
+      result.direct = direct;
+      result.sources = sources;
+    }
+    return result;
+  }
+
+  resolveStyleFormats(styleId: string): StyleFormatResult | undefined {
+    const def = this.styles.get(styleId);
+    if (!def) return undefined;
+    const warnings = new Set<string>(this.baseWarnings);
+    const chainResult = this.resolveChain(def.type, styleId);
+    for (const warning of chainResult.warnings) warnings.add(warning);
+    const chain = chainResult.chain;
+    const kind = styleKindForType(def.type);
+    const result: StyleFormatResult = { resolution: 'complete' };
+    if (def.type !== 'character' && chain.some((entry) => entry.pPr !== undefined)) {
+      const merger = new ParagraphFormatMerger(warnings, this.theme);
+      for (const entry of chain) {
+        if (entry.pPr) merger.apply(entry.pPr, { kind, styleId: entry.id });
+      }
+      const { effective, sources } = merger.finish();
+      const part: StyleParagraphFormat = { effective, sources };
+      const direct = readDirectParagraphFormat(def.pPr);
+      if (hasKeys(direct)) part.direct = direct;
+      result.paragraph = part;
+    }
+    if (chain.some((entry) => entry.rPr !== undefined)) {
+      const merger = new FormatMerger(warnings, this.theme);
+      for (const entry of chain) {
+        if (entry.rPr) merger.applyRPr(entry.rPr, { kind, styleId: entry.id });
+      }
+      const { effective, sources } = merger.finish();
+      const part: StyleRunFormat = { effective, sources };
+      const direct = def.rPr ? readRunFormat(def.rPr).direct : undefined;
+      if (direct && hasKeys(direct)) part.direct = direct;
+      result.run = part;
+    }
+    result.resolution = warnings.size > 0 ? 'partial' : 'complete';
+    if (warnings.size > 0) result.warnings = [...warnings];
+    return result;
+  }
+
+  listStyles(options: StyleCatalogOptions): StyleCatalogResult {
+    const warnings = new Set<string>(this.baseWarnings);
+    for (const id of this.duplicateIds) warnings.add(`style-duplicate:${id}`);
+    const referenced = new Set(options.referenced);
+    const defs = [...this.styles.values()];
+    const directSet = new Set(defs.filter((def) => referenced.has(def.id)).map((def) => def.id));
+    const defaultSet = new Set(
+      defs.filter((def) => this.defaults.get(def.type) === def.id).map((def) => def.id),
+    );
+    // 已使用样式沿 basedOn（同类型）与 link（可跨段/字符）闭包；visited 防止互相 link 循环。
+    const visited = new Set<string>([...directSet, ...defaultSet]);
+    const queue = [...visited];
+    let head = 0;
+    while (head < queue.length) {
+      const id = queue[head] as string;
+      head += 1;
+      const def = this.styles.get(id);
+      if (!def) continue;
+      const add = (target: string | undefined): void => {
+        if (target === undefined || !this.styles.has(target) || visited.has(target)) return;
+        visited.add(target);
+        queue.push(target);
+      };
+      if (def.basedOn !== undefined) {
+        const base = this.styles.get(def.basedOn);
+        // 仅同类型 basedOn 是有效继承；反向 link 已由 visited 去重，不会误标直接样式。
+        if (base !== undefined && base.type === def.type) add(def.basedOn);
+      }
+      add(def.link);
+    }
+    const indirectSet = new Set(
+      [...visited].filter((id) => !directSet.has(id) && !defaultSet.has(id)),
+    );
+    let filtered = defs;
+    if (options.styleId !== undefined) {
+      filtered = filtered.filter((def) => def.id === options.styleId);
+    }
+    if (options.styleType !== undefined) {
+      filtered = filtered.filter((def) => def.type === options.styleType);
+    }
+    if (options.styleName !== undefined) {
+      const needle = options.styleName.toLocaleLowerCase();
+      filtered = filtered.filter((def) => (def.name ?? '').toLocaleLowerCase().includes(needle));
+    }
+    const totalStyles = filtered.length;
+    const page = filtered.slice(options.start - 1, options.start - 1 + options.limit);
+    const styles: StyleCatalogEntry[] = page.map((def) => {
+      let formats: StyleFormatResult;
+      if (options.includeFormatting) {
+        formats = this.resolveStyleFormats(def.id) ?? { resolution: 'complete' as const };
+      } else {
+        const metaWarnings = new Set<string>(this.baseWarnings);
+        for (const warning of this.resolveChain(def.type, def.id).warnings) {
+          metaWarnings.add(warning);
+        }
+        formats = {
+          resolution: metaWarnings.size > 0 ? 'partial' : 'complete',
+          ...(metaWarnings.size > 0 ? { warnings: [...metaWarnings] } : {}),
+        };
+      }
+      const entry: StyleCatalogEntry = {
+        id: def.id,
+        type: def.type,
+        isDefault: def.isDefault,
+        customStyle: def.customStyle,
+        qFormat: def.qFormat,
+        inUse: {
+          direct: directSet.has(def.id),
+          default: defaultSet.has(def.id),
+          indirect: indirectSet.has(def.id),
+        },
+        resolution: formats.resolution,
+      };
+      if (def.name !== undefined) entry.name = def.name;
+      if (def.basedOn !== undefined) entry.basedOn = def.basedOn;
+      if (def.next !== undefined) entry.next = def.next;
+      if (def.link !== undefined) entry.link = def.link;
+      if (formats.warnings) entry.warnings = formats.warnings;
+      if (formats.paragraph) entry.paragraph = formats.paragraph;
+      if (formats.run) entry.run = formats.run;
+      return entry;
+    });
+    const result: StyleCatalogResult = {
+      styles,
+      totalStyles,
+      resolution: warnings.size > 0 ? 'partial' : 'complete',
+    };
+    if (warnings.size > 0) result.warnings = [...warnings];
+    if (options.includeFormatting && (this.docDefaultsPPr || this.docDefaultsRPr)) {
+      const docDefaults: { paragraph?: ParagraphFormat; run?: DirectFormat } = {};
+      if (this.docDefaultsPPr) {
+        docDefaults.paragraph = readDirectParagraphFormat(this.docDefaultsPPr);
+      }
+      if (this.docDefaultsRPr) {
+        docDefaults.run = readRunFormat(this.docDefaultsRPr).direct ?? {};
+      }
+      result.docDefaults = docDefaults;
+    }
+    return result;
+  }
 }
 
 export function createStyleResolver(
   stylesRoot: XmlNodeLike | undefined,
   state: StylesPartState = 'ok',
   theme?: ThemeResolver,
+  extraWarnings: string[] = [],
 ): StyleResolver {
-  return new DocxStyleResolver(stylesRoot, state, theme);
+  return new DocxStyleResolver(stylesRoot, state, theme, extraWarnings);
 }

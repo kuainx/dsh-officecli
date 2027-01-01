@@ -75,6 +75,8 @@ export interface CompactParagraphBlock {
   text: string;
   /** 全索引中该路径出现多次（如 w:sdt 内外重名段落）；不能按此路径唯一定位。 */
   ambiguousPath?: true;
+  /** 与 structured 一致的标题级别（直接/继承 outlineLvl 或样式名启发式）；不受 includeFormatting 影响。 */
+  headingLevel?: number;
   styleHints?: string[];
   objectHints?: CompactObjectHint[];
 }
@@ -444,6 +446,7 @@ function compactParagraph(
 
   visit(block.segments ?? []);
   const out: CompactParagraphBlock = { path: block.path, text: chunks.join('') };
+  if (block.headingLevel !== undefined) out.headingLevel = block.headingLevel;
   if (includeFormatting) {
     const hints = finishStyleHints(styles);
     if (hints.length > 0) out.styleHints = hints;
